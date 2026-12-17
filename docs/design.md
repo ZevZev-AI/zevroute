@@ -798,10 +798,10 @@ scenes:
 
 ## 7. 影子流量
 
-- 场景级 `shadow: [{target, percent, timeout_ms}]`，独立 `purpose=shadow` 分桶。
+- 场景级 `shadow: [{name, target, percent, timeout_ms, delivery, mode, enqueue, exclude_if_primary, hash}]`；每条规则用独立的 `shadow:<rule>` 分桶，也可用 `hash: {mode: compat, ...}` 复现既有系统的采样。
 - **v1 进程内异步**：主请求完成后（或与主请求并发，场景可选 `mode: concurrent`，用于主请求会耗尽预算的长任务），投递到有界队列（默认 1000），满了直接丢弃并计数 `shadow_dropped`。
-- 影子请求：单次尝试、不兜底、不影响主响应、不计入主指标、**计入目标渠道的熔断样本但带 `shadow=true` 标签，默认不触发熔断**。
-- 对比：延迟、成功率、输出长度、JSON 合法性、可选 `Comparator` 扩展（语义相似度、业务字段一致率）。
+- 影子请求：单次尝试、不兜底、始终非流式，不影响主响应，也不计入主指标（有单独的 `zevroute_shadow_*` 指标）。**不进入目标的熔断样本**：评估中的渠道失败再多，也不会影响真实流量的选路。会遵守运维开关、渠道并发上限和窗口配额。`status: shadow` 的渠道可以作为影子目标，但不接真实流量。
+- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。`Comparator` 扩展（语义相似度、业务字段一致率）尚未实现。
 - 场景配置 `shadow_generation`：变更对比语义时递增，旧代次结果不再参与统计，队列中旧代次的任务直接丢弃。
 - 影子规则可指定**不同模型**（`target` 指向另一模型的目标），用于跨模型评估。
 - 影子请求带确定性 `shadow_id = sha256(generation, rule, request_id)`，下游可据此去重。
@@ -812,9 +812,11 @@ scenes:
 | 模式 | 执行位置 | 适用 |
 |---|---|---|
 | `inline` | 本进程有界队列 + 协程池 | 短请求、低采样率 |
-| `durable` | 通过 `ShadowSink` 投递到外部队列（参考实现：NATS JetStream / Kafka / SQS），`zevroute shadow-worker` 子命令消费执行 | 长任务、大批量评测、主请求会耗尽进程资源的场景 |
+| `durable` | 通过 `ShadowSink` 投递到外部队列，由 `zevroute shadow-worker` 子命令消费执行。参考实现是 Redis Streams + 消费组（Redis 已经是 StateStore 依赖）：执行后 ack，worker 崩溃时由其他 worker 认领；其他队列（NATS JetStream / Kafka / SQS）可以实现同一接口 | 长任务、大批量评测、主请求会耗尽进程资源的场景 |
 
-`durable` 消息包含：请求体（超过 `max_message_bytes` 时拒绝采样并计数 `size_skip`）、规则、代次、主请求结果摘要（用于对比，按大小逐级截断）、过期时间（默认 120s，过期不执行）。入队有独立的小预算（默认 ≤ 750ms，且主请求剩余预算不足 1.5s 时不入队）；对于主请求几乎耗尽预算的场景可设 `enqueue: before_primary`。worker 单次调用、不兜底，结果写指标与 `TraceSink`。
+`durable` 消息包含：请求体（超过 `max_message_bytes` 时拒绝采样并计数 `size_skip`）、规则、代次、主请求结果摘要（用于对比，按大小逐级截断）、过期时间（默认 120s，过期不执行）。入队有独立的小预算（默认 ≤ 750ms，且主请求剩余预算不足 1.5s 时不入队）；对于主请求几乎耗尽预算的场景可设 `enqueue: before_primary`（此时消息里没有主请求摘要，只统计影子侧结果）。worker 单次调用、不兜底，结果写入指标和影子 trace（`/admin/traces?shadow=1`）。
+
+`mode: concurrent` 与 `enqueue: before_primary` 在主请求开始前就已派发，所以 `exclude_if_primary` 只能在事后丢弃对比结果（计为 `excluded`），省不下这次调用。
 
 ---
 

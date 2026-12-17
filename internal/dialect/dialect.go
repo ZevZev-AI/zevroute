@@ -48,6 +48,8 @@ type Call struct {
 	Model string
 	// Prompt is the scene's prompt variant for this target, if any.
 	Prompt *config.CPrompt
+	// Headers are set on the upstream request last (e.g. X-ZR-Shadow-Id).
+	Headers http.Header
 }
 
 // Usage reports tokens when the upstream returns them.

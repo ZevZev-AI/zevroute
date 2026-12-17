@@ -21,6 +21,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/server"
+	"github.com/ZevZev-AI/zevroute/internal/shadow"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 	"github.com/ZevZev-AI/zevroute/test/mockupstream"
@@ -89,6 +90,21 @@ prompts:
   strict-json: "Answer with one JSON object and nothing else."
   terse: "Be terse."
 scenes:
+  shadowed:
+    budget_ms: 3000
+    shadow_generation: 2
+    shadow:
+      - {name: eval-c, target: c, percent: 100, exclude_if_primary: true}
+      - {name: eval-b, target: b, percent: 100, delivery: durable}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: a}, {target: c}]}
+  shadow-concurrent:
+    budget_ms: 3000
+    contract: {json_output: true}
+    shadow:
+      - {name: conc, target: c, percent: 100, mode: concurrent}
+    chain:
+      - {name: s1, candidates: [{target: a}]}
   prompted:
     budget_ms: 3000
     prompt_variants:
@@ -206,6 +222,8 @@ type harness struct {
 	exec *executor.Executor
 	ring *telemetry.Ring
 	srv  *server.Server
+	// shadowRing holds shadow call traces.
+	shadowRing *telemetry.Ring
 }
 
 func newHarness(t *testing.T) *harness {
@@ -242,7 +260,11 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
 	ring := telemetry.NewRing(100)
+	shadowRing := telemetry.NewRing(100)
+	runner := &shadow.Runner{Client: exec.Client, Keys: keys, State: st, Snapshot: func() *config.Snapshot { return snap },
+		Metrics: exec.Metrics, Traces: shadowRing, Now: time.Now}
 	srv := &server.Server{
+		Shadow:    &shadow.Dispatcher{Runner: runner, Inline: shadow.StartInline(t.Context(), runner, 16, 2)},
 		Callers:   []server.Caller{{Name: "svc-test", Token: token}},
 		Snapshot:  func() *config.Snapshot { return snap },
 		Admission: admission.New(64),
@@ -254,7 +276,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 	}
 	gw := httptest.NewServer(srv.Handler())
 	t.Cleanup(gw.Close)
-	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv}
+	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv, shadowRing: shadowRing}
 }
 
 type reply struct {

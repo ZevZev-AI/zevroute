@@ -43,6 +43,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/server"
+	"github.com/ZevZev-AI/zevroute/internal/shadow"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
@@ -56,8 +57,8 @@ func Main() {
 		usage()
 	}
 	switch os.Args[1] {
-	case "serve":
-		if err := serve(os.Args[2:]); err != nil {
+	case "serve", "shadow-worker":
+		if err := serve(os.Args[1], os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "zevroute:", err)
 			os.Exit(1)
 		}
@@ -74,7 +75,7 @@ func Main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute console [flags] | zevroute version")
+	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute shadow-worker --shadow-sink URL [flags] | zevroute console [flags] | zevroute version")
 	os.Exit(2)
 }
 
@@ -114,8 +115,12 @@ func loadCallers(path string) ([]server.Caller, error) {
 	return out, nil
 }
 
-func serve(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+// serve runs the data plane (role "serve") or a durable shadow worker (role
+// "shadow-worker"). Both load releases, secrets and switches the same way;
+// the worker has no API listener and runs jobs from --shadow-sink.
+func serve(role string, args []string) error {
+	worker := role == "shadow-worker"
+	fs := flag.NewFlagSet(role, flag.ExitOnError)
 	listen := fs.String("listen", ":8080", "API listen address")
 	adminListen := fs.String("admin-listen", "127.0.0.1:9090", "admin (metrics/traces) listen address")
 	etcdEndpoints := fs.String("etcd", "", "comma-separated etcd endpoints (empty: file mode)")
@@ -134,6 +139,11 @@ func serve(args []string) error {
 	instanceID := fs.String("instance-id", "", "id in the instance registry (default hostname-random)")
 	advertiseAdmin := fs.String("advertise-admin", "", "admin address other components should use (default --admin-listen)")
 	switchStale := fs.Duration("switch-stale-after", 60*time.Second, "after this long without reaching etcd, fail_open switches stop applying")
+	shadowWorkers := fs.Int("shadow-workers", 8, "concurrent shadow calls (inline queue in serve; stream consumers in shadow-worker)")
+	shadowQueue := fs.Int("shadow-queue", 1000, "inline shadow queue size; a full queue drops samples")
+	shadowSink := fs.String("shadow-sink", "", "durable shadow queue: redis:// URL or env://VAR (serve: where durable rules enqueue; shadow-worker: required)")
+	shadowStream := fs.String("shadow-stream", "zevroute:shadow", "stream name in --shadow-sink")
+	shadowGroup := fs.String("shadow-group", "zevroute-shadow", "consumer group (shadow-worker)")
 	modeFlag := fs.String("mode", "normal", "normal; plan-only (record the routing plan, call no upstream); mirror (call upstreams, return only the outcome) — for migration checks")
 	_ = fs.Parse(args)
 
@@ -142,15 +152,20 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *callersPath == "" {
+	if *callersPath == "" && !worker {
 		return errors.New("--callers is required")
+	}
+	if worker && *shadowSink == "" {
+		return errors.New("shadow-worker needs --shadow-sink")
 	}
 	if *secretsKey != "" && *etcdEndpoints == "" {
 		return errors.New("--secrets-key needs --etcd")
 	}
-	callers, err := loadCallers(*callersPath)
-	if err != nil {
-		return fmt.Errorf("callers: %w", err)
+	var callers []server.Caller
+	if !worker {
+		if callers, err = loadCallers(*callersPath); err != nil {
+			return fmt.Errorf("callers: %w", err)
+		}
 	}
 
 	metrics := telemetry.NewMetrics()
@@ -261,7 +276,7 @@ func serve(args []string) error {
 		registrar = &instance.Registrar{
 			Store: kv.Etcd{Client: cli}, Prefix: *etcdPrefix, Log: log, Kick: kick,
 			Info: func() instance.Info {
-				info := instance.Info{ID: id, Version: Version, Admin: adminAddr, Started: started,
+				info := instance.Info{ID: id, Version: Version, Role: role, Admin: adminAddr, Started: started,
 					SchemaVersions: []int{config.SchemaVersion}, Rejected: lastReject.Load()}
 				if s := loader.Current(); s != nil {
 					info.Release, info.Source = s.Release, s.Source
@@ -350,16 +365,50 @@ func serve(args []string) error {
 	if switches != nil {
 		srv.Executor.Switches = func() planner.Switches { return switches.Current() }
 	}
-	api := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	runner := &shadow.Runner{
+		Client: srv.Executor.Client, Keys: keys, State: stateStore, Snapshot: loader.Current, Switches: srv.Executor.Switches,
+		Metrics: metrics, Traces: telemetry.NewRing(2000), Log: log, Now: time.Now,
+	}
+	var stream *shadow.RedisStream
+	if *shadowSink != "" {
+		url := *shadowSink
+		if name, ok := strings.CutPrefix(url, "env://"); ok {
+			if url = os.Getenv(name); url == "" {
+				return fmt.Errorf("--shadow-sink: %s is empty", name)
+			}
+		}
+		if stream, err = shadow.OpenRedisStream(url, *shadowStream); err != nil {
+			return fmt.Errorf("--shadow-sink: %w", err)
+		}
+		defer stream.Close()
+	}
+	srv.Shadow = &shadow.Dispatcher{Runner: runner}
+	if stream != nil {
+		srv.Shadow.Sink = stream
+	}
 	admin := &http.Server{Addr: *adminListen, Handler: srv.AdminHandler(), ReadHeaderTimeout: 10 * time.Second}
 	errs := make(chan error, 2)
-	go func() { errs <- api.ListenAndServe() }()
 	go func() { errs <- admin.ListenAndServe() }()
-	log.Info("zevroute started", "version", Version, "listen", *listen, "admin", *adminListen, "mode", *modeFlag, "ingress_codecs", ingress.Names())
+	var api *http.Server
+	if worker {
+		consumer := *instanceID
+		if consumer == "" {
+			consumer = instance.NewID()
+		}
+		go func() {
+			errs <- stream.Consume(ctx, *shadowGroup, consumer, *shadowWorkers, func(ctx context.Context, job shadow.Job) { runner.Run(ctx, job) })
+		}()
+		log.Info("zevroute shadow-worker started", "version", Version, "admin", *adminListen, "stream", *shadowStream, "group", *shadowGroup, "workers", *shadowWorkers)
+	} else {
+		srv.Shadow.Inline = shadow.StartInline(ctx, runner, *shadowQueue, *shadowWorkers)
+		api = &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+		go func() { errs <- api.ListenAndServe() }()
+		log.Info("zevroute started", "version", Version, "listen", *listen, "admin", *adminListen, "mode", *modeFlag, "ingress_codecs", ingress.Names())
+	}
 
 	select {
 	case err := <-errs:
-		if !errors.Is(err, http.ErrServerClosed) {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
 	case <-ctx.Done():
@@ -368,7 +417,9 @@ func serve(args []string) error {
 	adm.Drain()
 	sctx, cancel := context.WithTimeout(context.Background(), *drainTimeout)
 	defer cancel()
-	_ = api.Shutdown(sctx)
+	if api != nil {
+		_ = api.Shutdown(sctx)
+	}
 	_ = admin.Shutdown(sctx)
 	stop() // deregister from the instance registry
 	select {

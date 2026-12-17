@@ -57,6 +57,7 @@ Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin
 | 命令 | 说明 |
 |---|---|
 | `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文 |
+| `zevroute shadow-worker` | 执行 durable 影子任务，见下文 |
 | `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
@@ -277,6 +278,37 @@ scenes:
 - 提示词随 Release 一起校验，也会出现在 diff 里。
 - 改写只作用于发给该 target 的那一次尝试；兜底到其他 target 时用的仍是调用方的原始提示词。
 - 非密钥请求头（例如服务档位）写在 provider 或 target 的 `headers` 上。密钥类请求头会被拒绝，只能来自凭据。
+
+## 影子流量
+
+把一部分请求复制给另一个 target 做对比，调用方无感知：
+
+```yaml
+scenes:
+  chat:
+    shadow_generation: 1          # 对比口径变化时递增，队列里旧代次的任务直接丢弃
+    shadow:
+      - {name: eval-new, target: new-flash, percent: 5}                           # inline，主请求结束后执行
+      - {name: eval-long, target: big-model, percent: 1, mode: concurrent}        # 与主请求同时开始
+      - {name: batch-eval, target: new-flash, percent: 20, delivery: durable}     # 进外部队列，由 worker 执行
+```
+
+**执行方式**：
+- 影子请求只发一次，不兜底，始终非流式；不进主请求的指标，也不进目标的熔断样本。
+- 运维开关、渠道并发上限和窗口配额对影子请求同样生效。
+- `status: shadow` 的渠道可以作为影子目标，但不接真实流量。
+
+**对比内容**：两侧是否成功（`zevroute_shadow_agreement_total{kind}`）、输出长度比、JSON 合法性、延迟。每次影子调用在 `/admin/traces?shadow=1` 留一条 trace。
+
+**inline 模式**：进程内有界队列（`--shadow-queue`，默认 1000；`--shadow-workers`，默认 8），队列满了直接丢弃并计数。
+
+**durable 模式**：网关用 `--shadow-sink redis://...` 写入 Redis Stream，独立的 `zevroute shadow-worker` 消费执行：
+
+```sh
+zevroute shadow-worker --etcd http://127.0.0.1:2379 --secrets-key key.pem --shadow-sink redis://redis:6379/0 --shadow-workers 16
+```
+
+worker 与网关加载同一份 Release、密钥和开关，并注册到实例列表（`role: shadow-worker`）。
 
 ## 迁移：转译、回放与对齐
 

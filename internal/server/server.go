@@ -28,6 +28,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/probe"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/shadow"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
 
@@ -52,6 +53,8 @@ type Server struct {
 	Now       func() time.Time
 	// Mode is normal (default), plan-only or mirror (design §16.3).
 	Mode Mode
+	// Shadow dispatches shadow traffic; nil disables it.
+	Shadow *shadow.Dispatcher
 }
 
 // Mode selects how much of a request the gateway performs.
@@ -325,6 +328,12 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	defer cancel()
 
 	out := w
+	var pending *shadow.Pending
+	if s.Shadow != nil && s.Mode == ModeNormal && len(scene.Shadow) > 0 {
+		if rules := shadow.Sample(scene, *f); len(rules) > 0 {
+			pending, out = s.Shadow.Start(ctx, scene, rules, *f, in.data, b.Deadline, w)
+		}
+	}
 	var sink *discardWriter
 	if s.Mode == ModeMirror {
 		// Mirror: call upstreams for real, but the caller (the old gateway
@@ -359,6 +368,14 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	}
 
 	end := s.Now()
+	if pending != nil {
+		p := telemetry.ShadowSummary{OK: res.Committed && res.Class == outcome.OK, Class: result, MS: end.Sub(start).Milliseconds()}
+		if n := len(res.Attempts); n > 0 {
+			p.Target = res.Attempts[n-1].Target
+			p.Status = res.Attempts[n-1].Status
+		}
+		pending.Finish(ctx, p)
+	}
 	layer := executor.LayerName(res.Layer)
 	trace := telemetry.Trace{
 		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: in.caller, Release: snap.Release,
@@ -393,7 +410,15 @@ func callerDeadline(r *http.Request, now time.Time) time.Time {
 func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	out := s.Traces.Query(telemetry.Filter{
+	ring := s.Traces
+	if q.Get("shadow") == "1" {
+		if s.Shadow == nil || s.Shadow.Runner.Traces == nil {
+			ring = telemetry.NewRing(0)
+		} else {
+			ring = s.Shadow.Runner.Traces
+		}
+	}
+	out := ring.Query(telemetry.Filter{
 		RequestID: q.Get("request_id"), Scene: q.Get("scene"), Result: q.Get("result"),
 		OnlyFallback: q.Get("fallback") == "1", Limit: limit,
 	})

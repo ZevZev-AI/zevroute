@@ -159,7 +159,48 @@ type Scene struct {
 	// by target name: some channels need a different prompt to perform the
 	// same task. Other targets get the caller's messages unchanged.
 	PromptVariants map[string]PromptVariant `json:"prompt_variants,omitempty"`
+	// Shadow samples requests and replays them against other targets for
+	// comparison, without affecting the caller (design §7).
+	Shadow []ShadowRule `json:"shadow,omitempty"`
+	// ShadowGeneration changes when the comparison's meaning changes;
+	// queued shadow jobs of another generation are dropped.
+	ShadowGeneration int `json:"shadow_generation,omitempty"`
 }
+
+// ShadowRule sends a sample of a scene's requests to one more target.
+type ShadowRule struct {
+	Name    string  `json:"name"`
+	Target  string  `json:"target"`
+	Percent float64 `json:"percent"`
+	// TimeoutMS bounds the shadow call (default 30000).
+	TimeoutMS int `json:"timeout_ms,omitempty"`
+	// Delivery: inline (default; in-process bounded queue) or durable
+	// (an external queue consumed by zevroute shadow-worker).
+	Delivery string `json:"delivery,omitempty"`
+	// Mode (inline only): after (default) starts the shadow call when the
+	// primary request has finished; concurrent starts both together, for
+	// long requests where waiting would exhaust the window.
+	Mode string `json:"mode,omitempty"`
+	// Enqueue (durable only): after_primary (default) or before_primary,
+	// for primaries that may use up the whole budget.
+	Enqueue string `json:"enqueue,omitempty"`
+	// ExcludeIfPrimary skips the sample when the primary was served by the
+	// shadow target itself.
+	ExcludeIfPrimary bool `json:"exclude_if_primary,omitempty"`
+	// Hash overrides the sampling hash (compat for a source system's
+	// sampling); the default is an independent shadow bucket.
+	Hash *Hash `json:"hash,omitempty"`
+}
+
+// Shadow delivery, mode and enqueue values.
+const (
+	ShadowInline        = "inline"
+	ShadowDurable       = "durable"
+	ShadowAfter         = "after"
+	ShadowConcurrent    = "concurrent"
+	ShadowAfterPrimary  = "after_primary"
+	ShadowBeforePrimary = "before_primary"
+)
 
 // PromptVariant names a prompt from the document's prompts and how to apply
 // it to the caller's system messages.

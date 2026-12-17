@@ -97,6 +97,22 @@ type CScene struct {
 	Variants    []*CVariant
 	// Prompts are the prompt variants by target name.
 	Prompts map[string]*CPrompt
+	// Shadow rules and their generation.
+	Shadow           []*CShadow
+	ShadowGeneration int
+}
+
+// CShadow is a compiled shadow rule.
+type CShadow struct {
+	Name             string
+	Target           *CTarget
+	BasisPoints      int // out of 10000
+	Timeout          time.Duration
+	Delivery         string
+	Mode             string
+	Enqueue          string
+	ExcludeIfPrimary bool
+	Hash             Hash
 }
 
 // CPrompt is a resolved prompt variant.
@@ -589,6 +605,63 @@ func Compile(doc *Document) (*Snapshot, error) {
 				cs.Prompts = map[string]*CPrompt{}
 			}
 			cs.Prompts[target] = &CPrompt{Name: pv.Prompt, Mode: mode, Text: text}
+		}
+		cs.ShadowGeneration = s.ShadowGeneration
+		if s.ShadowGeneration < 0 {
+			e.add("%s: shadow_generation must be >= 0", where)
+		}
+		seenShadow := map[string]bool{}
+		for i, r := range s.Shadow {
+			sw := fmt.Sprintf("%s shadow[%d]", where, i)
+			if !namePattern.MatchString(r.Name) || seenShadow[r.Name] {
+				e.add("%s: name must be unique and valid", sw)
+			}
+			seenShadow[r.Name] = true
+			cr := &CShadow{Name: r.Name, Target: snap.Targets[r.Target], ExcludeIfPrimary: r.ExcludeIfPrimary,
+				Delivery: r.Delivery, Mode: r.Mode, Enqueue: r.Enqueue, Timeout: ms(r.TimeoutMS)}
+			if cr.Target == nil {
+				e.add("%s: unknown target %q", sw, r.Target)
+			} else if cr.Target.Provider.Status == StatusDisabled {
+				e.add("%s: target %q belongs to a disabled provider", sw, r.Target)
+			}
+			cr.BasisPoints = int(math.Round(r.Percent * 100))
+			if r.Percent <= 0 || r.Percent > 100 || math.Abs(float64(cr.BasisPoints)-r.Percent*100) > 1e-6 {
+				e.add("%s: percent must be in (0, 100] with at most two decimals", sw)
+			}
+			if r.TimeoutMS == 0 {
+				cr.Timeout = 30 * time.Second
+			} else if r.TimeoutMS < 100 || r.TimeoutMS > 900000 {
+				e.add("%s: timeout_ms must be within [100, 900000]", sw)
+			}
+			if cr.Delivery == "" {
+				cr.Delivery = ShadowInline
+			}
+			switch cr.Delivery {
+			case ShadowInline:
+				if cr.Mode == "" {
+					cr.Mode = ShadowAfter
+				}
+				if cr.Mode != ShadowAfter && cr.Mode != ShadowConcurrent {
+					e.add("%s: mode must be after or concurrent", sw)
+				}
+				if cr.Enqueue != "" {
+					e.add("%s: enqueue applies to durable delivery only", sw)
+				}
+			case ShadowDurable:
+				if cr.Mode != "" {
+					e.add("%s: mode applies to inline delivery only", sw)
+				}
+				if cr.Enqueue == "" {
+					cr.Enqueue = ShadowAfterPrimary
+				}
+				if cr.Enqueue != ShadowAfterPrimary && cr.Enqueue != ShadowBeforePrimary {
+					e.add("%s: enqueue must be after_primary or before_primary", sw)
+				}
+			default:
+				e.add("%s: delivery must be inline or durable", sw)
+			}
+			cr.Hash = resolveHash(&e, sw, r.Hash, Hash{Mode: "zr_v1"})
+			cs.Shadow = append(cs.Shadow, cr)
 		}
 		snap.Scenes[name] = cs
 	}
