@@ -95,15 +95,29 @@ func Render(call Call) (Rendered, error) {
 		return Rendered{}, err
 	}
 	call.Model = model
+	embed := isEmbed(call)
 	if call.Req, err = withPrompt(call.Req, call.Prompt); err != nil {
 		return Rendered{}, err
 	}
-	stream := call.Req.Features.Stream
-	path, body, fh, err := fam.build(call, stream)
+	stream := call.Req.Features.Stream && !embed
+	var path string
+	var body []byte
+	var fh http.Header
+	if embed {
+		em, ok := fam.(embedder)
+		if !ok {
+			return Rendered{}, fmt.Errorf("the %s family has no embeddings", famName)
+		}
+		path, body, err = em.buildEmbed(call)
+	} else {
+		path, body, fh, err = fam.build(call, stream)
+	}
 	if err != nil {
 		return Rendered{}, err
 	}
-	if d != nil && len(d.Ops) > 0 {
+	// Request mapping operations describe chat bodies; embeddings keep the
+	// family's shape.
+	if d != nil && len(d.Ops) > 0 && !embed {
 		obj, err := mapping.DecodeObject(body)
 		if err != nil {
 			return Rendered{}, err
@@ -124,6 +138,9 @@ func Render(call Call) (Rendered, error) {
 		tmpl := d.Path
 		if stream && d.StreamPath != "" {
 			tmpl = d.StreamPath
+		}
+		if embed {
+			tmpl = d.EmbedPath
 		}
 		if tmpl != "" {
 			if path, err = mapping.Template(tmpl, withVar(vars, "model", escapeModel(model))); err != nil {

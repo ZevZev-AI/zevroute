@@ -269,6 +269,9 @@ type Capabilities struct {
 	JSON       bool     `json:"json,omitempty"`
 	Tools      bool     `json:"tools,omitempty"`
 	NoStream   bool     `json:"no_stream,omitempty"`
+	// Embedding marks an embedding model: it serves only scenes whose
+	// contract operation is embeddings.
+	Embedding bool `json:"embedding,omitempty"`
 }
 
 // Scene is the routing key: one declarative business policy.
@@ -404,6 +407,9 @@ type Variant struct {
 type Contract struct {
 	Modalities []string `json:"modalities,omitempty"`
 	JSONOutput bool     `json:"json_output,omitempty"`
+	// Operation is what the scene serves: chat (default, /v1/chat/completions)
+	// or embeddings (/v1/embeddings).
+	Operation string `json:"operation,omitempty"`
 }
 
 // Rule selects a different chain or overrides fields for matching requests.
@@ -570,6 +576,8 @@ type Plugin struct {
 type DialectEndpoint struct {
 	Path       string `json:"path,omitempty"`
 	StreamPath string `json:"stream_path,omitempty"`
+	// EmbeddingsPath is where embedding requests go.
+	EmbeddingsPath string `json:"embeddings_path,omitempty"`
 }
 
 // DialectAuth places the credential: bearer, header, query, basic or none.

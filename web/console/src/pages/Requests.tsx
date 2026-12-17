@@ -58,7 +58,7 @@ function TraceDetail({ t }: { t: FT }) {
           {' · '}{t.modalities.join('+')}{t.stream ? ' · 流式' : ''}{t.mode ? ` · ${t.mode}` : ''}
         </p>
         <p className="sub">
-          总耗时 {t.total_ms < 1 ? '<1ms' : ms(t.total_ms)} / 预算 {ms(t.deadline_ms)} · 兜底 {t.fallback_layer === 'none' ? '无' : layerLabel[t.fallback_layer] || t.fallback_layer}
+          {t.operation === 'embeddings' && 'Embedding · '}总耗时 {t.total_ms < 1 ? '<1ms' : ms(t.total_ms)} / 预算 {ms(t.deadline_ms)} · 兜底 {t.fallback_layer === 'none' ? '无' : layerLabel[t.fallback_layer] || t.fallback_layer}
           {t.switches && t.switches.length > 0 && ` · 命中开关 ${t.switches.join(', ')}`}
         </p>
         <div className="legend">

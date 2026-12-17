@@ -27,6 +27,7 @@ type CDialect struct {
 	Builtin     bool
 	Path        string // "" = family default
 	StreamPath  string
+	EmbedPath   string
 	Auth        *DialectAuth // nil = family default
 	Headers     map[string]string
 	Vars        map[string]string
@@ -147,6 +148,9 @@ func mergeDialect(p, c Dialect) Dialect {
 		if c.Endpoint.StreamPath != "" {
 			e.StreamPath = c.Endpoint.StreamPath
 		}
+		if c.Endpoint.EmbeddingsPath != "" {
+			e.EmbeddingsPath = c.Endpoint.EmbeddingsPath
+		}
 		out.Endpoint = &e
 	}
 	if c.Auth != nil {
@@ -220,8 +224,8 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	}
 	d.Family = fam
 	if s.Endpoint != nil {
-		d.Path, d.StreamPath = s.Endpoint.Path, s.Endpoint.StreamPath
-		for _, p := range []string{d.Path, d.StreamPath} {
+		d.Path, d.StreamPath, d.EmbedPath = s.Endpoint.Path, s.Endpoint.StreamPath, s.Endpoint.EmbeddingsPath
+		for _, p := range []string{d.Path, d.StreamPath, d.EmbedPath} {
 			if p != "" && !strings.HasPrefix(p, "/") {
 				e.add("%s: endpoint paths must start with /", where)
 			}
@@ -307,7 +311,7 @@ func checkDialectVars(e *errs, where string, d *CDialect, vars map[string]string
 		known[k] = true
 	}
 	var missing []string
-	for _, t := range []string{d.Path, d.StreamPath, d.ModelTmpl} {
+	for _, t := range []string{d.Path, d.StreamPath, d.EmbedPath, d.ModelTmpl} {
 		for _, v := range mapping.TemplateVars(t) {
 			if !known[v] {
 				missing = append(missing, v)

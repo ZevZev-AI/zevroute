@@ -258,6 +258,12 @@ func contains(list []string, s string) bool {
 
 // Eligible reports why a target cannot serve f ("" when eligible).
 func Eligible(t *config.CTarget, f request.Features) string {
+	if embed := f.Op == request.OpEmbeddings; embed != t.Spec.Capabilities.Embedding {
+		if embed {
+			return "ineligible:embeddings"
+		}
+		return "ineligible:chat"
+	}
 	for m := range f.Modalities {
 		if !t.Modalities[m] {
 			return "ineligible:" + m

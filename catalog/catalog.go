@@ -29,6 +29,8 @@ type Model struct {
 	JSON       bool     `json:"json,omitempty"`
 	Tools      bool     `json:"tools,omitempty"`
 	Context    int      `json:"context,omitempty"`
+	// Embedding marks an embedding model.
+	Embedding bool `json:"embedding,omitempty"`
 }
 
 // Models returns the capability library.

@@ -88,8 +88,10 @@ func (t *CTarget) AllowsNative(key, value string) bool {
 
 // CScene is a compiled scene.
 type CScene struct {
-	Name        string
-	Spec        Scene
+	Name string
+	Spec Scene
+	// Operation is chat or embeddings.
+	Operation   string
 	Replay      outcome.Replay
 	Priority    string
 	Budget      time.Duration
@@ -744,6 +746,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 			}
 			cs.Cache = c
 		}
+		checkOperation(&e, where, cs)
 		snap.Scenes[name] = cs
 	}
 	if err := e.err(); err != nil {
@@ -937,6 +940,74 @@ func checkBudget(e *errs, where string, budget time.Duration, chain []*CStage) {
 	}
 	if guarantees > budget {
 		e.add("%s: sum of guarantee_ms exceeds budget_ms", where)
+	}
+}
+
+// Operations a scene can serve.
+const (
+	OpChat       = "chat"
+	OpEmbeddings = "embeddings"
+)
+
+// checkOperation keeps chat and embedding models apart: every target an
+// embeddings scene can reach is an embedding model and vice versa, and
+// chat-only features are refused on embeddings scenes.
+func checkOperation(e *errs, where string, cs *CScene) {
+	cs.Operation = cs.Spec.Contract.Operation
+	if cs.Operation == "" {
+		cs.Operation = OpChat
+	}
+	if cs.Operation != OpChat && cs.Operation != OpEmbeddings {
+		e.add("%s: contract.operation must be chat or embeddings", where)
+		return
+	}
+	embed := cs.Operation == OpEmbeddings
+	if embed {
+		s := cs.Spec
+		if s.Contract.JSONOutput || len(s.PromptVariants) > 0 || len(s.Shadow) > 0 || s.ContextCache != nil {
+			e.add("%s: json_output, prompt_variants, shadow and context_cache do not apply to embeddings scenes", where)
+		}
+		for _, m := range s.Contract.Modalities {
+			if m != "text" {
+				e.add("%s: embeddings scenes take text only", where)
+			}
+		}
+	}
+	chains := [][]*CStage{cs.Chain}
+	for _, r := range cs.Rules {
+		chains = append(chains, r.Chain)
+	}
+	for _, v := range cs.Variants {
+		chains = append(chains, v.Chain)
+	}
+	seen := map[string]bool{}
+	check := func(t *CTarget) {
+		if t == nil || seen[t.Name] {
+			return
+		}
+		seen[t.Name] = true
+		switch {
+		case embed && !t.Spec.Capabilities.Embedding:
+			e.add("%s: target %q is not an embedding model (capabilities.embedding)", where, t.Name)
+		case !embed && t.Spec.Capabilities.Embedding:
+			e.add("%s: target %q is an embedding model; set contract.operation: embeddings", where, t.Name)
+		}
+		if embed && t.Preprocess != nil {
+			e.add("%s: target %q has a preprocessor, which embeddings do not use", where, t.Name)
+		}
+	}
+	for _, chain := range chains {
+		for _, st := range chain {
+			check(st.DefaultTarget)
+			for _, c := range st.Candidates {
+				// A selector may match both kinds; the planner leaves the
+				// other kind out per request.
+				if !c.Selected {
+					check(c.Target)
+				}
+				check(c.Spillover)
+			}
+		}
 	}
 }
 

@@ -126,7 +126,7 @@ func AddProvider(doc *config.Document, s ProviderSpec) ([]string, error) {
 		}
 		t := config.Target{Provider: s.Name, Model: model, Capabilities: config.Capabilities{Modalities: []string{"text"}}}
 		if m, ok := catalog.LookupModel(model); ok {
-			t.Capabilities = config.Capabilities{Modalities: m.Modalities, JSON: m.JSON, Tools: m.Tools}
+			t.Capabilities = config.Capabilities{Modalities: m.Modalities, JSON: m.JSON, Tools: m.Tools, Embedding: m.Embedding}
 			notes = append(notes, fmt.Sprintf("%s: capabilities from library entry %s", name, m.Name))
 		} else {
 			notes = append(notes, fmt.Sprintf("%s: unknown model, declared text only (edit after probing)", name))

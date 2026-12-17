@@ -47,6 +47,8 @@ type Trace struct {
 	Model      string    `json:"model,omitempty"`
 	Modalities []string  `json:"modalities"`
 	Stream     bool      `json:"stream"`
+	// Operation is set for non-chat requests (embeddings).
+	Operation string `json:"operation,omitempty"`
 	// Mode is set when the gateway runs in plan-only or mirror mode.
 	Mode          string    `json:"mode,omitempty"`
 	DeadlineMS    int64     `json:"deadline_ms"`

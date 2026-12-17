@@ -101,9 +101,9 @@ Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族*
 
 | 协议族 | 上游接口（默认） | 鉴权（默认） |
 |---|---|---|
-| `openai` | `{base_url}/chat/completions` | `Authorization: Bearer` |
+| `openai` | `{base_url}/chat/completions`（Embedding 为 `/embeddings`） | `Authorization: Bearer` |
 | `anthropic` | `{base_url}/messages` | `x-api-key` + `anthropic-version` |
-| `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`） | `x-goog-api-key` |
+| `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`，Embedding 为 `:batchEmbedContents`） | `x-goog-api-key` |
 
 `anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。
 
@@ -209,6 +209,27 @@ schedules:
 variants:
   - {name: self-hosted-trial, percent: 5, chain_ref: post-analysis-self-hosted}
 ```
+
+## Embedding 场景
+
+`POST /v1/embeddings` 与 OpenAI 接口一致，同样用 `X-ZR-Scene` 选场景，同样有预算、熔断、兜底和 trace。
+
+```yaml
+targets:
+  embed-small@official: {provider: official, model: text-embedding-3-small, capabilities: {embedding: true}}
+  embed@gemini:         {provider: gemini,   model: gemini-embedding-001,   capabilities: {embedding: true}, native: {task_type: []}}
+scenes:
+  doc-embedding:
+    budget_ms: 5000
+    contract: {operation: embeddings}
+    chain:
+      - {name: primary, pick: ordered, candidates: [{target: embed-small@official}, {target: embed@gemini}]}
+```
+
+- OpenAI 兼容上游原样转发；Gemini 上游自动转成 `batchEmbedContents`，响应转回 OpenAI 格式（含 `dimensions` 和 `encoding_format: base64`）。Anthropic 协议族没有 Embedding，会被跳过。
+- 返回的向量个数、下标或维度不对，记为 `invalid_output` 并兜底到下一个候选。
+- Embedding 场景只能用 Embedding 模型，聊天场景不能用 Embedding 模型，发布时校验。调错端点返回 400 `operation_mismatch`。
+- 模型能力库已收录常见 Embedding 模型，`zrctl provider add` 上架时会自动标上 `embedding: true`；一致性探测对它们改测 `embed`。
 
 ## 对冲请求
 

@@ -148,6 +148,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	}
 	fam, d := rd.fam, rd.dialect
 	call.Model = rd.Model
+	if isEmbed(call) {
+		stream = false
+	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -232,12 +235,19 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		r.TTFT, r.UpstreamID = ttft, upstreamID
 		return r
 	}
-	normalized, nr := fam.normalize(data, call.Model)
-	if nr.Class != "" && nr.Class != outcome.OK {
-		nr.TTFT, nr.UpstreamID = ttft, upstreamID
-		return nr
+	var normalized []byte
+	var r Result
+	if isEmbed(call) {
+		normalized, r = fam.(embedder).normalizeEmbed(data, call.Model, call.Req.Embed)
+	} else {
+		var nr Result
+		normalized, nr = fam.normalize(data, call.Model)
+		if nr.Class != "" && nr.Class != outcome.OK {
+			nr.TTFT, nr.UpstreamID = ttft, upstreamID
+			return nr
+		}
+		r = validate(normalized, call.JSONRequired)
 	}
-	r := validate(normalized, call.JSONRequired)
 	r.TTFT, r.UpstreamID = ttft, upstreamID
 	if r.Class != outcome.OK {
 		return r

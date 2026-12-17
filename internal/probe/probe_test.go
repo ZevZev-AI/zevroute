@@ -22,6 +22,7 @@ targets:
   good-m: {provider: good, model: m-good}
   wrap-m: {provider: wrap, model: m-wrap}
   strict-m: {provider: strict, model: m-wrap}
+  emb-m: {provider: good, model: m-emb, capabilities: {embedding: true}}
 scenes:
   s:
     budget_ms: 3000
@@ -82,6 +83,24 @@ func TestProbeCatchesMisbehaviour(t *testing.T) {
 	rep = p.Run(context.Background(), snap.Targets["strict-m"], []Item{Auth, Invalid}, "r")
 	if !rep.Pass {
 		t.Fatalf("strict dialect: %+v", rep.Results)
+	}
+}
+
+// Embedding models get the embedding check; chat-only items skip.
+func TestProbeEmbeddingModel(t *testing.T) {
+	snap, mock := setup(t)
+	mock.Set("m-emb", mockupstream.Behavior{Keys: []string{"sk-probe-good"}})
+	p := &Prober{Client: dialect.NewClient(), Keys: credential.NewPools()}
+	rep := p.Run(context.Background(), snap.Targets["emb-m"], nil, "r")
+	res := results(rep)
+	if !rep.Pass || !res[Auth].Pass || !res[Embed].Pass || !res[Latency].Pass || !res[Stream].Skipped || !res[JSON].Skipped {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+	if res[Embed].Detail != "" {
+		t.Fatalf("embed detail = %q", res[Embed].Detail)
+	}
+	if !strings.Contains(mock.LastURL("m-emb"), "/embeddings") {
+		t.Fatalf("url = %s", mock.LastURL("m-emb"))
 	}
 }
 

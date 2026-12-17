@@ -23,6 +23,8 @@ const CachePrefixField = "zr_cache_prefix"
 
 // Features are extracted once per request.
 type Features struct {
+	// Op is the operation: "chat" (default when empty) or "embeddings".
+	Op         string
 	Model      string
 	Caller     string
 	Scene      string
@@ -52,6 +54,103 @@ type Request struct {
 	Body     map[string]json.RawMessage
 	Native   map[string]json.RawMessage
 	Features Features
+	// Embed is set for embedding requests.
+	Embed *Embed
+}
+
+// OpEmbeddings marks an embedding request.
+const OpEmbeddings = "embeddings"
+
+// Embed is an embedding request's input.
+type Embed struct {
+	// Texts are the inputs when they are strings; nil for token arrays.
+	Texts []string
+	// Count is the number of inputs (embeddings the answer must hold).
+	Count int
+	// Dimensions is the requested output size (0: the model's).
+	Dimensions int
+	// Base64 asks for base64-encoded float32 vectors.
+	Base64 bool
+}
+
+// MaxEmbedInputs bounds the inputs of one embedding request.
+const MaxEmbedInputs = 2048
+
+// ParseEmbeddings validates an OpenAI-compatible embeddings body.
+func ParseEmbeddings(data []byte) (*Request, error) {
+	var body map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil || body == nil {
+		return nil, invalid("body must be a JSON object")
+	}
+	r := &Request{Body: body, Embed: &Embed{}, Features: Features{Op: OpEmbeddings, Modalities: map[string]bool{"text": true}, Native: map[string]string{}}}
+	f := &r.Features
+	if raw, ok := body["model"]; ok {
+		if err := json.Unmarshal(raw, &f.Model); err != nil {
+			return nil, invalid("model must be a string")
+		}
+		f.Model = NormalizeModel(f.Model)
+	}
+	if raw, ok := body["stream"]; ok && string(raw) != "null" && string(raw) != "false" {
+		return nil, invalid("embeddings do not stream")
+	}
+	raw := body["input"]
+	var one string
+	var many []string
+	var tokens []json.RawMessage
+	switch {
+	case len(raw) == 0:
+		return nil, invalid("input is required")
+	case json.Unmarshal(raw, &one) == nil:
+		r.Embed.Texts, r.Embed.Count = []string{one}, 1
+	case json.Unmarshal(raw, &many) == nil:
+		r.Embed.Texts, r.Embed.Count = many, len(many)
+	case json.Unmarshal(raw, &tokens) == nil && len(tokens) > 0:
+		// One token array, or a list of them.
+		var ints []int
+		if json.Unmarshal(raw, &ints) == nil {
+			r.Embed.Count = 1
+		} else {
+			var lists [][]int
+			if json.Unmarshal(raw, &lists) != nil {
+				return nil, invalid("input must be a string, a list of strings or token arrays")
+			}
+			r.Embed.Count = len(lists)
+		}
+	default:
+		return nil, invalid("input must be a string, a list of strings or token arrays")
+	}
+	if r.Embed.Count == 0 || r.Embed.Count > MaxEmbedInputs {
+		return nil, invalid("input must hold 1-%d items", MaxEmbedInputs)
+	}
+	for _, t := range r.Embed.Texts {
+		if t == "" {
+			return nil, invalid("input strings must be non-empty")
+		}
+	}
+	if raw, ok := body["dimensions"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &r.Embed.Dimensions); err != nil || r.Embed.Dimensions <= 0 {
+			return nil, invalid("dimensions must be a positive integer")
+		}
+	}
+	if raw, ok := body["encoding_format"]; ok && string(raw) != "null" {
+		var enc string
+		if json.Unmarshal(raw, &enc) != nil || (enc != "float" && enc != "base64") {
+			return nil, invalid("encoding_format must be float or base64")
+		}
+		r.Embed.Base64 = enc == "base64"
+	}
+	if raw, ok := body[NativeField]; ok {
+		delete(body, NativeField)
+		if err := json.Unmarshal(raw, &r.Native); err != nil {
+			return nil, invalid("%s must be an object", NativeField)
+		}
+		for k, v := range r.Native {
+			f.Native[k] = scalar(v)
+		}
+	}
+	return r, nil
 }
 
 // ErrInvalid marks a caller error.

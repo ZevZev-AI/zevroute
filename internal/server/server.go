@@ -88,6 +88,7 @@ var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
+	mux.HandleFunc("POST /v1/embeddings", s.embeddings)
 	mux.HandleFunc("POST /v1/ingress/{codec}", s.ingress)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /health/ready", s.ready)
@@ -207,7 +208,14 @@ func writeError(w http.ResponseWriter, status int, e apiError) {
 	_ = json.NewEncoder(w).Encode(map[string]apiError{"error": e})
 }
 
-func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+func (s *Server) chat(w http.ResponseWriter, r *http.Request) { s.serveOpenAI(w, r, config.OpChat) }
+
+func (s *Server) embeddings(w http.ResponseWriter, r *http.Request) {
+	s.serveOpenAI(w, r, config.OpEmbeddings)
+}
+
+// serveOpenAI handles the OpenAI-compatible endpoints.
+func (s *Server) serveOpenAI(w http.ResponseWriter, r *http.Request, op string) {
 	start := s.Now()
 	reqID := r.Header.Get("X-ZR-Request-Id")
 	if !requestIDPattern.MatchString(reqID) {
@@ -224,7 +232,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, apiError{Code: bodyErrorCode(code), RequestID: reqID})
 		return
 	}
-	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: data}
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: data, op: op}
 	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
 		in.routeKey = rk
 	}
@@ -261,6 +269,8 @@ type chatInput struct {
 	data     []byte
 	// buffered forces a non-streaming response (ingress codecs).
 	buffered bool
+	// op is chat ("" too) or embeddings.
+	op string
 }
 
 // handleChat routes and executes one request and writes the response.
@@ -284,7 +294,21 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 		fail(http.StatusForbidden, "scene_forbidden", false)
 		return
 	}
-	req, err := request.Parse(in.data)
+	op := in.op
+	if op == "" {
+		op = config.OpChat
+	}
+	if op != scene.Operation {
+		writeError(w, http.StatusBadRequest, apiError{Code: "operation_mismatch", Message: "scene " + sceneName + " serves " + scene.Operation, RequestID: reqID})
+		return
+	}
+	var req *request.Request
+	var err error
+	if op == config.OpEmbeddings {
+		req, err = request.ParseEmbeddings(in.data)
+	} else {
+		req, err = request.Parse(in.data)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, apiError{Code: "invalid_request", Message: err.Error(), RequestID: reqID})
 		return
@@ -379,7 +403,7 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	layer := executor.LayerName(res.Layer)
 	trace := telemetry.Trace{
 		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: in.caller, Release: snap.Release,
-		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(s.Mode),
+		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(s.Mode), Operation: f.Op,
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: res.Attempts,
 	}

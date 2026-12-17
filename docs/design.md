@@ -433,7 +433,15 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
 
 `retryable=true` **只**在"请求从未提交到任何上游"时出现（准入拒绝、所有候选在发送前被过滤）。调用方据此决定能否换实例重试，避免把"上游可能已生成"的请求再次提交。
 
-后续协议：`/v1/messages`（Anthropic 兼容）、`/v1/responses`、`/v1/embeddings`（Embedding 场景通常 `replay=full`、无流式，适配成本低）。
+后续协议：`/v1/messages`（Anthropic 兼容）、`/v1/responses`。
+
+**Embedding（M5 已实现）**：`POST /v1/embeddings`，请求与响应都是 OpenAI 格式（`input` 为字符串、字符串数组或 token 数组，`dimensions`、`encoding_format: float|base64`）。约定如下：
+
+- 场景声明 `contract.operation: embeddings`（默认 `chat`），Target 声明 `capabilities.embedding: true`。发布校验要求 Embedding 场景能到达的目标都是 Embedding 模型，聊天场景反之（选择器选出的候选由 planner 按请求过滤，跳过原因 `ineligible:embeddings` / `ineligible:chat`）。端点与场景不符时返回 400 `operation_mismatch`。
+- Embedding 场景不允许 `json_output`、`prompt_variants`、`shadow`、`context_cache` 和带预处理器的目标；不流式。
+- 协议族：`openai` 原样转发到 `{base_url}/embeddings`；`gemini` 转成 `:batchEmbedContents`（仅文本输入，token 数组跳过该目标），`zr_native.task_type` / `title` 经白名单映射；`anthropic` 没有 Embedding，跳过该目标。方言 `endpoint.embeddings_path` 可改路径；方言 `request` 映射操作描述的是聊天请求体，Embedding 请求不执行；错误规则照常生效。
+- 响应校验：向量个数等于输入个数、每个下标恰好一次、向量非空，请求了 `dimensions` 时维度一致；否则记 `invalid_output` 并兜底。跨协议兜底时按调用方的 `encoding_format` 输出（base64 为小端 float32）。
+- 一致性探测对 Embedding 模型执行 `auth`、`embed`、`latency`，聊天专属项跳过。
 
 ### 3.2 处理管线
 

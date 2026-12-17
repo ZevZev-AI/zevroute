@@ -859,7 +859,7 @@ func (s *Server) dashPlan(r *http.Request) (any, error) {
 	if in.RequestID == "" {
 		in.RequestID = "simulated-request"
 	}
-	f := request.Features{Model: request.NormalizeModel(in.Model), Caller: in.Caller, Scene: in.Scene, RequestID: in.RequestID,
+	f := request.Features{Op: sc.Operation, Model: request.NormalizeModel(in.Model), Caller: in.Caller, Scene: in.Scene, RequestID: in.RequestID,
 		RouteKey: in.RouteKey, Modalities: map[string]bool{}, Stream: in.Stream, JSON: in.JSON, Tools: in.Tools, Native: map[string]string{}}
 	if len(in.Modalities) == 0 {
 		f.Modalities["text"] = true

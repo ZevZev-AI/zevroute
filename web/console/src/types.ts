@@ -23,7 +23,7 @@ export interface ShadowSummary { target?: string; ok: boolean; class: string; st
 export interface Trace {
   instance?: string; request_id: string; time: string; scene: string; rule?: string; variant?: string;
   schedules?: string[]; switches?: string[]; caller?: string; release: string; model?: string; modalities: string[];
-  stream: boolean; mode?: string; deadline_ms: number; result: string; fallback_layer: string; total_ms: number;
+  stream: boolean; operation?: string; mode?: string; deadline_ms: number; result: string; fallback_layer: string; total_ms: number;
   attempts: Attempt[];
   shadow?: { rule: string; id: string; generation: number; delivery: string; primary?: ShadowSummary; result: ShadowSummary; agreement?: string };
 }

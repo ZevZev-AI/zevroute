@@ -31,13 +31,14 @@ const (
 	Tools   Item = "tools"   // a forced tool call comes back as tool_calls
 	Invalid Item = "invalid" // an invalid parameter maps to request_invalid
 	Latency Item = "latency" // small-sample P50 / P95
+	Embed   Item = "embed"   // embedding models: one vector per input
 )
 
 // DefaultItems run when none are chosen. Tools is opt-in.
 var DefaultItems = []Item{Auth, Chat, Stream, JSON, Invalid, Latency}
 
 // AllItems lists every item.
-var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Invalid, Latency}
+var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Invalid, Latency, Embed}
 
 // Result is one item's outcome.
 type Result struct {
@@ -84,7 +85,11 @@ type Prober struct {
 const badKey = "zr-probe-invalid-key-0000000000000000"
 
 func (p *Prober) call(ctx context.Context, t *config.CTarget, key credential.Key, body string, jsonRequired bool) (dialect.Result, string, error) {
-	req, err := request.Parse([]byte(body))
+	parse := request.Parse
+	if t.Spec.Capabilities.Embedding {
+		parse = request.ParseEmbeddings
+	}
+	req, err := parse([]byte(body))
 	if err != nil {
 		return dialect.Result{}, "", err
 	}
@@ -131,9 +136,28 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 		return rep
 	}
 	chat := `{"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":16}`
+	embedding := t.Spec.Capabilities.Embedding
+	if embedding {
+		// Embedding models: auth and latency use an embedding request, the
+		// chat check becomes the embedding check, chat-only items skip.
+		chat = `{"input":["probe one","probe two"]}`
+	}
 	for _, it := range items {
 		start := time.Now()
 		r := Result{Item: it}
+		if embedding && it == Chat {
+			it = Embed
+		}
+		if embedding && (it == Stream || it == JSON || it == Tools || it == Invalid) {
+			r.Skipped, r.Detail = true, "not applicable to embedding models"
+			add(r)
+			continue
+		}
+		if !embedding && it == Embed {
+			r.Skipped, r.Detail = true, "not an embedding model"
+			add(r)
+			continue
+		}
 		switch it {
 		case Auth:
 			res, _, _ := p.call(ctx, t, key, chat, false)
@@ -157,6 +181,16 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 			case !r.Pass:
 				r.Detail = describe(res)
 			case res.Usage.Input == 0 && res.Usage.Output == 0:
+				r.Detail = "usage not found in the response (token metrics will be empty)"
+			}
+		case Embed:
+			res, _, _ := p.call(ctx, t, key, chat, false)
+			r.Item = Embed
+			r.Pass = res.Class == outcome.OK
+			switch {
+			case !r.Pass:
+				r.Detail = describe(res)
+			case res.Usage.Input == 0:
 				r.Detail = "usage not found in the response (token metrics will be empty)"
 			}
 		case Stream:
