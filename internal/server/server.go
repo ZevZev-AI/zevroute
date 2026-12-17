@@ -173,7 +173,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	plan := planner.Build(scene, *f, executor.HealthView{Breakers: s.Executor.Breakers}, start)
+	penv := planner.Env{Health: executor.HealthView{Breakers: s.Executor.Breakers}, Targets: snap.Targets}
+	if s.Executor.Switches != nil {
+		penv.Switches = s.Executor.Switches()
+	}
+	plan := planner.BuildEnv(scene, *f, penv, start)
 	release, reason := s.Admission.Acquire(sceneName, scene.Spec.MaxConcurrency, plan.Priority)
 	if reason != "" {
 		s.Metrics.Admission.WithLabelValues(sceneName, reason).Inc()
@@ -215,7 +219,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	end := s.Now()
 	layer := executor.LayerName(out.Layer)
 	trace := telemetry.Trace{
-		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Caller: caller, Release: snap.Release,
+		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: caller, Release: snap.Release,
 		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream,
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: out.Attempts,

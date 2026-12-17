@@ -36,6 +36,7 @@ type Trace struct {
 	Rule          string    `json:"rule,omitempty"`
 	Variant       string    `json:"variant,omitempty"`
 	Schedules     []string  `json:"schedules,omitempty"`
+	Switches      []string  `json:"switches,omitempty"`
 	Caller        string    `json:"caller,omitempty"`
 	Release       string    `json:"release"`
 	Model         string    `json:"model,omitempty"`
@@ -65,6 +66,8 @@ type Metrics struct {
 	ConfigRejects prometheus.Counter
 	StateErrors   *prometheus.CounterVec
 	Secrets       *prometheus.GaugeVec
+	Switches      prometheus.Gauge
+	SwitchesStale prometheus.Gauge
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -88,9 +91,11 @@ func NewMetrics() *Metrics {
 		ConfigRejects: prometheus.NewCounter(prometheus.CounterOpts{Name: "zevroute_config_rejected_total"}),
 		StateErrors:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_state_store_errors_total"}, []string{"op"}),
 		Secrets:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_secrets"}, []string{"state"}),
+		Switches:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches", Help: "operational switches held by this instance"}),
+		SwitchesStale: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches_stale", Help: "1 when the switch store has not been reached within --switch-stale-after"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
-		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets)
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale)
 	return m
 }
 

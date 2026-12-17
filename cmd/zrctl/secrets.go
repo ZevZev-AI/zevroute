@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,73 +12,12 @@ import (
 	"text/tabwriter"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 )
 
 const maxSecretBytes = 64 << 10
-
-func etcdClient(endpoints string) (*clientv3.Client, error) {
-	if endpoints == "" {
-		return nil, errors.New("--etcd is required")
-	}
-	return clientv3.New(clientv3.Config{Endpoints: strings.Split(endpoints, ","), DialTimeout: 5 * time.Second})
-}
-
-// secretsFlags are shared by every secrets subcommand.
-type secretsFlags struct {
-	fs       *flag.FlagSet
-	etcd     *string
-	prefix   *string
-	client   *clientv3.Client
-	kv       secrets.AdminKV
-	cancel   context.CancelFunc
-	ctx      context.Context
-	username string
-}
-
-func newSecretsFlags(name string) *secretsFlags {
-	fs := flag.NewFlagSet("secrets "+name, flag.ExitOnError)
-	return &secretsFlags{
-		fs:     fs,
-		etcd:   fs.String("etcd", os.Getenv("ZEVROUTE_ETCD"), "etcd endpoints (default $ZEVROUTE_ETCD)"),
-		prefix: fs.String("prefix", "/zevroute/v1", "key prefix"),
-	}
-}
-
-// parse parses flags (interspersed with positional arguments) and connects.
-func (f *secretsFlags) parse(args []string) ([]string, error) {
-	var pos []string
-	for {
-		_ = f.fs.Parse(args)
-		args = f.fs.Args()
-		if len(args) == 0 {
-			break
-		}
-		pos = append(pos, args[0])
-		args = args[1:]
-	}
-	cli, err := etcdClient(*f.etcd)
-	if err != nil {
-		return nil, err
-	}
-	f.client, f.kv = cli, store.EtcdAdmin{Client: cli}
-	f.ctx, f.cancel = context.WithTimeout(context.Background(), 30*time.Second)
-	f.username = os.Getenv("USER")
-	return pos, nil
-}
-
-func (f *secretsFlags) close() {
-	if f.cancel != nil {
-		f.cancel()
-	}
-	if f.client != nil {
-		_ = f.client.Close()
-	}
-}
 
 func secretsCmd(args []string) error {
 	if len(args) == 0 {
@@ -113,7 +51,7 @@ func secretsKeygen(args []string, rotate bool) error {
 	if rotate {
 		name = "rotate"
 	}
-	f := newSecretsFlags(name)
+	f := newCtl("secrets " + name)
 	out := f.fs.String("out", "", "file to write the new private key to (must not exist)")
 	if _, err := f.parse(args); err != nil {
 		return err
@@ -195,7 +133,7 @@ func readSecret(fromEnv string) (string, error) {
 }
 
 func secretsPut(args []string) error {
-	f := newSecretsFlags("put")
+	f := newCtl("secrets put")
 	fromEnv := f.fs.String("from-env", "", "read the value from this environment variable instead of stdin")
 	pos, err := f.parse(args)
 	if err != nil {
@@ -221,7 +159,7 @@ func secretsPut(args []string) error {
 }
 
 func secretsList(args []string) error {
-	f := newSecretsFlags("list")
+	f := newCtl("secrets list")
 	jsonOut := f.fs.Bool("json", false, "JSON output")
 	if _, err := f.parse(args); err != nil {
 		return err
@@ -273,7 +211,7 @@ func activeSnapshot(ctx context.Context, kv secrets.AdminKV, prefix string) (*co
 }
 
 func secretsDelete(args []string) error {
-	f := newSecretsFlags("delete")
+	f := newCtl("secrets delete")
 	force := f.fs.Bool("force", false, "delete even if the active release references it")
 	pos, err := f.parse(args)
 	if err != nil {
@@ -309,7 +247,7 @@ func secretsDelete(args []string) error {
 }
 
 func secretsActivate(args []string) error {
-	f := newSecretsFlags("activate")
+	f := newCtl("secrets activate")
 	pos, err := f.parse(args)
 	if err != nil {
 		return err
@@ -326,7 +264,7 @@ func secretsActivate(args []string) error {
 }
 
 func secretsReseal(args []string) error {
-	f := newSecretsFlags("reseal")
+	f := newCtl("secrets reseal")
 	keys := f.fs.String("key", "", "comma-separated private key files able to open the old secrets")
 	if _, err := f.parse(args); err != nil {
 		return err
@@ -346,22 +284,6 @@ func secretsReseal(args []string) error {
 	fmt.Printf("resealed %d secrets to the active key\n", n)
 	if len(failed) > 0 {
 		return fmt.Errorf("could not open %d secrets with the given keys: %s", len(failed), strings.Join(failed, ", "))
-	}
-	return nil
-}
-
-// checkSecrets fails publish when the release references missing secrets.
-func checkSecrets(ctx context.Context, cli *clientv3.Client, prefix string, snap *config.Snapshot) error {
-	ids := snap.SecretIDs()
-	if len(ids) == 0 {
-		return nil
-	}
-	missing, err := secrets.Missing(ctx, store.EtcdAdmin{Client: cli}, prefix, ids)
-	if err != nil {
-		return err
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("release references secrets that do not exist: %s (create them with zrctl secrets put, or pass --allow-missing-secrets)", strings.Join(missing, ", "))
 	}
 	return nil
 }

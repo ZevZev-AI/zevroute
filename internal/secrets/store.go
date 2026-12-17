@@ -6,23 +6,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ZevZev-AI/zevroute/internal/kv"
 )
 
-// Event is one change under the secrets prefix.
-type Event struct {
-	Key      string
-	Value    []byte
-	Deleted  bool
-	Revision int64
-	// Err ends the watch; the store resynchronizes.
-	Err error
-}
+// Event is a change under the secrets prefix.
+type Event = kv.Event
 
 // Source is the gateway's read-only view of the store.
-type Source interface {
-	ListPrefix(ctx context.Context, prefix string) (map[string][]byte, int64, error)
-	WatchPrefix(ctx context.Context, prefix string, afterRevision int64) <-chan Event
-}
+type Source = kv.Source
 
 // Store keeps decrypted secrets in memory and follows changes. Plaintext
 // never leaves the process.
@@ -101,6 +93,8 @@ func (s *Store) changed() {
 
 // Sync loads every secret once and returns the revision to watch from.
 func (s *Store) Sync(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	all, rev, err := s.Source.ListPrefix(ctx, s.Prefix+Prefix)
 	if err != nil {
 		return 0, err
