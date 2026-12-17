@@ -1,0 +1,207 @@
+// Command zevroute runs the ZevRoute data plane (and, from M2, the console).
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"sigs.k8s.io/yaml"
+
+	"github.com/ZevZev-AI/zevroute/internal/admission"
+	"github.com/ZevZev-AI/zevroute/internal/breaker"
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/dialect"
+	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/server"
+	"github.com/ZevZev-AI/zevroute/internal/state"
+	"github.com/ZevZev-AI/zevroute/internal/store"
+	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+)
+
+var version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "serve":
+		if err := serve(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "zevroute:", err)
+			os.Exit(1)
+		}
+	case "version":
+		fmt.Println(version)
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute version")
+	os.Exit(2)
+}
+
+type callersFile struct {
+	Callers []struct {
+		Name  string `json:"name"`
+		Token string `json:"token"`
+	} `json:"callers"`
+}
+
+func loadCallers(path string) ([]server.Caller, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var f callersFile
+	if err := yaml.UnmarshalStrict(data, &f); err != nil {
+		return nil, err
+	}
+	var out []server.Caller
+	for _, c := range f.Callers {
+		if c.Name == "" {
+			return nil, errors.New("caller name is required")
+		}
+		tok, err := credential.ResolveRef(c.Token)
+		if err != nil {
+			return nil, fmt.Errorf("caller %q: token %s unavailable", c.Name, c.Token)
+		}
+		if len(tok) < 16 {
+			return nil, fmt.Errorf("caller %q: token must be at least 16 characters", c.Name)
+		}
+		out = append(out, server.Caller{Name: c.Name, Token: tok})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no callers configured")
+	}
+	return out, nil
+}
+
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	listen := fs.String("listen", ":8080", "API listen address")
+	adminListen := fs.String("admin-listen", "127.0.0.1:9090", "admin (metrics/traces) listen address")
+	etcdEndpoints := fs.String("etcd", "", "comma-separated etcd endpoints (empty: file mode)")
+	etcdPrefix := fs.String("etcd-prefix", "/zevroute/v1", "etcd key prefix")
+	etcdCA := fs.String("etcd-cacert", "", "etcd CA certificate")
+	etcdCert := fs.String("etcd-cert", "", "etcd client certificate")
+	etcdKey := fs.String("etcd-key", "", "etcd client key")
+	lkgPath := fs.String("lkg", "", "last-known-good file (default: none)")
+	bootstrap := fs.String("config", "", "bootstrap/file-mode configuration")
+	callersPath := fs.String("callers", "", "callers file (required)")
+	maxInflight := fs.Int("max-inflight", 512, "instance concurrency limit")
+	drainTimeout := fs.Duration("drain-timeout", 5*time.Minute, "time allowed for accepted requests on shutdown")
+	_ = fs.Parse(args)
+
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if *callersPath == "" {
+		return errors.New("--callers is required")
+	}
+	callers, err := loadCallers(*callersPath)
+	if err != nil {
+		return fmt.Errorf("callers: %w", err)
+	}
+
+	metrics := telemetry.NewMetrics()
+	loader := &store.Loader{
+		Prefix: *etcdPrefix, LKGPath: *lkgPath, Bootstrap: *bootstrap, Log: log,
+		OnLoad: func(s *config.Snapshot) {
+			metrics.ReleaseInfo.Reset()
+			metrics.ReleaseInfo.WithLabelValues(s.Release, s.Source).Set(1)
+		},
+		OnReject: func(string, error) { metrics.ConfigRejects.Inc() },
+	}
+	if *etcdEndpoints != "" {
+		cfg := clientv3.Config{Endpoints: strings.Split(*etcdEndpoints, ","), DialTimeout: 5 * time.Second, Logger: nil}
+		if *etcdCA != "" {
+			tlsCfg, err := etcdTLS(*etcdCA, *etcdCert, *etcdKey)
+			if err != nil {
+				return err
+			}
+			cfg.TLS = tlsCfg
+		}
+		cli, err := clientv3.New(cfg)
+		if err != nil {
+			return fmt.Errorf("etcd: %w", err)
+		}
+		defer cli.Close()
+		loader.KV = store.EtcdKV{Client: cli}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := loader.Start(ctx); err != nil {
+		log.Error("no configuration at startup; not ready", "error", err)
+	}
+	go loader.Run(ctx)
+
+	adm := admission.New(*maxInflight)
+	srv := &server.Server{
+		Callers:   callers,
+		Snapshot:  loader.Current,
+		Admission: adm,
+		Executor: &executor.Executor{
+			Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: credential.NewPools(),
+			State: state.NewLocal(), Metrics: metrics, Now: time.Now,
+		},
+		Metrics: metrics,
+		Traces:  telemetry.NewRing(10000),
+		Log:     log,
+		Now:     time.Now,
+	}
+	api := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	admin := &http.Server{Addr: *adminListen, Handler: srv.AdminHandler(), ReadHeaderTimeout: 10 * time.Second}
+	errs := make(chan error, 2)
+	go func() { errs <- api.ListenAndServe() }()
+	go func() { errs <- admin.ListenAndServe() }()
+	log.Info("zevroute started", "version", version, "listen", *listen, "admin", *adminListen)
+
+	select {
+	case err := <-errs:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+	}
+	log.Info("draining", "timeout", drainTimeout.String())
+	adm.Drain()
+	sctx, cancel := context.WithTimeout(context.Background(), *drainTimeout)
+	defer cancel()
+	_ = api.Shutdown(sctx)
+	_ = admin.Shutdown(sctx)
+	return nil
+}
+
+func etcdTLS(ca, cert, key string) (*tls.Config, error) {
+	pem, err := os.ReadFile(ca)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("etcd-cacert: no certificates")
+	}
+	cfg := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	if cert != "" {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+	return cfg, nil
+}

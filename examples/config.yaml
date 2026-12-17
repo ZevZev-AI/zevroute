@@ -1,0 +1,60 @@
+# ZevRoute example release: three upstreams behind one mock, two scenes.
+schema_version: 1
+defaults:
+  min_start_ms: 200
+
+providers:
+  discount-relay:
+    dialect: openai
+    base_url: http://mockupstream:8000/v1
+    fault_domain: vendor-x
+    credentials:
+      - {ref: env://RELAY_KEY_1, alias: relay-1}
+      - {ref: env://RELAY_KEY_2, alias: relay-2}
+  official:
+    dialect: openai
+    base_url: http://mockupstream:8000/v1
+    fault_domain: vendor-x-official
+    credentials: [{ref: env://OFFICIAL_KEY, alias: official-1}]
+  self-hosted:
+    dialect: openai
+    base_url: http://mockupstream:8000/v1
+    fault_domain: self
+
+targets:
+  flash@relay:    {provider: discount-relay, model: flash-relay,    capabilities: {json: true, modalities: [image]}}
+  flash@official: {provider: official,       model: flash-official, capabilities: {json: true, modalities: [image, video, audio]}}
+  small@self:     {provider: self-hosted,    model: small-self,     capabilities: {json: true}}
+
+scenes:
+  comment-moderation:
+    budget_ms: 8000
+    priority: critical
+    replay: full
+    contract: {modalities: [text], json_output: true}
+    on_content_filter: next
+    on_exhausted: {action: static, body: {decision: needs_human_review}}
+    chain:
+      - name: discount
+        candidates: [{target: flash@relay}]
+        attempt_timeout_ms: 3000
+        ttft_timeout_ms: 1500
+      - name: official
+        candidates: [{target: flash@official}]
+        attempt_timeout_ms: 3000
+        guarantee_ms: 2500
+      - name: degraded
+        candidates: [{target: small@self}]
+        attempt_timeout_ms: 1500
+        guarantee_ms: 1500
+
+  post-analysis:
+    budget_ms: 60000
+    replay: definite_only
+    chain:
+      - name: discount
+        candidates: [{target: flash@relay, weight: 70}, {target: flash@official, weight: 30}]
+        attempt_timeout_ms: 30000
+        guarantee_ms: 20000
+      - name: official
+        candidates: [{target: flash@official}]
