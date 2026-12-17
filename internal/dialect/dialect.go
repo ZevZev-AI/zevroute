@@ -46,6 +46,8 @@ type Call struct {
 	Commit func(h http.Header)
 	// Model is the upstream model name after dialect mapping (set by Do).
 	Model string
+	// Prompt is the scene's prompt variant for this target, if any.
+	Prompt *config.CPrompt
 }
 
 // Usage reports tokens when the upstream returns them.

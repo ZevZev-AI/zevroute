@@ -132,8 +132,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `rename_model` | 逻辑模型 → 上游模型 ID |
 | `drop_params` / `clamp_params` | 删除不支持的参数；截断上限（如 `max_tokens`） |
 | `map_reasoning` | 统一推理参数 → 上游推理参数（档位 / token 预算互转） |
-| `set_headers` | 注入**非密钥**请求头（如服务档位 `X-Traffic-Type: flex`）；密钥类头只能来自凭据池 |
-| `prompt_variant` | 使用场景为该目标声明的提示词变体，见 §2.3 `prompt_variants` |
+| `headers`（即 `set_headers`） | 注入**非密钥**请求头（如服务档位 `X-Traffic-Type: flex`）；Provider 与 Target 均可声明，Target 覆盖 Provider；密钥类头只能来自凭据池，校验时拒绝 |
 
 ### 2.3 Scene（业务场景）
 
@@ -149,7 +148,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `hash` | 分桶算法，`zr_v1`（默认）或 `compat`（兼容既有系统的分桶结果），见 §3.4 |
 | `rules` | 场景内匹配规则：按请求模型、调用方、请求特征选择不同的 chain 或覆盖参数，见 §2.7 |
 | `chain` | 默认兜底链（有序 stages），没有规则命中时使用 |
-| `prompt_variants` | 可选：`{<target>: {mode: replace_system \| prepend_system \| replace_messages_template, ref: prompts/x.md}}`。某些渠道需要不同提示词才能达到同等效果时使用；变体由配置包携带并参与 Release 校验与 diff |
+| `prompt_variants` | 可选：`{<target>: {prompt: <名称>, mode: replace_system \| prepend_system \| append_system}}`，提示词正文放在文档顶层 `prompts: {<名称>: <文本>}`。某些渠道需要不同提示词才能达到同等效果时使用。提示词随 Release 携带，参与校验与 diff；每次尝试只改写发给该目标的请求，兜底到其他目标时仍是原始提示词 |
 | `variants` | 可选：按百分比切流到不同 chain（灰度新渠道、A/B），见 §3.4 |
 | `schedules` | 可选：按时间窗（时区 + busy/idle）覆盖候选权重 |
 | `on_content_filter` | 上游安全拦截时 `terminal`（默认）或 `next` |
@@ -1010,8 +1009,8 @@ targets:
 | `Preprocessor` | `media`（下载/转存/签名/内联/压缩） | PII 脱敏、提示词裁剪 |
 | `ObjectStore` | 无 | S3 兼容存储、GCS（媒体转存目标） |
 | `ContextCacheDriver` | 无 | 各上游的显式缓存创建/删除 API |
-| `IngressCodec` | 无 | 既有系统的私有请求/响应格式 |
-| `ConfigImporter` | 无 | 既有路由配置 → Release 的转译器（§16） |
+| `IngressCodec`（`pkg/ingress`） | 无 | 既有系统的私有请求/响应格式；`POST /v1/ingress/<name>`，始终非流式 |
+| `ConfigImporter`（`pkg/importer`） | 无 | 既有路由配置 → Release 的转译器（§16）；可选实现 `LogConverter` 供决策回放 |
 
 ---
 
@@ -1019,9 +1018,13 @@ targets:
 
 ```
 zevroute/
-├── cmd/
-│   ├── zevroute/             serve / console / shadow-worker 子命令
-│   └── zrctl/                运维 CLI
+├── cmd/                      两个二进制的 main，只调用 app/*
+├── app/
+│   ├── gateway/              zevroute：serve / console / shadow-worker 子命令（公开包，私有构建可复用）
+│   └── zrctl/                运维 CLI（同上）
+├── pkg/                      公开扩展接口：私有构建注册实现后链接 app/*
+│   ├── ingress/              IngressCodec 接口与注册表
+│   └── importer/             ConfigImporter / LogConverter 接口与注册表
 ├── internal/
 │   ├── config/               schema、解码、语义校验、编译为路由表
 │   ├── release/              Release 发布/回滚/CAS/审计（zrctl 与 console 共用）
@@ -1042,8 +1045,6 @@ zevroute/
 │   ├── state/                StateStore：local / redis（配额、共享熔断、缓存注册表）
 │   ├── preprocess/           预处理管线与 media 预处理器
 │   ├── ctxcache/             显式上下文缓存
-│   ├── ingress/              接入编解码（openai_chat、IngressCodec 插件）
-│   ├── importer/             配置转译器与对齐报告（§16）
 │   ├── telemetry/            指标、attempt trace、环形缓冲
 │   └── console/              Console API
 ├── web/console/              React + Vite（构建产物 go:embed）
@@ -1160,7 +1161,7 @@ zrctl import --from <format> --input legacy-routing.json --out release.yaml --re
 
 ### 16.3 对齐验证与切流
 
-1. **决策回放**：用既有系统的请求日志（场景、模型、调用方、请求 ID、特征、时间）驱动新 planner，对比"首选渠道"与既有系统的实际选择。兼容分桶下，首选渠道一致率应为 100%；不一致的样本逐条进入报告。
+1. **决策回放**：用既有系统的请求日志（场景、模型、调用方、请求 ID、特征、时间）驱动新 planner，对比"首选渠道"与既有系统的实际选择。兼容分桶下，首选渠道一致率应为 100%；不一致的样本逐条进入报告。命令：`zrctl replay --config release.yaml --log requests.jsonl [--from <format>] [--min-rate 1.0]`。日志可以是 `importer.Record` 的 JSON Lines；也可以是既有系统的原始格式，由转译器实现 `LogConverter` 来读取。回放时所有目标都按健康、无开关处理，只比较路由策略本身。
 2. **兜底行为对照**：在 mockupstream 中复现既有系统的典型故障（渠道超时、429、5xx、连接拒绝、配额满、断路器打开），对比两侧 attempt 序列。
 3. **镜像运行**：旧网关把一小部分真实请求镜像给新网关。新网关以 `--mode plan-only` 运行时只计算并记录选路计划、不调用上游（零成本）；以 `--mode mirror` 运行时真实调用但结果只用于对比、不返回调用方（有成本，需限比例）。
 4. **按场景切流**：调用方侧按场景 1% → 10% → 50% → 100% 切到新网关；回退 = 把该场景切回旧网关。切流期间两侧使用同一份转译后的策略，变更冻结或双写。

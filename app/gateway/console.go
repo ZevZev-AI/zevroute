@@ -1,4 +1,4 @@
-package main
+package gateway
 
 import (
 	"context"
@@ -78,7 +78,7 @@ func consoleCmd(args []string) error {
 			errs <- hs.ListenAndServe()
 		}
 	}()
-	log.Info("zevroute console started", "version", version, "listen", *listen, "users", len(users))
+	log.Info("zevroute console started", "version", Version, "listen", *listen, "users", len(users))
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {

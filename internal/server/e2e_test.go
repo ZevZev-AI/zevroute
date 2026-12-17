@@ -85,7 +85,17 @@ dialects:
     auth: {type: query, name: key}
 chains:
   only-b: [{name: new, candidates: [{target: b}]}]
+prompts:
+  strict-json: "Answer with one JSON object and nothing else."
+  terse: "Be terse."
 scenes:
+  prompted:
+    budget_ms: 3000
+    prompt_variants:
+      b:  {prompt: strict-json, mode: prepend_system}
+      an: {prompt: terse}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: a}, {target: b}, {target: an}]}
   basic:
     budget_ms: 3000
     chain:
@@ -195,6 +205,7 @@ type harness struct {
 	url  string
 	exec *executor.Executor
 	ring *telemetry.Ring
+	srv  *server.Server
 }
 
 func newHarness(t *testing.T) *harness {
@@ -243,7 +254,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 	}
 	gw := httptest.NewServer(srv.Handler())
 	t.Cleanup(gw.Close)
-	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring}
+	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv}
 }
 
 type reply struct {

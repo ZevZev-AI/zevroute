@@ -50,6 +50,33 @@ type Server struct {
 	Traces    *telemetry.Ring
 	Log       *slog.Logger
 	Now       func() time.Time
+	// Mode is normal (default), plan-only or mirror (design §16.3).
+	Mode Mode
+}
+
+// Mode selects how much of a request the gateway performs.
+type Mode string
+
+const (
+	// ModeNormal routes and serves requests.
+	ModeNormal Mode = ""
+	// ModePlanOnly computes and records the routing plan without calling
+	// any upstream (zero cost); the response is the plan.
+	ModePlanOnly Mode = "plan-only"
+	// ModeMirror calls upstreams for real but returns only the outcome,
+	// for comparing against a gateway that mirrors its traffic here.
+	ModeMirror Mode = "mirror"
+)
+
+// ParseMode validates a --mode flag.
+func ParseMode(v string) (Mode, error) {
+	switch Mode(v) {
+	case ModeNormal, "normal":
+		return ModeNormal, nil
+	case ModePlanOnly, ModeMirror:
+		return Mode(v), nil
+	}
+	return "", fmt.Errorf("mode must be normal, plan-only or mirror")
 }
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
@@ -58,6 +85,7 @@ var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
+	mux.HandleFunc("POST /v1/ingress/{codec}", s.ingress)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /health/ready", s.ready)
 	return mux
@@ -183,50 +211,87 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		reqID = rand.Text()
 	}
 	w.Header().Set("X-ZR-Request-Id", reqID)
-	fail := func(status int, code string, retryable bool) {
-		writeError(w, status, apiError{Code: code, Retryable: retryable, RequestID: reqID})
-	}
-
 	caller, ok := s.authenticate(r)
 	if !ok {
-		fail(http.StatusUnauthorized, "unauthorized", false)
+		writeError(w, http.StatusUnauthorized, apiError{Code: "unauthorized", RequestID: reqID})
 		return
+	}
+	data, code := readBody(w, r)
+	if code != 0 {
+		writeError(w, code, apiError{Code: bodyErrorCode(code), RequestID: reqID})
+		return
+	}
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: data}
+	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
+		in.routeKey = rk
+	}
+	s.handleChat(r.Context(), w, in)
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, http.StatusRequestEntityTooLarge
+		}
+		return nil, http.StatusBadRequest
+	}
+	return data, 0
+}
+
+func bodyErrorCode(status int) string {
+	if status == http.StatusRequestEntityTooLarge {
+		return "request_too_large"
+	}
+	return "invalid_request"
+}
+
+// chatInput is an authenticated request with its body read.
+type chatInput struct {
+	start    time.Time
+	caller   string
+	scene    string
+	reqID    string
+	routeKey string
+	deadline time.Time
+	data     []byte
+	// buffered forces a non-streaming response (ingress codecs).
+	buffered bool
+}
+
+// handleChat routes and executes one request and writes the response.
+func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in chatInput) {
+	start, reqID := in.start, in.reqID
+	fail := func(status int, code string, retryable bool) {
+		writeError(w, status, apiError{Code: code, Retryable: retryable, RequestID: reqID})
 	}
 	snap := s.Snapshot()
 	if snap == nil {
 		fail(http.StatusServiceUnavailable, "configuration_unavailable", true)
 		return
 	}
-	sceneName := r.Header.Get("X-ZR-Scene")
+	sceneName := in.scene
 	scene := snap.Scenes[sceneName]
 	if scene == nil {
 		fail(http.StatusBadRequest, "unknown_scene", false)
 		return
 	}
-	if len(scene.Callers) > 0 && !scene.Callers[caller] {
+	if len(scene.Callers) > 0 && !scene.Callers[in.caller] {
 		fail(http.StatusForbidden, "scene_forbidden", false)
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			fail(http.StatusRequestEntityTooLarge, "request_too_large", false)
-			return
-		}
-		fail(http.StatusBadRequest, "invalid_request", false)
-		return
-	}
-	req, err := request.Parse(data)
+	req, err := request.Parse(in.data)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, apiError{Code: "invalid_request", Message: err.Error(), RequestID: reqID})
 		return
 	}
 	f := &req.Features
-	f.Caller, f.Scene, f.RequestID = caller, sceneName, reqID
-	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
-		f.RouteKey = rk
+	if in.buffered && f.Stream {
+		f.Stream = false
+		req.Body["stream"] = json.RawMessage("false")
 	}
+	f.Caller, f.Scene, f.RequestID, f.RouteKey = in.caller, sceneName, reqID, in.routeKey
 	if len(scene.Modalities) > 0 {
 		for m := range f.Modalities {
 			if !scene.Modalities[m] {
@@ -241,6 +306,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		penv.Switches = s.Executor.Switches()
 	}
 	plan := planner.BuildEnv(scene, *f, penv, start)
+	if s.Mode == ModePlanOnly {
+		s.planOnly(w, snap, plan, *f, start)
+		return
+	}
 	release, reason := s.Admission.Acquire(sceneName, scene.Spec.MaxConcurrency, plan.Priority)
 	if reason != "" {
 		s.Metrics.Admission.WithLabelValues(sceneName, reason).Inc()
@@ -251,46 +320,60 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	s.Metrics.Inflight.WithLabelValues(sceneName).Inc()
 	defer s.Metrics.Inflight.WithLabelValues(sceneName).Dec()
 
-	b := budget.New(start, plan.Budget, callerDeadline(r, start), 300*time.Millisecond, snap.Defaults.MaxReserveRatio)
-	ctx, cancel := context.WithDeadline(r.Context(), b.Deadline)
+	b := budget.New(start, plan.Budget, in.deadline, 300*time.Millisecond, snap.Defaults.MaxReserveRatio)
+	ctx, cancel := context.WithDeadline(parent, b.Deadline)
 	defer cancel()
 
-	out := s.Executor.Execute(ctx, executor.Input{Plan: plan, Req: req, Snapshot: snap, Budget: b}, w)
+	out := w
+	var sink *discardWriter
+	if s.Mode == ModeMirror {
+		// Mirror: call upstreams for real, but the caller (the old gateway
+		// mirroring its traffic) only gets the outcome, never the content.
+		sink = &discardWriter{h: http.Header{}}
+		out = sink
+	}
+	res := s.Executor.Execute(ctx, executor.Input{Plan: plan, Req: req, Snapshot: snap, Budget: b}, out)
 	result := "ok"
 	switch {
-	case out.Committed && out.Class == outcome.OK:
-	case out.Committed:
-		result = string(out.Class)
-	case out.Static != nil:
+	case res.Committed && res.Class == outcome.OK:
+	case res.Committed:
+		result = string(res.Class)
+	case res.Static != nil:
 		result = "exhausted_static"
-		status := out.Static.Status
-		if status == 0 {
-			status = http.StatusOK
+		if sink == nil {
+			status := res.Static.Status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-ZR-Fallback", "exhausted-static")
+			w.Header().Set("X-ZR-Release", snap.Release)
+			w.WriteHeader(status)
+			_, _ = w.Write(res.Static.Body)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-ZR-Fallback", "exhausted-static")
-		w.Header().Set("X-ZR-Release", snap.Release)
-		w.WriteHeader(status)
-		_, _ = w.Write(out.Static.Body)
 	default:
-		result = out.Code
-		if out.Class != outcome.Cancelled {
-			writeError(w, out.Status, apiError{Code: out.Code, Retryable: out.Retryable, RequestID: reqID, Attempts: out.Attempts})
+		result = res.Code
+		if res.Class != outcome.Cancelled && sink == nil {
+			writeError(w, res.Status, apiError{Code: res.Code, Retryable: res.Retryable, RequestID: reqID, Attempts: res.Attempts})
 		}
 	}
 
 	end := s.Now()
-	layer := executor.LayerName(out.Layer)
+	layer := executor.LayerName(res.Layer)
 	trace := telemetry.Trace{
-		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: caller, Release: snap.Release,
-		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream,
+		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: in.caller, Release: snap.Release,
+		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(s.Mode),
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
-		TotalMS: end.Sub(start).Milliseconds(), Attempts: out.Attempts,
+		TotalMS: end.Sub(start).Milliseconds(), Attempts: res.Attempts,
 	}
 	s.Traces.Add(trace)
 	s.Metrics.Requests.WithLabelValues(sceneName, plan.Variant, result, layer).Inc()
 	s.Metrics.RequestDur.WithLabelValues(sceneName, result).Observe(end.Sub(start).Seconds())
 	s.Log.Info("request", "trace", trace)
+	if sink != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(mirrorResult{RequestID: reqID, Result: result, FallbackLayer: layer, Target: sink.h.Get("X-ZR-Target"), TotalMS: trace.TotalMS, Attempts: res.Attempts})
+	}
 }
 
 func callerDeadline(r *http.Request, now time.Time) time.Time {

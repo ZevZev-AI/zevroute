@@ -23,6 +23,9 @@ type Document struct {
 	Scenes        map[string]Scene    `json:"scenes"`
 	// Dialects add to or override the built-in dialect catalog by name.
 	Dialects map[string]Dialect `json:"dialects,omitempty"`
+	// Prompts are named prompt texts that scenes use in prompt_variants.
+	// They travel with the release, so they are validated and diffed.
+	Prompts map[string]string `json:"prompts,omitempty"`
 }
 
 // Defaults apply wherever a scene, stage or provider leaves a field unset.
@@ -152,7 +155,28 @@ type Scene struct {
 	ChainRef        string     `json:"chain_ref,omitempty"`
 	Schedules       []Schedule `json:"schedules,omitempty"`
 	Variants        []Variant  `json:"variants,omitempty"`
+	// PromptVariants rewrite the system prompt for specific targets, keyed
+	// by target name: some channels need a different prompt to perform the
+	// same task. Other targets get the caller's messages unchanged.
+	PromptVariants map[string]PromptVariant `json:"prompt_variants,omitempty"`
 }
+
+// PromptVariant names a prompt from the document's prompts and how to apply
+// it to the caller's system messages.
+type PromptVariant struct {
+	// Mode: replace_system (default) drops the caller's system messages and
+	// puts the prompt first; prepend_system and append_system add the prompt
+	// before or after them.
+	Mode   string `json:"mode,omitempty"`
+	Prompt string `json:"prompt"`
+}
+
+// Prompt variant modes.
+const (
+	PromptReplaceSystem = "replace_system"
+	PromptPrependSystem = "prepend_system"
+	PromptAppendSystem  = "append_system"
+)
 
 // Schedule overrides candidate weights of a stage during busy hours.
 // Outside the windows the declared weights apply.

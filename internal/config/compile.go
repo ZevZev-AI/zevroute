@@ -95,6 +95,15 @@ type CScene struct {
 	OnExhausted *Exhausted
 	Schedules   []*CSchedule
 	Variants    []*CVariant
+	// Prompts are the prompt variants by target name.
+	Prompts map[string]*CPrompt
+}
+
+// CPrompt is a resolved prompt variant.
+type CPrompt struct {
+	Name string
+	Mode string
+	Text string
 }
 
 // CVariant is a compiled variant: BasisPoints out of 10000 requests.
@@ -405,6 +414,15 @@ func Compile(doc *Document) (*Snapshot, error) {
 		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native}
 	}
 
+	for name, text := range doc.Prompts {
+		if !namePattern.MatchString(name) {
+			e.add("prompt %q: invalid name", name)
+		}
+		if strings.TrimSpace(text) == "" || len(text) > maxPromptBytes {
+			e.add("prompt %q: must be non-empty and at most %d bytes", name, maxPromptBytes)
+		}
+	}
+
 	chains := map[string][]*CStage{}
 	for name, stages := range doc.Chains {
 		chains[name] = compileChain(&e, snap, "chain "+name, stages)
@@ -550,6 +568,27 @@ func Compile(doc *Document) (*Snapshot, error) {
 		}
 		for i, sc := range s.Schedules {
 			cs.Schedules = append(cs.Schedules, compileSchedule(&e, fmt.Sprintf("%s schedule[%d]", where, i), sc, stagesByName[sc.Stage]))
+		}
+		for target, pv := range s.PromptVariants {
+			pw := fmt.Sprintf("%s prompt_variants[%s]", where, target)
+			if snap.Targets[target] == nil {
+				e.add("%s: unknown target", pw)
+			}
+			mode := pv.Mode
+			if mode == "" {
+				mode = PromptReplaceSystem
+			}
+			if mode != PromptReplaceSystem && mode != PromptPrependSystem && mode != PromptAppendSystem {
+				e.add("%s: mode must be replace_system, prepend_system or append_system", pw)
+			}
+			text, ok := doc.Prompts[pv.Prompt]
+			if !ok {
+				e.add("%s: unknown prompt %q", pw, pv.Prompt)
+			}
+			if cs.Prompts == nil {
+				cs.Prompts = map[string]*CPrompt{}
+			}
+			cs.Prompts[target] = &CPrompt{Name: pv.Prompt, Mode: mode, Text: text}
 		}
 		snap.Scenes[name] = cs
 	}
@@ -1134,3 +1173,6 @@ func capCanary(cands []CCandidate, pct float64) {
 		i = j
 	}
 }
+
+// maxPromptBytes bounds one prompt text; releases live in etcd.
+const maxPromptBytes = 64 << 10

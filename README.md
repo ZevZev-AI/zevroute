@@ -56,7 +56,7 @@ Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin
 
 | 命令 | 说明 |
 |---|---|
-| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式 |
+| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文 |
 | `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
@@ -66,6 +66,7 @@ Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin
 | `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
 | `zrctl switch set/list/delete` | 运维开关，见下文 |
 | `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
+| `zrctl import` / `zrctl replay` | 配置转译与决策回放，见下文 |
 | `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
 
 ## 开发
@@ -259,6 +260,53 @@ zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users us
 | `viewer` | 只读 |
 | `operator` | 新建渠道、探测、下架；开关（不能设 `ttl: none`） |
 | `admin` | 另外可以灰度 / 启用、强制越过探测闸门（审计备注里会标明）、编辑发布、回滚、永久开关 |
+
+## 提示词变体与请求头
+
+某些渠道要换一套提示词才能达到同等效果。提示词放在文档顶层，场景按 target 引用：
+
+```yaml
+prompts:
+  strict-json: "Answer with one JSON object and nothing else."
+scenes:
+  moderation:
+    prompt_variants:
+      flash-relay: {prompt: strict-json, mode: prepend_system}   # replace_system（默认）/ prepend_system / append_system
+```
+
+- 提示词随 Release 一起校验，也会出现在 diff 里。
+- 改写只作用于发给该 target 的那一次尝试；兜底到其他 target 时用的仍是调用方的原始提示词。
+- 非密钥请求头（例如服务档位）写在 provider 或 target 的 `headers` 上。密钥类请求头会被拒绝，只能来自凭据。
+
+## 迁移：转译、回放与对齐
+
+从既有网关迁移时，不要求旧配置字段兼容，而是转译成等价的 Release，再逐步验证。
+
+1. **转译**：`zrctl import --from <format> --input legacy.json --out release.yaml --report report.md`
+   - 报告里每个源字段标为 `mapped` / `defaulted` / `unsupported`；原来写死在代码里的行为也会写成显式配置，并标注出来。
+   - 有任何 `unsupported` 时，命令以非零退出。
+2. **决策回放**：`zrctl replay --config release.yaml --log requests.jsonl [--min-rate 1.0]`
+   - 用旧系统的请求日志驱动新 planner，比较首选渠道。日志格式是 `pkg/importer.Record` 的 JSON Lines；转译器实现了 `LogConverter` 的，可以用 `--from` 直接读原始日志。
+   - 不一致的请求会打印出来，或用 `--report` 写成 JSON Lines。
+3. **镜像运行**：旧网关把一部分流量镜像过来。
+   - `zevroute serve --mode plan-only`：只计算并记录选路计划，响应体就是计划，不调用上游。
+   - `--mode mirror`：真实调用上游，但只返回结果摘要（命中的目标、兜底层级、attempt 序列），不返回内容。
+
+**扩展点**：
+- 具体格式的转译器（`pkg/importer`）和私有请求格式的接入编解码器（`pkg/ingress`）是代码插件，开源仓只提供接口。
+- 编解码器挂在 `POST /v1/ingress/<name>`，与 `/v1/chat/completions` 走同一套鉴权和路由，响应始终是非流式的。
+- 私有构建注册自己的实现，再链接 `app/gateway` 或 `app/zrctl` 即可：
+
+```go
+package main
+
+import (
+	"github.com/ZevZev-AI/zevroute/app/gateway"
+	_ "example.com/internal/zevroute-plugins" // init() 中调用 ingress.Register / importer.Register
+)
+
+func main() { gateway.Main() }
+```
 
 ## 托管密钥（secret://）
 

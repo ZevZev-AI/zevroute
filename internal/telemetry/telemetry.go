@@ -30,18 +30,20 @@ type Attempt struct {
 
 // Trace is the full record of one request.
 type Trace struct {
-	RequestID     string    `json:"request_id"`
-	Time          time.Time `json:"time"`
-	Scene         string    `json:"scene"`
-	Rule          string    `json:"rule,omitempty"`
-	Variant       string    `json:"variant,omitempty"`
-	Schedules     []string  `json:"schedules,omitempty"`
-	Switches      []string  `json:"switches,omitempty"`
-	Caller        string    `json:"caller,omitempty"`
-	Release       string    `json:"release"`
-	Model         string    `json:"model,omitempty"`
-	Modalities    []string  `json:"modalities"`
-	Stream        bool      `json:"stream"`
+	RequestID  string    `json:"request_id"`
+	Time       time.Time `json:"time"`
+	Scene      string    `json:"scene"`
+	Rule       string    `json:"rule,omitempty"`
+	Variant    string    `json:"variant,omitempty"`
+	Schedules  []string  `json:"schedules,omitempty"`
+	Switches   []string  `json:"switches,omitempty"`
+	Caller     string    `json:"caller,omitempty"`
+	Release    string    `json:"release"`
+	Model      string    `json:"model,omitempty"`
+	Modalities []string  `json:"modalities"`
+	Stream     bool      `json:"stream"`
+	// Mode is set when the gateway runs in plan-only or mirror mode.
+	Mode          string    `json:"mode,omitempty"`
 	DeadlineMS    int64     `json:"deadline_ms"`
 	Result        string    `json:"result"`
 	FallbackLayer string    `json:"fallback_layer"`

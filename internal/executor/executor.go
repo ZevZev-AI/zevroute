@@ -356,6 +356,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		Key:          key,
 		Req:          r.in.Req,
 		JSONRequired: r.in.Plan.Scene.Spec.Contract.JSONOutput,
+		Prompt:       r.in.Plan.Scene.Prompts[t.Name],
 		TTFT:         st.TTFTTimeout,
 		Commit: func(h http.Header) {
 			h.Set("X-ZR-Target", t.Name)
