@@ -66,3 +66,66 @@ func TestRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestDialectExtendsAndProviderVars(t *testing.T) {
+	doc := strings.Replace(valid, "dialect: openai", `dialect: azure-openai, dialect_vars: {api_version: "2030-01-01"}`, 1)
+	doc += `
+dialects:
+  openai:
+    extends: openai
+    headers: {X-Org: acme}
+`
+	snap, err := Load([]byte(doc), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := snap.Providers["p"]
+	if p.Dialect.Family != "openai" || p.Vars["api_version"] != "2030-01-01" || p.Dialect.Auth == nil || p.Dialect.Auth.Name != "api-key" {
+		t.Fatalf("azure dialect = %+v vars = %v", p.Dialect, p.Vars)
+	}
+	// A release dialect named like a built-in extends the built-in.
+	if d := snap.Dialects["openai"]; d == nil || d.Headers["X-Org"] != "acme" || d.Family != "openai" || d.Builtin {
+		t.Fatalf("override = %+v", d)
+	}
+	// azure-openai extends the built-in openai, not the release override.
+	if p.Dialect.Headers["X-Org"] != "" {
+		t.Fatal("built-ins must not inherit release overrides")
+	}
+}
+
+func TestBuiltinDialectsCompile(t *testing.T) {
+	for name := range BuiltinDialects() {
+		doc := strings.Replace(valid, "dialect: openai", "dialect: "+name, 1)
+		if _, err := Load([]byte(doc), "r", 1, "test"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestDialectRejections(t *testing.T) {
+	cases := map[string]struct{ dialects, want string }{
+		"family":        {"d: {family: soap}", "family must be"},
+		"cycle":         {"d: {extends: d2}\n  d2: {extends: d}", "cycle"},
+		"unknown base":  {"d: {extends: nope}", "unknown dialect"},
+		"bad cel":       {`d: {extends: openai, errors: [{when: "status ==", outcome: unavailable}]}`, "condition"},
+		"bad outcome":   {`d: {extends: openai, errors: [{when: "status == 1", outcome: ok}]}`, "cannot come from"},
+		"missing var":   {`d: {extends: openai, endpoint: {path: "/x/{tenant}"}}`, "undefined variables [tenant]"},
+		"secret header": {`d: {extends: openai, headers: {X-Api-Key: k}}`, "use auth"},
+		"auth name":     {`d: {extends: openai, auth: {type: header}}`, "needs a name"},
+		"bad op":        {`d: {extends: openai, request: [{op: set, path: "$.a"}]}`, "value is required"},
+		"bad path":      {`d: {extends: openai, response: {usage: {input: "usage.in"}}}`, "must start with $"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(valid, "dialect: openai", "dialect: d", 1) + "dialects:\n  " + c.dialects + "\n"
+			_, err := Load([]byte(doc), "r", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+	doc := strings.Replace(valid, "dialect: openai", "dialect: nope", 1)
+	if _, err := Load([]byte(doc), "r", 1, "test"); err == nil || !strings.Contains(err.Error(), "unknown dialect") {
+		t.Fatalf("unknown provider dialect: %v", err)
+	}
+}

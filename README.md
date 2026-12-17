@@ -68,19 +68,52 @@ go run ./cmd/zrctl validate --config examples/config.yaml
 
 端到端测试（`internal/server/e2e*_test.go`）用可编程的模拟上游（`test/mockupstream`，支持三种协议）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底、跨协议兜底、多实例共享配额、variants 与 spillover。共享状态测试使用内嵌的 miniredis，不需要外部 Redis。
 
-## 上游协议
+## 上游协议与方言
 
-Provider 的 `dialect` 决定网关如何与上游通信：
+Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族**（代码实现）+ **一份声明式差异描述**（数据）。接入一个新厂商通常只需要写几行方言，不需要改代码。
 
-| dialect | 上游接口 | 鉴权 |
+三个协议族：
+
+| 协议族 | 上游接口（默认） | 鉴权（默认） |
 |---|---|---|
 | `openai` | `{base_url}/chat/completions` | `Authorization: Bearer` |
 | `anthropic` | `{base_url}/messages` | `x-api-key` + `anthropic-version` |
 | `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`） | `x-goog-api-key` |
 
-`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。
+`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。
 
-某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选，不会直接报错。
+内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：`openai`、`anthropic`、`gemini`、`azure-openai`、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+
+Release 里可以定义自己的方言，或用同名方言覆盖内置方言（`extends` 自己即可在内置版本上追加）：
+
+```yaml
+dialects:
+  relay-gemini:
+    extends: gemini                         # 继承：请求映射按"父在前"执行，错误规则按"子在前"匹配
+    endpoint: {path: "/v1beta/models/{model}:generateContent", stream_path: "/v1beta/models/{model}:streamGenerateContent?alt=sse"}
+    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none
+    headers: {X-Region: "{region}"}
+    vars: {region: tokyo}                   # Provider 可用 dialect_vars 覆盖
+    model: {template: "relay/{model}", map: {flash: gemini-flash-002}}
+    request:                                # 在协议族生成的上游请求体上按顺序执行
+      - {op: move, from: "$.zr_native.media_resolution", to: "$.generationConfig.mediaResolution", map: {medium: MEDIA_RESOLUTION_MEDIUM}}
+      - {op: default, path: "$.generationConfig.maxOutputTokens", value: 8192}
+      - {op: set, path: "$.safetySettings", value: [...], when: "scene == 'moderation'"}
+    response:
+      usage: {input: "$.usage.in", output: "$.usage.out"}
+      request_id_header: X-Relay-Request-Id # 记入 attempt trace，方便找厂商排查
+    errors:                                 # CEL 条件；第一条命中生效，未命中再走协议族内置分类
+      - {when: "status == 400 && body.contains('quota_spent')", outcome: overloaded, key_cooldown_ms: 600000, retry_after_header: x-relay-retry}
+      - {when: "status == 200 && body.contains('\"code\":503')", on_2xx: true, outcome: unavailable}
+providers:
+  relay: {dialect: relay-gemini, base_url: "https://relay.example.com", dialect_vars: {region: osaka}}
+```
+
+- 映射操作：`set`、`default`、`delete`、`map`（枚举转换）、`move` / `rename`、`copy`，都可以带 `when` 条件（可用变量：`model`、`logical_model`、`scene`、`caller`、`stream`、`native`、`vars`）。路径语法是 JSON path 子集：`$.a.b[0]["k"]`。
+- 错误规则的条件可用 `status`、`body`（前 64 KiB）、`header`（小写键）、`stream`。默认只看非 2xx 响应，`on_2xx: true` 的规则也会检查成功的非流式响应体。`key_cooldown_ms` 只冷却当次使用的 Key，同渠道其他 Key 继续服务。
+- CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
+- 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
+- `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
 
 ## 共享状态、自适应份额、时段与灰度
 
@@ -116,7 +149,7 @@ variants:
 
 | 已完成（M1） | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**（进行中）：托管密钥库、运维开关、零代码渠道上架、最小 Console。方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件放在后续里程碑 |
 
 ## 许可
 

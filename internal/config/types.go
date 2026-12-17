@@ -2,7 +2,11 @@
 // semantic validation and compilation into an immutable routing snapshot.
 package config
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
+)
 
 // SchemaVersion is the only document schema this build understands. A release
 // with any other value is rejected as a whole.
@@ -16,6 +20,8 @@ type Document struct {
 	Targets       map[string]Target   `json:"targets"`
 	Chains        map[string][]Stage  `json:"chains,omitempty"`
 	Scenes        map[string]Scene    `json:"scenes"`
+	// Dialects add to or override the built-in dialect catalog by name.
+	Dialects map[string]Dialect `json:"dialects,omitempty"`
 }
 
 // Defaults apply wherever a scene, stage or provider leaves a field unset.
@@ -28,6 +34,7 @@ type Defaults struct {
 // Provider is a reachable upstream endpoint plus its protocol and credentials.
 type Provider struct {
 	Dialect         string            `json:"dialect"`
+	DialectVars     map[string]string `json:"dialect_vars,omitempty"`
 	BaseURL         string            `json:"base_url"`
 	Credentials     []CredentialRef   `json:"credentials,omitempty"`
 	FaultDomain     string            `json:"fault_domain,omitempty"`
@@ -221,4 +228,73 @@ type CandidateFallback struct {
 	HTTPStatus *[]int `json:"http_status,omitempty"`
 	OnOther    *bool  `json:"on_other,omitempty"`
 	ReserveMS  *int   `json:"reserve_ms,omitempty"`
+}
+
+// Dialect describes a vendor's differences from its protocol family as data
+// (design §2.8): endpoint, auth, model naming, body mapping and error rules.
+type Dialect struct {
+	Description    string             `json:"description,omitempty"`
+	Family         string             `json:"family,omitempty"`
+	Extends        string             `json:"extends,omitempty"`
+	Endpoint       *DialectEndpoint   `json:"endpoint,omitempty"`
+	Auth           *DialectAuth       `json:"auth,omitempty"`
+	Headers        map[string]string  `json:"headers,omitempty"`
+	Vars           map[string]string  `json:"vars,omitempty"`
+	Model          *DialectModel      `json:"model,omitempty"`
+	Request        []mapping.OpSpec   `json:"request,omitempty"`
+	Response       *DialectResponse   `json:"response,omitempty"`
+	Errors         []DialectErrorRule `json:"errors,omitempty"`
+	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
+}
+
+// DialectEndpoint overrides the family's request paths. Templates may use
+// {model} and dialect vars.
+type DialectEndpoint struct {
+	Path       string `json:"path,omitempty"`
+	StreamPath string `json:"stream_path,omitempty"`
+}
+
+// DialectAuth places the credential: bearer, header, query, basic or none.
+type DialectAuth struct {
+	Type   string `json:"type"`
+	Name   string `json:"name,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
+}
+
+// DialectModel rewrites the target model before sending: Map renames exact
+// names, then Template applies (e.g. "vendor/{model}").
+type DialectModel struct {
+	Template string            `json:"template,omitempty"`
+	Map      map[string]string `json:"map,omitempty"`
+}
+
+// DialectResponse reads extra fields from upstream responses.
+type DialectResponse struct {
+	Usage           *UsagePaths `json:"usage,omitempty"`
+	RequestIDHeader string      `json:"request_id_header,omitempty"`
+}
+
+// UsagePaths locate token counts in a buffered upstream response.
+type UsagePaths struct {
+	Input  string `json:"input,omitempty"`
+	Output string `json:"output,omitempty"`
+}
+
+// DialectErrorRule maps a response to an outcome; the first match wins and
+// the family's built-in classification applies when none matches.
+type DialectErrorRule struct {
+	When             string `json:"when"`
+	Outcome          string `json:"outcome"`
+	Detail           string `json:"detail,omitempty"`
+	RetryAfterHeader string `json:"retry_after_header,omitempty"`
+	KeyCooldownMS    int    `json:"key_cooldown_ms,omitempty"`
+	// On2xx also evaluates the rule on successful buffered responses.
+	On2xx bool `json:"on_2xx,omitempty"`
+}
+
+// ModelsEndpoint lists upstream models for onboarding.
+type ModelsEndpoint struct {
+	Path        string `json:"path"`
+	List        string `json:"list"`
+	StripPrefix string `json:"strip_prefix,omitempty"`
 }

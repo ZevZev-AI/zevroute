@@ -21,6 +21,8 @@ type Attempt struct {
 	MS      int64  `json:"ms,omitempty"`
 	TTFTMS  int64  `json:"ttft_ms,omitempty"`
 	Probe   bool   `json:"probe,omitempty"`
+	// UpstreamID is the upstream's own request id, for vendor support.
+	UpstreamID string `json:"upstream_id,omitempty"`
 	// AbandonedAfterSubmit marks an attempt that was given up locally after
 	// it may have reached the upstream (cost reconciliation).
 	AbandonedAfterSubmit bool `json:"abandoned_after_submit,omitempty"`

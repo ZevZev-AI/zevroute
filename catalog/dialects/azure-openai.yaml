@@ -1,0 +1,11 @@
+description: Azure OpenAI deployments. Set target model to the deployment name; override api_version with provider dialect_vars.
+extends: openai
+endpoint:
+  path: "/openai/deployments/{model}/chat/completions?api-version={api_version}"
+auth: {type: header, name: api-key}
+vars: {api_version: "2024-10-21"}
+request:
+  # Azure takes the model from the deployment path.
+  - {op: delete, path: "$.model"}
+errors:
+  - {when: "status == 400 && body.contains('content_filter')", outcome: content_filtered, detail: azure_content_filter}

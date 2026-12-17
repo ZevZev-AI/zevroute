@@ -27,6 +27,10 @@ type Behavior struct {
 	ChunkDelayMS     int    `json:"chunk_delay_ms,omitempty"`
 	BreakAfterChunks int    `json:"break_after_chunks,omitempty"`
 	AbortBeforeBody  bool   `json:"abort_before_body,omitempty"`
+	// ErrorBody, when set, replaces Body for non-200 responses.
+	ErrorBody string `json:"error_body,omitempty"`
+	// Headers are added to every response.
+	Headers map[string]string `json:"headers,omitempty"`
 	// StreamRaw, when set, is written verbatim as the SSE stream body.
 	StreamRaw string `json:"stream_raw,omitempty"`
 	// KeyStatus overrides Status for a specific bearer token (key-level faults).
@@ -41,6 +45,7 @@ type Server struct {
 	auths     map[string][]string
 	bodies    map[string][]byte
 	headers   map[string]http.Header
+	urls      map[string]string
 }
 
 type protocol int
@@ -53,7 +58,7 @@ const (
 
 // New creates a mock with no behaviors (every model answers 200 "ok").
 func New() *Server {
-	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}}
+	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}, urls: map[string]string{}}
 }
 
 // Set programs the behavior for model.
@@ -84,6 +89,13 @@ func (s *Server) LastBody(model string) []byte {
 	return append([]byte(nil), s.bodies[model]...)
 }
 
+// LastURL returns the path and query of the last request model received.
+func (s *Server) LastURL(model string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.urls[model]
+}
+
 // LastHeader returns the last request headers model received.
 func (s *Server) LastHeader(model string) http.Header {
 	s.mu.Lock()
@@ -100,6 +112,10 @@ func (s *Server) LastHeader(model string) http.Header {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, openai, "") })
+	// Azure style: the model is the deployment in the path.
+	mux.HandleFunc("POST /openai/deployments/{model}/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		s.serve(w, r, openai, r.PathValue("model"))
+	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
 	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
 		model, method, ok := strings.Cut(r.PathValue("call"), ":")
@@ -141,18 +157,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		http.Error(w, `{"error":{"message":"bad json"}}`, http.StatusBadRequest)
 		return
 	}
-	var token string
+	token := tokenOf(r)
 	switch proto {
 	case openai:
-		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if pathModel != "" {
+			body.Model = pathModel
+		}
 	case anthropic:
-		token = r.Header.Get("x-api-key")
 		if r.Header.Get("anthropic-version") == "" {
 			http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"anthropic-version header is required"}}`, http.StatusBadRequest)
 			return
 		}
 	case gemini:
-		token = r.Header.Get("x-goog-api-key")
 		body.Model = pathModel
 		body.Stream = r.Header.Get("X-Mock-Stream") == "true"
 	}
@@ -163,6 +179,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	s.auths[body.Model] = append(s.auths[body.Model], token)
 	s.bodies[body.Model] = raw
 	s.headers[body.Model] = r.Header.Clone()
+	s.urls[body.Model] = r.URL.RequestURI()
 	s.mu.Unlock()
 
 	if b.DelayMS > 0 {
@@ -174,6 +191,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	}
 	if b.AbortBeforeBody {
 		panic(http.ErrAbortHandler)
+	}
+	for k, v := range b.Headers {
+		w.Header().Set(k, v)
 	}
 	status := b.Status
 	if ks, ok := b.KeyStatus[token]; ok {
@@ -189,6 +209,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		msg := b.Body
+		if b.ErrorBody != "" {
+			msg = b.ErrorBody
+		}
 		if msg == "" {
 			msg = fmt.Sprintf(`{"error":{"message":"mock status %d"}}`, status)
 		}
@@ -272,4 +295,17 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, proto protocol, 
 		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	}
 	_ = rc.Flush()
+}
+
+// tokenOf finds the credential wherever a dialect may have put it.
+func tokenOf(r *http.Request) string {
+	if v := r.Header.Get("Authorization"); v != "" {
+		return strings.TrimPrefix(v, "Bearer ")
+	}
+	for _, h := range []string{"x-api-key", "x-goog-api-key", "api-key", "X-Relay-Key"} {
+		if v := r.Header.Get(h); v != "" {
+			return v
+		}
+	}
+	return r.URL.Query().Get("key")
 }

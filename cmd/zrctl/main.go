@@ -1,5 +1,4 @@
-// Command zrctl is the operator CLI. M1 ships validate, plan and publish;
-// diff, rollback, switch, provider and secrets arrive in M2.
+// Command zrctl is the operator CLI.
 package main
 
 import (
@@ -33,6 +32,8 @@ func main() {
 		err = plan(os.Args[2:])
 	case "publish":
 		err = publish(os.Args[2:])
+	case "dialect":
+		err = dialectCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -46,7 +47,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   zrctl validate --config FILE
   zrctl plan --config FILE --scene NAME [--model M] [--caller C] [--modalities text,image] [--stream] [--json] [--native k=v,...] [--request-id ID]
-  zrctl publish --etcd ENDPOINTS --config FILE --release ID [--prefix /zevroute/v1] [--note TEXT]`)
+  zrctl publish --etcd ENDPOINTS --config FILE --release ID [--prefix /zevroute/v1] [--note TEXT]
+  zrctl dialect list
+  zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]`)
 	os.Exit(2)
 }
 

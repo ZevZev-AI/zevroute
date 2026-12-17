@@ -206,7 +206,9 @@ func (r *run) execute(ctx context.Context) {
 					return
 				}
 
-				if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
+				if res.KeyCooldown > 0 {
+					r.e.Keys.Cool(t.Provider, key.Alias, res.KeyCooldown, r.e.Now())
+				} else if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
 					cool := res.RetryAfter
 					if cool <= 0 || cool > time.Minute {
 						cool = 5 * time.Second
@@ -368,7 +370,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail,
-		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(),
+		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
 	}
 	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {
 		att.AbandonedAfterSubmit = true

@@ -16,6 +16,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/ZevZev-AI/zevroute/catalog"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
@@ -33,6 +34,7 @@ type Snapshot struct {
 	Providers map[string]*CProvider
 	Targets   map[string]*CTarget
 	Scenes    map[string]*CScene
+	Dialects  map[string]*CDialect
 	Defaults  CDefaults
 }
 
@@ -50,6 +52,9 @@ type CProvider struct {
 	FaultDomain string
 	Semantics   outcome.Semantics
 	Breaker     BreakerConfig
+	Dialect     *CDialect
+	// Vars are the dialect vars with the provider's dialect_vars applied.
+	Vars map[string]string
 }
 
 // CTarget is a compiled target.
@@ -187,20 +192,28 @@ func Decode(data []byte) (*Document, error) {
 	if len(data) > MaxDocumentBytes {
 		return nil, fmt.Errorf("document exceeds %d bytes", MaxDocumentBytes)
 	}
+	var doc Document
+	if err := decodeStrict(data, &doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// decodeStrict decodes one YAML or JSON document, rejecting unknown fields.
+func decodeStrict(data []byte, v any) error {
 	jsonData, err := yaml.YAMLToJSON(data)
 	if err != nil {
-		return nil, fmt.Errorf("parse: %w", err)
+		return fmt.Errorf("parse: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(jsonData))
 	dec.DisallowUnknownFields()
-	var doc Document
-	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("decode: %w", err)
 	}
 	if dec.Decode(new(any)) != io.EOF {
-		return nil, fmt.Errorf("decode: expected exactly one document")
+		return fmt.Errorf("decode: expected exactly one document")
 	}
-	return &doc, nil
+	return nil
 }
 
 // Load decodes and compiles a document.
@@ -230,8 +243,6 @@ func (e *errs) err() error {
 
 func ms(v int) time.Duration { return time.Duration(v) * time.Millisecond }
 
-func validDialect(d string) bool { return d == "openai" || d == "anthropic" || d == "gemini" }
-
 var modalities = map[string]bool{"text": true, "image": true, "audio": true, "video": true, "file": true}
 
 // Compile validates the whole graph and builds the snapshot.
@@ -240,7 +251,16 @@ func Compile(doc *Document) (*Snapshot, error) {
 	if doc.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("unsupported schema_version %d (this build supports %d)", doc.SchemaVersion, SchemaVersion)
 	}
-	snap := &Snapshot{Providers: map[string]*CProvider{}, Targets: map[string]*CTarget{}, Scenes: map[string]*CScene{}}
+	snap := &Snapshot{Providers: map[string]*CProvider{}, Targets: map[string]*CTarget{}, Scenes: map[string]*CScene{}, Dialects: map[string]*CDialect{}}
+	dr := &dialectResolver{e: &e, release: doc.Dialects, compiled: map[string]*CDialect{}, visiting: map[string]bool{}}
+	for name := range doc.Dialects {
+		if !namePattern.MatchString(name) {
+			e.add("dialect %q: invalid name", name)
+		}
+		if d := dr.get(name); d != nil {
+			snap.Dialects[name] = d
+		}
+	}
 
 	d := doc.Defaults
 	snap.Defaults.MinStart = ms(d.MinStartMS)
@@ -265,8 +285,16 @@ func Compile(doc *Document) (*Snapshot, error) {
 		if !namePattern.MatchString(name) {
 			e.add("provider %q: invalid name", name)
 		}
-		if !validDialect(p.Dialect) {
-			e.add("provider %q: unsupported dialect %q", name, p.Dialect)
+		var dialect *CDialect
+		var vars map[string]string
+		if p.Dialect == "" {
+			e.add("provider %q: dialect is required (built-in: %s)", name, strings.Join(catalog.DialectNames(), ", "))
+		} else if _, _, ok := dr.spec(p.Dialect); !ok {
+			e.add("provider %q: unknown dialect %q (built-in: %s)", name, p.Dialect, strings.Join(catalog.DialectNames(), ", "))
+		} else if dialect = dr.get(p.Dialect); dialect != nil {
+			snap.Dialects[p.Dialect] = dialect
+			vars = mergeMap(dialect.Vars, p.DialectVars)
+			checkDialectVars(&e, "provider "+name, dialect, vars)
 		}
 		if u, err := url.Parse(p.BaseURL); err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 			e.add("provider %q: base_url must be http(s) without userinfo, query or fragment", name)
@@ -308,7 +336,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 		}
 		br := mergeBreaker(snap.Defaults.Breaker, p.Breaker)
 		validateBreaker(&e, "provider "+name, br)
-		snap.Providers[name] = &CProvider{Name: name, Spec: p, FaultDomain: fd, Semantics: sem, Breaker: br}
+		snap.Providers[name] = &CProvider{Name: name, Spec: p, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
 	}
 
 	for name, t := range doc.Targets {

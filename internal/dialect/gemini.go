@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
@@ -165,15 +165,17 @@ func (geminiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 	mergeNative(call, body, "thinking_budget", "media_resolution")
 
 	data, err := json.Marshal(body)
-	h := http.Header{}
-	h.Set("x-goog-api-key", call.Key.Value)
-	p := "/models/" + url.PathEscape(call.Target.Model)
+	p := "/models/" + escapeModel(call.Model)
 	if stream {
 		p += ":streamGenerateContent?alt=sse"
 	} else {
 		p += ":generateContent"
 	}
-	return p, data, h, err
+	return p, data, http.Header{}, err
+}
+
+func (geminiFamily) auth() config.DialectAuth {
+	return config.DialectAuth{Type: "header", Name: "x-goog-api-key"}
 }
 
 func geminiParts(content json.RawMessage) ([]gmPart, error) {

@@ -44,6 +44,8 @@ type Call struct {
 	// Commit is invoked exactly once, right before the first byte is written
 	// to the client; it sets response headers.
 	Commit func(h http.Header)
+	// Model is the upstream model name after dialect mapping (set by Do).
+	Model string
 }
 
 // Usage reports tokens when the upstream returns them.
@@ -61,12 +63,18 @@ type Result struct {
 	Committed  bool
 	TTFT       time.Duration
 	Usage      Usage
+	// KeyCooldown, when set by a dialect error rule, cools the key used.
+	KeyCooldown time.Duration
+	// UpstreamID is the upstream's request id (dialect request_id_header).
+	UpstreamID string
 }
 
 // family adapts one upstream protocol.
 type family interface {
 	// build returns the URL path (appended to base_url), body and headers.
 	build(call Call, stream bool) (path string, body []byte, h http.Header, err error)
+	// auth is where the credential goes unless the dialect says otherwise.
+	auth() config.DialectAuth
 	// classify maps a non-2xx response.
 	classify(status int, h http.Header, body []byte) Result
 	// normalize converts a buffered 2xx body into an OpenAI chat.completion.
@@ -87,17 +95,6 @@ type translator interface {
 	started() bool
 	// filtered reports whether the upstream ended the stream for safety.
 	filtered() bool
-}
-
-func familyFor(name string) family {
-	switch name {
-	case "anthropic":
-		return anthropicFamily{}
-	case "gemini":
-		return geminiFamily{}
-	default:
-		return openaiFamily{}
-	}
 }
 
 // Client is the upstream HTTP client.
@@ -133,16 +130,15 @@ func hasAny(s string, hints []string) bool {
 // attempt deadline.
 func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWriter) Result {
 	start := time.Now()
-	fam := familyFor(call.Target.Provider.Spec.Dialect)
 	stream := call.Req.Features.Stream
-	path, body, fh, err := fam.build(call, stream)
+	rd, err := Render(call)
 	if err != nil {
-		// A request this family cannot express is skipped, not terminal: another
-		// family in the chain may still serve it.
+		// A request this dialect cannot express is skipped, not terminal:
+		// another candidate in the chain may still serve it.
 		return Result{Class: outcome.Skipped, Detail: "translate: " + err.Error()}
 	}
-	prov := call.Target.Provider
-	url := strings.TrimRight(prov.Spec.BaseURL, "/") + path
+	fam, d := rd.fam, rd.dialect
+	call.Model = rd.Model
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -158,41 +154,38 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		return time.Since(start)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rd.URL, bytes.NewReader(rd.Body))
 	if err != nil {
 		return Result{Class: outcome.UpstreamAuth, Detail: "bad_url"}
 	}
 	req.GetBody = nil
-	req.Header.Set("Content-Type", "application/json")
-	for k, vs := range fh {
-		req.Header[k] = vs
-	}
-	for k, v := range prov.Spec.Headers {
-		req.Header.Set(k, v)
-	}
-	for k, v := range call.Target.Spec.Headers {
-		req.Header.Set(k, v)
-	}
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
-	}
+	req.Header = rd.Header
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return Result{Class: classifyTransport(parent, err), Detail: "transport"}
 	}
 	defer resp.Body.Close()
+	upstreamID := ""
+	if d != nil && d.RequestID != "" {
+		upstreamID = resp.Header.Get(d.RequestID)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		ttft := firstByte()
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		r := fam.classify(resp.StatusCode, resp.Header, snippet)
-		r.TTFT = ttft
+		r, ok := applyRules(d, resp.StatusCode, resp.Header, snippet, stream, false)
+		if !ok {
+			r = fam.classify(resp.StatusCode, resp.Header, snippet)
+		}
+		r.TTFT, r.UpstreamID = ttft, upstreamID
 		return r
 	}
 	if stream {
 		// For streams the TTFT clock runs until content begins.
-		return c.stream(parent, resp, fam.newStream(call.Target.Model), call, w, firstByte)
+		r := c.stream(parent, resp, fam.newStream(call.Model), call, w, firstByte)
+		r.UpstreamID = upstreamID
+		return r
 	}
 	ttft := firstByte()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
@@ -202,15 +195,22 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	if len(data) > MaxResponseBytes {
 		return Result{Class: outcome.InvalidOutput, Detail: "too_large", TTFT: ttft}
 	}
-	normalized, nr := fam.normalize(data, call.Target.Model)
+	if r, ok := applyRules(d, resp.StatusCode, resp.Header, data, false, true); ok {
+		r.TTFT, r.UpstreamID = ttft, upstreamID
+		return r
+	}
+	normalized, nr := fam.normalize(data, call.Model)
 	if nr.Class != "" && nr.Class != outcome.OK {
-		nr.TTFT = ttft
+		nr.TTFT, nr.UpstreamID = ttft, upstreamID
 		return nr
 	}
 	r := validate(normalized, call.JSONRequired)
-	r.TTFT = ttft
+	r.TTFT, r.UpstreamID = ttft, upstreamID
 	if r.Class != outcome.OK {
 		return r
+	}
+	if d != nil && (d.UsageIn != nil || d.UsageOut != nil) {
+		r.Usage = usageFrom(d, data, r.Usage)
 	}
 	call.Commit(w.Header())
 	w.Header().Set("Content-Type", "application/json")
