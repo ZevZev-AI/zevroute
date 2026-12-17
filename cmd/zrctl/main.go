@@ -34,6 +34,8 @@ func main() {
 		err = publish(os.Args[2:])
 	case "dialect":
 		err = dialectCmd(os.Args[2:])
+	case "secrets":
+		err = secretsCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -47,9 +49,17 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   zrctl validate --config FILE
   zrctl plan --config FILE --scene NAME [--model M] [--caller C] [--modalities text,image] [--stream] [--json] [--native k=v,...] [--request-id ID]
-  zrctl publish --etcd ENDPOINTS --config FILE --release ID [--prefix /zevroute/v1] [--note TEXT]
+  zrctl publish --etcd ENDPOINTS --config FILE --release ID [--prefix /zevroute/v1] [--note TEXT] [--allow-missing-secrets]
   zrctl dialect list
-  zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]`)
+  zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]
+  zrctl secrets init --etcd ENDPOINTS --out KEYFILE
+  zrctl secrets put ID --etcd ENDPOINTS [--from-env VAR] < value
+  zrctl secrets list --etcd ENDPOINTS [--json]
+  zrctl secrets delete ID --etcd ENDPOINTS [--force]
+  zrctl secrets rotate --etcd ENDPOINTS --out NEWKEYFILE   (registers a standby key)
+  zrctl secrets activate KID --etcd ENDPOINTS
+  zrctl secrets reseal --etcd ENDPOINTS --key OLDKEYFILE[,...]
+  (secrets commands also take --prefix and read $ZEVROUTE_ETCD)`)
 	os.Exit(2)
 }
 
@@ -159,21 +169,27 @@ func publish(args []string) error {
 	path := fs.String("config", "", "configuration file")
 	release := fs.String("release", "", "release id")
 	note := fs.String("note", "", "note")
+	allowMissing := fs.Bool("allow-missing-secrets", false, "publish even if referenced secret:// ids do not exist")
 	_ = fs.Parse(args)
 	if *release == "" || strings.ContainsAny(*release, "/ ") {
 		return errors.New("--release is required and must not contain '/' or spaces")
 	}
-	if _, _, err := load(*path); err != nil {
+	snap, data, err := load(*path)
+	if err != nil {
 		return err
 	}
-	data, _ := os.ReadFile(*path)
-	cli, err := clientv3.New(clientv3.Config{Endpoints: strings.Split(*endpoints, ","), DialTimeout: 5 * time.Second})
+	cli, err := etcdClient(*endpoints)
 	if err != nil {
 		return err
 	}
 	defer cli.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if !*allowMissing {
+		if err := checkSecrets(ctx, cli, *prefix, snap); err != nil {
+			return err
+		}
+	}
 
 	releaseKey := *prefix + store.ReleasesPrefix + *release
 	activeKey := *prefix + store.ActiveKey

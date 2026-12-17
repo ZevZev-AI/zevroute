@@ -27,6 +27,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/store"
@@ -109,11 +110,15 @@ func serve(args []string) error {
 	drainTimeout := fs.Duration("drain-timeout", 5*time.Minute, "time allowed for accepted requests on shutdown")
 	redisURL := fs.String("redis", "", "shared StateStore: redis:// or rediss:// URL, or env://VAR holding it (empty: process-local state)")
 	redisPrefix := fs.String("redis-prefix", "zevroute:", "key prefix in the shared StateStore")
+	secretsKey := fs.String("secrets-key", "", "comma-separated private key files for secret:// credentials (needs --etcd)")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if *callersPath == "" {
 		return errors.New("--callers is required")
+	}
+	if *secretsKey != "" && *etcdEndpoints == "" {
+		return errors.New("--secrets-key needs --etcd")
 	}
 	callers, err := loadCallers(*callersPath)
 	if err != nil {
@@ -150,11 +155,14 @@ func serve(args []string) error {
 		breakers.UseShared(rs, breaker.SharedOptions{OnError: onErr})
 		stateStore = rs
 	}
+	keys := credential.NewPools()
+	var secretStore *secrets.Store
 	loader := &store.Loader{
 		Prefix: *etcdPrefix, LKGPath: *lkgPath, Bootstrap: *bootstrap, Log: log,
 		OnLoad: func(s *config.Snapshot) {
 			metrics.ReleaseInfo.Reset()
 			metrics.ReleaseInfo.WithLabelValues(s.Release, s.Source).Set(1)
+			warnMissingSecrets(log, s, secretStore)
 			if *redisURL == "" {
 				for name, p := range s.Providers {
 					if p.Breaker.State == "shared" {
@@ -180,10 +188,40 @@ func serve(args []string) error {
 		}
 		defer cli.Close()
 		loader.KV = store.EtcdKV{Client: cli}
+		if *secretsKey != "" {
+			ring, err := secrets.LoadKeyring(strings.Split(*secretsKey, ",")...)
+			if err != nil {
+				return fmt.Errorf("--secrets-key: %w", err)
+			}
+			secretStore = &secrets.Store{
+				Source: store.EtcdKV{Client: cli}, Prefix: *etcdPrefix, Ring: ring, Log: log,
+				OnChange: func(loaded, failed int) {
+					metrics.Secrets.WithLabelValues("loaded").Set(float64(loaded))
+					metrics.Secrets.WithLabelValues("failed").Set(float64(failed))
+				},
+			}
+			keys.Secrets = secretStore
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if secretStore != nil {
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rev, err := secretStore.Sync(sctx)
+		cancel()
+		if err != nil {
+			// secret:// credentials stay unavailable until the watch resyncs.
+			log.Error("secret store unreachable at startup", "error", err)
+		} else {
+			loaded, failed := secretStore.Status()
+			log.Info("secrets loaded", "loaded", loaded, "failed", len(failed))
+			for id, reason := range failed {
+				log.Warn("secret cannot be opened", "id", id, "reason", reason)
+			}
+		}
+		go secretStore.Run(ctx, rev)
+	}
 	if err := loader.Start(ctx); err != nil {
 		log.Error("no configuration at startup; not ready", "error", err)
 	}
@@ -195,7 +233,7 @@ func serve(args []string) error {
 		Snapshot:  loader.Current,
 		Admission: adm,
 		Executor: &executor.Executor{
-			Client: dialect.NewClient(), Breakers: breakers, Keys: credential.NewPools(),
+			Client: dialect.NewClient(), Breakers: breakers, Keys: keys,
 			State: stateStore, Metrics: metrics, Now: time.Now,
 		},
 		Metrics: metrics,
@@ -244,4 +282,21 @@ func etcdTLS(ca, cert, key string) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{pair}
 	}
 	return cfg, nil
+}
+
+// warnMissingSecrets logs secret:// references the gateway cannot resolve.
+func warnMissingSecrets(log *slog.Logger, s *config.Snapshot, st *secrets.Store) {
+	for name, p := range s.Providers {
+		for _, c := range p.Spec.Credentials {
+			id, ok := strings.CutPrefix(c.Ref, "secret://")
+			if !ok {
+				continue
+			}
+			if st == nil {
+				log.Warn("secret:// credential needs --etcd and --secrets-key", "provider", name, "secret", id)
+			} else if _, found := st.Lookup(id); !found {
+				log.Warn("secret not available", "provider", name, "secret", id)
+			}
+		}
+	}
 }

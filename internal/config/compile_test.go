@@ -36,6 +36,7 @@ func TestRejections(t *testing.T) {
 		"secret header":            {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", headers: {Authorization: x}}`, "must come from credentials"},
 		"userinfo url":             {"https://up.example.com", "https://u:p@up.example.com", "base_url"},
 		"inline credential":        {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "sk-plain"}]}`, "env:// or file://"},
+		"bad secret id":            {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "secret://Bad/ID"}]}`, "secret://<id>"},
 		"guarantee > budget":       {"candidates: [{target: t}]}", "candidates: [{target: t}], guarantee_ms: 5000}", "guarantee_ms exceeds"},
 		"bad replay":               {"budget_ms: 1000", "budget_ms: 1000\n    replay: sometimes", "unknown replay"},
 		"terminal enter_on":        {"candidates: [{target: t}]}", "candidates: [{target: t}], enter_on: [cancelled]}", "invalid outcome"},

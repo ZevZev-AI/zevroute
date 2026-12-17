@@ -18,6 +18,7 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/catalog"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/secrets"
 )
 
 // MaxDocumentBytes bounds a single release document.
@@ -307,8 +308,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 			e.add("provider %q: unknown submit_semantics %q", name, p.SubmitSemantics)
 		}
 		for i, c := range p.Credentials {
-			if !strings.HasPrefix(c.Ref, "env://") && !strings.HasPrefix(c.Ref, "file://") {
-				e.add("provider %q: credentials[%d] must be env:// or file://", name, i)
+			if !validCredentialRef(c.Ref) {
+				e.add("provider %q: credentials[%d] must be secret://<id>, env:// or file://", name, i)
 			}
 			if c.Weight < 0 || c.Weight > 10000 {
 				e.add("provider %q: credentials[%d] weight out of range", name, i)
@@ -918,3 +919,32 @@ func validateBreaker(e *errs, where string, b BreakerConfig) {
 
 // Equal reports whether two breaker configurations are identical.
 func (b BreakerConfig) Equal(o BreakerConfig) bool { return reflect.DeepEqual(b, o) }
+
+// validCredentialRef accepts references, never inline values.
+func validCredentialRef(ref string) bool {
+	switch {
+	case strings.HasPrefix(ref, "secret://"):
+		return secrets.ValidID(strings.TrimPrefix(ref, "secret://"))
+	case strings.HasPrefix(ref, "env://"):
+		return len(ref) > len("env://")
+	case strings.HasPrefix(ref, "file://"):
+		return len(ref) > len("file://")
+	}
+	return false
+}
+
+// SecretIDs lists the managed secrets a snapshot references, sorted.
+func (s *Snapshot) SecretIDs() []string {
+	seen := map[string]bool{}
+	var ids []string
+	for _, p := range s.Providers {
+		for _, c := range p.Spec.Credentials {
+			if id, ok := strings.CutPrefix(c.Ref, "secret://"); ok && !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}

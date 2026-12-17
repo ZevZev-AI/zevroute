@@ -64,6 +64,7 @@ type Metrics struct {
 	ReleaseInfo   *prometheus.GaugeVec
 	ConfigRejects prometheus.Counter
 	StateErrors   *prometheus.CounterVec
+	Secrets       *prometheus.GaugeVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -86,9 +87,10 @@ func NewMetrics() *Metrics {
 		ReleaseInfo:   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_config_release_info"}, []string{"release", "source"}),
 		ConfigRejects: prometheus.NewCounter(prometheus.CounterOpts{Name: "zevroute_config_rejected_total"}),
 		StateErrors:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_state_store_errors_total"}, []string{"op"}),
+		Secrets:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_secrets"}, []string{"state"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
-		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors)
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets)
 	return m
 }
 

@@ -5,9 +5,11 @@ go 1.24.0
 require (
 	cel.dev/cel-go v0.33.5
 	github.com/alicebob/miniredis/v2 v2.41.0
+	github.com/cloudflare/circl v1.6.1
 	github.com/prometheus/client_golang v1.22.0
 	github.com/redis/go-redis/v9 v9.17.0
 	go.etcd.io/etcd/client/v3 v3.6.8
+	golang.org/x/crypto v0.44.0
 	sigs.k8s.io/yaml v1.4.0
 )
 

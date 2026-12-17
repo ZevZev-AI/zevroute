@@ -44,7 +44,9 @@ providers:
   pqa: {dialect: query-auth, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_GM"}]}
   pan: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_AN"}]}
   pgm: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_T_GM"}]}
+  psec: {dialect: openai, base_url: "{{MOCK}}/v1", credentials: [{ref: "secret://relay-s1", alias: s1}, {ref: "secret://relay-s2", alias: s2}]}
 targets:
+  sec: {provider: psec, model: m-sec}
   a:  {provider: pa, model: m-a, capabilities: {json: true}}
   a2: {provider: pa, model: m-a2}
   b:  {provider: pb, model: m-b, capabilities: {json: true}}
@@ -174,6 +176,11 @@ scenes:
     budget_ms: 3000
     chain:
       - {name: s1, pick: ordered, candidates: [{target: an}, {target: gm}, {target: a}]}
+  secrets:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: sec}]}
+      - {name: s2, candidates: [{target: c}]}
   json:
     budget_ms: 3000
     contract: {json_output: true}
