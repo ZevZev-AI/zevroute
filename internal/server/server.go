@@ -8,10 +8,12 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/probe"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
@@ -66,8 +69,68 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.Handle("GET /metrics", promhttp.HandlerFor(s.Metrics.Registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("GET /admin/traces", s.traces)
 	mux.HandleFunc("GET /admin/state", s.state)
+	mux.HandleFunc("POST /admin/probe", s.probe)
 	mux.HandleFunc("GET /health/ready", s.ready)
 	return mux
+}
+
+// probeRequest asks the instance to probe targets of the active snapshot.
+// The probe runs here because only gateways can open managed secrets.
+type probeRequest struct {
+	Provider string   `json:"provider"`
+	Targets  []string `json:"targets,omitempty"` // default: all of the provider's
+	Items    string   `json:"items,omitempty"`   // comma-separated; default set
+	Samples  int      `json:"samples,omitempty"`
+}
+
+func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
+	var in probeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	snap := s.Snapshot()
+	if snap == nil {
+		http.Error(w, "no configuration loaded", http.StatusServiceUnavailable)
+		return
+	}
+	items, err := probe.ParseItems(in.Items)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if snap.Providers[in.Provider] == nil {
+		http.Error(w, fmt.Sprintf("provider %q is not in release %s", in.Provider, snap.Release), http.StatusNotFound)
+		return
+	}
+	var targets []*config.CTarget
+	if len(in.Targets) == 0 {
+		for _, t := range snap.Targets {
+			if t.Provider.Name == in.Provider {
+				targets = append(targets, t)
+			}
+		}
+		sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
+	}
+	for _, name := range in.Targets {
+		t := snap.Targets[name]
+		if t == nil || t.Provider.Name != in.Provider {
+			http.Error(w, fmt.Sprintf("target %q is not a target of %s", name, in.Provider), http.StatusNotFound)
+			return
+		}
+		targets = append(targets, t)
+	}
+	samples := in.Samples
+	if samples <= 0 || samples > 20 {
+		samples = 3
+	}
+	p := &probe.Prober{Client: s.Executor.Client, Keys: s.Executor.Keys, Samples: samples}
+	reports := make([]probe.Report, 0, len(targets))
+	for _, t := range targets {
+		reports = append(reports, p.Run(r.Context(), t, items, snap.Release))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reports)
 }
 
 func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
@@ -173,7 +236,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	plan := planner.Build(scene, *f, executor.HealthView{Breakers: s.Executor.Breakers}, start)
+	penv := planner.Env{Health: executor.HealthView{Breakers: s.Executor.Breakers}, Targets: snap.Targets}
+	if s.Executor.Switches != nil {
+		penv.Switches = s.Executor.Switches()
+	}
+	plan := planner.BuildEnv(scene, *f, penv, start)
 	release, reason := s.Admission.Acquire(sceneName, scene.Spec.MaxConcurrency, plan.Priority)
 	if reason != "" {
 		s.Metrics.Admission.WithLabelValues(sceneName, reason).Inc()
@@ -215,7 +282,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	end := s.Now()
 	layer := executor.LayerName(out.Layer)
 	trace := telemetry.Trace{
-		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Caller: caller, Release: snap.Release,
+		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: caller, Release: snap.Release,
 		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream,
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: out.Attempts,

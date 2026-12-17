@@ -2,7 +2,12 @@
 // semantic validation and compilation into an immutable routing snapshot.
 package config
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
+)
 
 // SchemaVersion is the only document schema this build understands. A release
 // with any other value is rejected as a whole.
@@ -16,18 +21,24 @@ type Document struct {
 	Targets       map[string]Target   `json:"targets"`
 	Chains        map[string][]Stage  `json:"chains,omitempty"`
 	Scenes        map[string]Scene    `json:"scenes"`
+	// Dialects add to or override the built-in dialect catalog by name.
+	Dialects map[string]Dialect `json:"dialects,omitempty"`
 }
 
 // Defaults apply wherever a scene, stage or provider leaves a field unset.
 type Defaults struct {
-	MinStartMS      int            `json:"min_start_ms,omitempty"`
-	MaxReserveRatio float64        `json:"max_reserve_ratio,omitempty"`
-	Breaker         *BreakerConfig `json:"breaker,omitempty"`
+	MinStartMS      int     `json:"min_start_ms,omitempty"`
+	MaxReserveRatio float64 `json:"max_reserve_ratio,omitempty"`
+	// CanaryMaxPercent caps the share canary providers get in a selector
+	// pool (default 5).
+	CanaryMaxPercent float64        `json:"canary_max_percent,omitempty"`
+	Breaker          *BreakerConfig `json:"breaker,omitempty"`
 }
 
 // Provider is a reachable upstream endpoint plus its protocol and credentials.
 type Provider struct {
 	Dialect         string            `json:"dialect"`
+	DialectVars     map[string]string `json:"dialect_vars,omitempty"`
 	BaseURL         string            `json:"base_url"`
 	Credentials     []CredentialRef   `json:"credentials,omitempty"`
 	FaultDomain     string            `json:"fault_domain,omitempty"`
@@ -35,7 +46,29 @@ type Provider struct {
 	Headers         map[string]string `json:"headers,omitempty"`
 	Limits          Limits            `json:"limits,omitempty"`
 	Breaker         *BreakerConfig    `json:"breaker,omitempty"`
+	// Status is the onboarding lifecycle: testing, shadow, canary, enabled
+	// (default) or disabled. Only canary and enabled receive traffic.
+	Status string `json:"status,omitempty"`
+	// Tags let stage selectors pick this provider's targets up.
+	Tags []string `json:"tags,omitempty"`
+	// Priority and Weight apply when a selector brings the provider's
+	// targets into a stage: higher priority is tried first, equal priority
+	// splits by weight.
+	Priority int `json:"priority,omitempty"`
+	Weight   int `json:"weight,omitempty"`
 }
+
+// Provider statuses.
+const (
+	StatusTesting  = "testing"
+	StatusShadow   = "shadow"
+	StatusCanary   = "canary"
+	StatusEnabled  = "enabled"
+	StatusDisabled = "disabled"
+)
+
+// Statuses lists every provider status.
+var Statuses = []string{StatusTesting, StatusShadow, StatusCanary, StatusEnabled, StatusDisabled}
 
 // CredentialRef points at a secret; the value never appears in a release.
 type CredentialRef struct {
@@ -89,6 +122,8 @@ type Target struct {
 	Capabilities Capabilities        `json:"capabilities,omitempty"`
 	Native       map[string][]string `json:"native,omitempty"`
 	Headers      map[string]string   `json:"headers,omitempty"`
+	// Tags add to the provider's tags for selectors.
+	Tags []string `json:"tags,omitempty"`
 }
 
 // Capabilities describe what a target can serve; used for eligibility.
@@ -186,19 +221,61 @@ type Exhausted struct {
 
 // Stage is a group of interchangeable candidates.
 type Stage struct {
-	Name                 string      `json:"name"`
-	Pick                 string      `json:"pick,omitempty"`
-	Candidates           []Candidate `json:"candidates"`
-	Default              string      `json:"default,omitempty"`
-	Hash                 *Hash       `json:"hash,omitempty"`
-	AttemptTimeoutMS     int         `json:"attempt_timeout_ms,omitempty"`
-	TTFTTimeoutMS        int         `json:"ttft_timeout_ms,omitempty"`
-	MinStartMS           int         `json:"min_start_ms,omitempty"`
-	GuaranteeMS          int         `json:"guarantee_ms,omitempty"`
-	MaxAttempts          int         `json:"max_attempts,omitempty"`
-	MaxAttemptsPerTarget int         `json:"max_attempts_per_target,omitempty"`
-	RetryOn              []string    `json:"retry_on,omitempty"`
-	EnterOn              []string    `json:"enter_on,omitempty"`
+	Name       string      `json:"name"`
+	Pick       string      `json:"pick,omitempty"`
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Select adds every matching target as a candidate at compile time.
+	Select *Selector `json:"select,omitempty"`
+	// Weights override selected candidates' weights by target name.
+	Weights              map[string]int `json:"weights,omitempty"`
+	Default              string         `json:"default,omitempty"`
+	Hash                 *Hash          `json:"hash,omitempty"`
+	AttemptTimeoutMS     int            `json:"attempt_timeout_ms,omitempty"`
+	TTFTTimeoutMS        int            `json:"ttft_timeout_ms,omitempty"`
+	MinStartMS           int            `json:"min_start_ms,omitempty"`
+	GuaranteeMS          int            `json:"guarantee_ms,omitempty"`
+	MaxAttempts          int            `json:"max_attempts,omitempty"`
+	MaxAttemptsPerTarget int            `json:"max_attempts_per_target,omitempty"`
+	RetryOn              []string       `json:"retry_on,omitempty"`
+	EnterOn              []string       `json:"enter_on,omitempty"`
+}
+
+// StringList accepts a single string or a list of strings.
+type StringList []string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *StringList) UnmarshalJSON(b []byte) error {
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil {
+		*l = StringList{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil {
+		return fmt.Errorf("want a string or a list of strings")
+	}
+	*l = many
+	return nil
+}
+
+// MarshalJSON writes a single value as a plain string.
+func (l StringList) MarshalJSON() ([]byte, error) {
+	if len(l) == 1 {
+		return json.Marshal(l[0])
+	}
+	return json.Marshal([]string(l))
+}
+
+// Selector picks targets by model, tags and provider status.
+type Selector struct {
+	// Model globs on the target's model (any matches); a string or a list.
+	Model StringList `json:"model,omitempty"`
+	// Tags must all be present on the target or its provider.
+	Tags []string `json:"tags,omitempty"`
+	// Status defaults to [enabled, canary].
+	Status []string `json:"status,omitempty"`
+	// Providers restricts the selection to these providers.
+	Providers []string `json:"providers,omitempty"`
 }
 
 // Candidate is one weighted option inside a stage.
@@ -221,4 +298,73 @@ type CandidateFallback struct {
 	HTTPStatus *[]int `json:"http_status,omitempty"`
 	OnOther    *bool  `json:"on_other,omitempty"`
 	ReserveMS  *int   `json:"reserve_ms,omitempty"`
+}
+
+// Dialect describes a vendor's differences from its protocol family as data
+// (design §2.8): endpoint, auth, model naming, body mapping and error rules.
+type Dialect struct {
+	Description    string             `json:"description,omitempty"`
+	Family         string             `json:"family,omitempty"`
+	Extends        string             `json:"extends,omitempty"`
+	Endpoint       *DialectEndpoint   `json:"endpoint,omitempty"`
+	Auth           *DialectAuth       `json:"auth,omitempty"`
+	Headers        map[string]string  `json:"headers,omitempty"`
+	Vars           map[string]string  `json:"vars,omitempty"`
+	Model          *DialectModel      `json:"model,omitempty"`
+	Request        []mapping.OpSpec   `json:"request,omitempty"`
+	Response       *DialectResponse   `json:"response,omitempty"`
+	Errors         []DialectErrorRule `json:"errors,omitempty"`
+	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
+}
+
+// DialectEndpoint overrides the family's request paths. Templates may use
+// {model} and dialect vars.
+type DialectEndpoint struct {
+	Path       string `json:"path,omitempty"`
+	StreamPath string `json:"stream_path,omitempty"`
+}
+
+// DialectAuth places the credential: bearer, header, query, basic or none.
+type DialectAuth struct {
+	Type   string `json:"type"`
+	Name   string `json:"name,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
+}
+
+// DialectModel rewrites the target model before sending: Map renames exact
+// names, then Template applies (e.g. "vendor/{model}").
+type DialectModel struct {
+	Template string            `json:"template,omitempty"`
+	Map      map[string]string `json:"map,omitempty"`
+}
+
+// DialectResponse reads extra fields from upstream responses.
+type DialectResponse struct {
+	Usage           *UsagePaths `json:"usage,omitempty"`
+	RequestIDHeader string      `json:"request_id_header,omitempty"`
+}
+
+// UsagePaths locate token counts in a buffered upstream response.
+type UsagePaths struct {
+	Input  string `json:"input,omitempty"`
+	Output string `json:"output,omitempty"`
+}
+
+// DialectErrorRule maps a response to an outcome; the first match wins and
+// the family's built-in classification applies when none matches.
+type DialectErrorRule struct {
+	When             string `json:"when"`
+	Outcome          string `json:"outcome"`
+	Detail           string `json:"detail,omitempty"`
+	RetryAfterHeader string `json:"retry_after_header,omitempty"`
+	KeyCooldownMS    int    `json:"key_cooldown_ms,omitempty"`
+	// On2xx also evaluates the rule on successful buffered responses.
+	On2xx bool `json:"on_2xx,omitempty"`
+}
+
+// ModelsEndpoint lists upstream models for onboarding.
+type ModelsEndpoint struct {
+	Path        string `json:"path"`
+	List        string `json:"list"`
+	StripPrefix string `json:"strip_prefix,omitempty"`
 }

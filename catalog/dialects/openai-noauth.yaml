@@ -1,0 +1,4 @@
+description: OpenAI-compatible self-hosted inference without authentication (vLLM, SGLang, Ollama on a private network).
+extends: openai
+auth: {type: none}
+models_endpoint: {path: /models, list: "$.data[*].id"}

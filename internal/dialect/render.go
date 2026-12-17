@@ -1,0 +1,247 @@
+package dialect
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
+	"github.com/ZevZev-AI/zevroute/internal/outcome"
+)
+
+// Rendered is the exact upstream request an attempt would send.
+type Rendered struct {
+	URL    string
+	Header http.Header
+	Body   []byte
+	Family string
+	Model  string
+
+	fam     family
+	dialect *config.CDialect
+}
+
+func familyFor(name string) family {
+	switch name {
+	case "anthropic":
+		return anthropicFamily{}
+	case "gemini":
+		return geminiFamily{}
+	default:
+		return openaiFamily{}
+	}
+}
+
+// upstreamModel applies the dialect's model map and template.
+func upstreamModel(d *config.CDialect, model string, vars map[string]string) (string, error) {
+	if d == nil {
+		return model, nil
+	}
+	if m, ok := d.ModelMap[model]; ok {
+		model = m
+	}
+	if d.ModelTmpl == "" {
+		return model, nil
+	}
+	return mapping.Template(d.ModelTmpl, withVar(vars, "model", model))
+}
+
+func withVar(vars map[string]string, k, v string) map[string]string {
+	out := make(map[string]string, len(vars)+1)
+	for a, b := range vars {
+		out[a] = b
+	}
+	out[k] = v
+	return out
+}
+
+// escapeModel escapes a model name for a URL path, keeping "/" so names
+// like "publishers/google/models/x" stay hierarchical.
+func escapeModel(m string) string {
+	return strings.ReplaceAll(url.PathEscape(m), "%2F", "/")
+}
+
+// allowedNative returns the native parameters the target accepts.
+func allowedNative(call Call) (map[string]json.RawMessage, map[string]string) {
+	raw := map[string]json.RawMessage{}
+	flat := map[string]string{}
+	for k, v := range call.Req.Native {
+		if call.Target.AllowsNative(k, call.Req.Features.Native[k]) {
+			raw[k] = v
+			flat[k] = call.Req.Features.Native[k]
+		}
+	}
+	return raw, flat
+}
+
+// Render builds the upstream request for call without sending it. It is
+// what Do sends and what `zrctl dialect render` shows.
+func Render(call Call) (Rendered, error) {
+	prov := call.Target.Provider
+	d := prov.Dialect
+	famName := "openai"
+	if d != nil {
+		famName = d.Family
+	}
+	fam := familyFor(famName)
+	vars := prov.Vars
+	model, err := upstreamModel(d, call.Target.Model, vars)
+	if err != nil {
+		return Rendered{}, err
+	}
+	call.Model = model
+	stream := call.Req.Features.Stream
+	path, body, fh, err := fam.build(call, stream)
+	if err != nil {
+		return Rendered{}, err
+	}
+	if d != nil && len(d.Ops) > 0 {
+		obj, err := mapping.DecodeObject(body)
+		if err != nil {
+			return Rendered{}, err
+		}
+		raw, flat := allowedNative(call)
+		f := call.Req.Features
+		in := mapping.Input{Native: raw, Vars: mapping.RequestVars{
+			Model: model, LogicalModel: f.Model, Scene: f.Scene, Caller: f.Caller, Stream: stream, Native: flat, Vars: vars,
+		}}
+		if err := d.Ops.Apply(obj, in); err != nil {
+			return Rendered{}, fmt.Errorf("dialect %s: %w", d.Name, err)
+		}
+		if body, err = json.Marshal(obj); err != nil {
+			return Rendered{}, err
+		}
+	}
+	if d != nil {
+		tmpl := d.Path
+		if stream && d.StreamPath != "" {
+			tmpl = d.StreamPath
+		}
+		if tmpl != "" {
+			if path, err = mapping.Template(tmpl, withVar(vars, "model", escapeModel(model))); err != nil {
+				return Rendered{}, err
+			}
+		}
+	}
+	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
+
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	if stream {
+		h.Set("Accept", "text/event-stream")
+	}
+	for k, vs := range fh {
+		h[k] = vs
+	}
+	auth := fam.auth()
+	if d != nil && d.Auth != nil {
+		auth = *d.Auth
+	}
+	key := call.Key.Value
+	switch auth.Type {
+	case "bearer":
+		h.Set("Authorization", "Bearer "+key)
+	case "header":
+		h.Set(auth.Name, auth.Prefix+key)
+	case "basic":
+		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(key)))
+	case "query":
+		sep := "?"
+		if strings.Contains(u, "?") {
+			sep = "&"
+		}
+		u += sep + url.QueryEscape(auth.Name) + "=" + url.QueryEscape(auth.Prefix+key)
+	}
+	if d != nil {
+		for k, v := range d.Headers {
+			val, err := mapping.Template(v, vars)
+			if err != nil {
+				return Rendered{}, err
+			}
+			h.Set(k, val)
+		}
+	}
+	for k, v := range prov.Spec.Headers {
+		h.Set(k, v)
+	}
+	for k, v := range call.Target.Spec.Headers {
+		h.Set(k, v)
+	}
+	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d}, nil
+}
+
+// maxRuleBody bounds the body text error rules see.
+const maxRuleBody = 64 << 10
+
+// applyRules evaluates the dialect's error rules; ok reports a match.
+// success selects rules marked on_2xx for 2xx bodies.
+func applyRules(d *config.CDialect, status int, h http.Header, body []byte, stream, success bool) (Result, bool) {
+	if d == nil || len(d.Errors) == 0 {
+		return Result{}, false
+	}
+	if len(body) > maxRuleBody {
+		body = body[:maxRuleBody]
+	}
+	vars := mappingResponse(status, h, body, stream)
+	for _, rule := range d.Errors {
+		if success && !rule.On2xx {
+			continue
+		}
+		match, err := rule.When.EvalResponse(vars)
+		if err != nil || !match {
+			continue
+		}
+		r := Result{Class: rule.Class, Status: status, Detail: rule.Detail, KeyCooldown: rule.KeyCooldown}
+		if r.Detail == "" {
+			r.Detail = "dialect_rule"
+		}
+		if rule.RetryAfterHeader != "" {
+			r.RetryAfter = parseRetryAfter(h.Get(rule.RetryAfterHeader))
+		} else if r.Class == outcome.Overloaded {
+			r.RetryAfter = parseRetryAfter(h.Get("Retry-After"))
+		}
+		return r, true
+	}
+	return Result{}, false
+}
+
+func mappingResponse(status int, h http.Header, body []byte, stream bool) mapping.ResponseVars {
+	return mapping.ResponseVars{Status: status, Body: string(body), Header: mapping.LowerHeader(h), Stream: stream}
+}
+
+func usageFrom(d *config.CDialect, data []byte, cur Usage) Usage {
+	obj, err := mapping.DecodeObject(data)
+	if err != nil {
+		return cur
+	}
+	num := func(p mapping.Path) (int, bool) {
+		if p == nil {
+			return 0, false
+		}
+		v, ok := p.Get(obj)
+		if !ok {
+			return 0, false
+		}
+		switch x := v.(type) {
+		case json.Number:
+			n, err := strconv.Atoi(x.String())
+			return n, err == nil
+		case string:
+			n, err := strconv.Atoi(x)
+			return n, err == nil
+		}
+		return 0, false
+	}
+	if n, ok := num(d.UsageIn); ok {
+		cur.Input = n
+	}
+	if n, ok := num(d.UsageOut); ok {
+		cur.Output = n
+	}
+	return cur
+}

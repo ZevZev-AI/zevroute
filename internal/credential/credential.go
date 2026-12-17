@@ -19,8 +19,16 @@ type Key struct {
 	Value string
 }
 
+// SecretSource resolves secret://<id> references (the managed secret store).
+type SecretSource interface {
+	Lookup(id string) (string, bool)
+}
+
 // Pools tracks key cooldowns across requests.
 type Pools struct {
+	// Secrets resolves secret:// refs; nil means none are available.
+	Secrets SecretSource
+
 	mu       sync.Mutex
 	cooldown map[string]time.Time
 	cache    map[string]cached
@@ -51,7 +59,9 @@ func alias(p *config.CProvider, i int) string {
 var ErrNoCredential = fmt.Errorf("no usable credential")
 
 // Pick chooses a key weighted-randomly among keys not cooling down and not in
-// exclude. Providers without credentials return an empty key.
+// exclude. Keys whose reference cannot be resolved (a deleted secret, an
+// empty variable) are passed over in favour of the rest of the pool.
+// Providers without credentials return an empty key.
 func (p *Pools) Pick(prov *config.CProvider, exclude map[string]bool, now time.Time) (Key, error) {
 	creds := prov.Spec.Credentials
 	if len(creds) == 0 {
@@ -79,19 +89,23 @@ func (p *Pools) Pick(prov *config.CProvider, exclude map[string]bool, now time.T
 		opts = append(opts, option{i, w})
 		total += w
 	}
-	r := 0
-	if total > 0 {
-		r = p.rand(total)
-	}
 	p.mu.Unlock()
-	for _, o := range opts {
-		r -= o.w
-		if r < 0 {
-			v, err := p.resolve(creds[o.i].Ref, now)
-			if err != nil {
-				return Key{Alias: alias(prov, o.i)}, ErrNoCredential
+	for len(opts) > 0 {
+		p.mu.Lock()
+		r := p.rand(total)
+		p.mu.Unlock()
+		for j, o := range opts {
+			r -= o.w
+			if r >= 0 {
+				continue
 			}
-			return Key{Alias: alias(prov, o.i), Value: v}, nil
+			v, err := p.resolve(creds[o.i].Ref, now)
+			if err == nil {
+				return Key{Alias: alias(prov, o.i), Value: v}, nil
+			}
+			total -= o.w
+			opts = append(opts[:j], opts[j+1:]...)
+			break
 		}
 	}
 	return Key{}, ErrNoCredential
@@ -126,6 +140,15 @@ func (p *Pools) Cool(prov *config.CProvider, keyAlias string, d time.Duration, n
 
 func (p *Pools) resolve(ref string, now time.Time) (string, error) {
 	switch {
+	case strings.HasPrefix(ref, "secret://"):
+		if p.Secrets == nil {
+			return "", ErrNoCredential
+		}
+		v, ok := p.Secrets.Lookup(strings.TrimPrefix(ref, "secret://"))
+		if !ok || v == "" {
+			return "", ErrNoCredential
+		}
+		return v, nil
 	case strings.HasPrefix(ref, "env://"):
 		v := strings.TrimSpace(os.Getenv(strings.TrimPrefix(ref, "env://")))
 		if v == "" {

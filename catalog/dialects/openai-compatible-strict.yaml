@@ -1,0 +1,10 @@
+description: OpenAI-compatible relays that wrap upstream failures in HTTP 200 or report exhausted balances.
+extends: openai
+errors:
+  # on_2xx rules also inspect successful buffered bodies ("HTTP 200 wrapping an error").
+  - {when: 'status == 200 && body.matches(r"^\s*\{\s*.error.\s*:.*.code.\s*:\s*.?5\d\d")', on_2xx: true, outcome: unavailable, detail: wrapped_5xx}
+  - {when: 'status == 200 && body.matches(r"^\s*\{\s*.error.\s*:.*.code.\s*:\s*.?429")', on_2xx: true, outcome: overloaded, detail: wrapped_429}
+  - {when: "body.contains('insufficient_quota') || body.contains('insufficient balance')", outcome: upstream_auth, key_cooldown_ms: 3600000, detail: key_exhausted}
+  # Wrapped key and caller errors: rotate keys on the former, never fall back on the latter.
+  - {when: 'status == 200 && body.matches(r"^\s*\{\s*.error.\s*:") && (body.contains("invalid_api_key") || body.contains("authentication_error"))', on_2xx: true, outcome: upstream_auth, detail: wrapped_auth}
+  - {when: 'status == 200 && body.matches(r"^\s*\{\s*.error.\s*:") && body.contains("invalid_request_error")', on_2xx: true, outcome: request_invalid, detail: wrapped_invalid}

@@ -30,6 +30,8 @@ type Executor struct {
 	State    state.Store
 	Metrics  *telemetry.Metrics
 	Now      func() time.Time
+	// Switches returns the operational switches in force (nil: none).
+	Switches func() planner.Switches
 }
 
 // Input is one request to execute.
@@ -206,7 +208,9 @@ func (r *run) execute(ctx context.Context) {
 					return
 				}
 
-				if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
+				if res.KeyCooldown > 0 {
+					r.e.Keys.Cool(t.Provider, key.Alias, res.KeyCooldown, r.e.Now())
+				} else if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
 					cool := res.RetryAfter
 					if cool <= 0 || cool > time.Minute {
 						cool = 5 * time.Second
@@ -293,6 +297,14 @@ func (r *run) execute(ctx context.Context) {
 func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt, now, limit time.Time, excludeKeys map[string]bool) (dialect.Result, credential.Key, bool) {
 	t := a.Target
 	stage := st.Spec.Name
+	// Second checkpoint: a switch opened while the request waited still
+	// stops it before anything is submitted.
+	if r.e.Switches != nil {
+		if sw := r.e.Switches(); sw != nil && sw.Disabled(r.scene, t, now) != "" {
+			r.skip(stage, t.Name, "switch_disabled")
+			return dialect.Result{}, credential.Key{}, false
+		}
+	}
 	permit, ok := r.e.Breakers.Get(t.Name, t.Provider.Breaker).Acquire(now)
 	if !ok {
 		r.skip(stage, t.Name, "breaker_open")
@@ -368,7 +380,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail,
-		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(),
+		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
 	}
 	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {
 		att.AbandonedAfterSubmit = true

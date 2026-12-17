@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
@@ -76,7 +77,7 @@ func (anthropicFamily) build(call Call, stream bool) (string, []byte, http.Heade
 		return "", nil, nil, fmt.Errorf("no user or assistant messages")
 	}
 
-	body := map[string]any{"model": call.Target.Model, "messages": msgs}
+	body := map[string]any{"model": call.Model, "messages": msgs}
 	maxTokens, ok := req.maxTokens()
 	if !ok || maxTokens <= 0 {
 		maxTokens = defaultMaxTokens
@@ -138,9 +139,12 @@ func (anthropicFamily) build(call Call, stream bool) (string, []byte, http.Heade
 
 	data, err := json.Marshal(body)
 	h := http.Header{}
-	h.Set("x-api-key", call.Key.Value)
 	h.Set("anthropic-version", anthropicVersion)
 	return "/messages", data, h, err
+}
+
+func (anthropicFamily) auth() config.DialectAuth {
+	return config.DialectAuth{Type: "header", Name: "x-api-key"}
 }
 
 func anthropicBlocks(content json.RawMessage) ([]anBlock, error) {

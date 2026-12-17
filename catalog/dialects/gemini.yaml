@@ -1,0 +1,3 @@
+description: Gemini generateContent API (Google AI Studio style key auth).
+family: gemini
+models_endpoint: {path: /models, list: "$.models[*].name", strip_prefix: "models/"}

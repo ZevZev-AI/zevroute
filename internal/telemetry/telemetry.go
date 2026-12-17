@@ -21,6 +21,8 @@ type Attempt struct {
 	MS      int64  `json:"ms,omitempty"`
 	TTFTMS  int64  `json:"ttft_ms,omitempty"`
 	Probe   bool   `json:"probe,omitempty"`
+	// UpstreamID is the upstream's own request id, for vendor support.
+	UpstreamID string `json:"upstream_id,omitempty"`
 	// AbandonedAfterSubmit marks an attempt that was given up locally after
 	// it may have reached the upstream (cost reconciliation).
 	AbandonedAfterSubmit bool `json:"abandoned_after_submit,omitempty"`
@@ -34,6 +36,7 @@ type Trace struct {
 	Rule          string    `json:"rule,omitempty"`
 	Variant       string    `json:"variant,omitempty"`
 	Schedules     []string  `json:"schedules,omitempty"`
+	Switches      []string  `json:"switches,omitempty"`
 	Caller        string    `json:"caller,omitempty"`
 	Release       string    `json:"release"`
 	Model         string    `json:"model,omitempty"`
@@ -62,6 +65,9 @@ type Metrics struct {
 	ReleaseInfo   *prometheus.GaugeVec
 	ConfigRejects prometheus.Counter
 	StateErrors   *prometheus.CounterVec
+	Secrets       *prometheus.GaugeVec
+	Switches      prometheus.Gauge
+	SwitchesStale prometheus.Gauge
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -84,9 +90,12 @@ func NewMetrics() *Metrics {
 		ReleaseInfo:   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_config_release_info"}, []string{"release", "source"}),
 		ConfigRejects: prometheus.NewCounter(prometheus.CounterOpts{Name: "zevroute_config_rejected_total"}),
 		StateErrors:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_state_store_errors_total"}, []string{"op"}),
+		Secrets:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_secrets"}, []string{"state"}),
+		Switches:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches", Help: "operational switches held by this instance"}),
+		SwitchesStale: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches_stale", Help: "1 when the switch store has not been reached within --switch-stale-after"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
-		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors)
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale)
 	return m
 }
 

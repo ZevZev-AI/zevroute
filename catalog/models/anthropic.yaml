@@ -1,0 +1,4 @@
+models:
+  - {name: claude-sonnet-4, match: ["claude-sonnet-4*"], modalities: [text, image, file], json: true, tools: true, context: 200000}
+  - {name: claude-opus-4, match: ["claude-opus-4*"], modalities: [text, image, file], json: true, tools: true, context: 200000}
+  - {name: claude-3-5-haiku, match: ["claude-3-5-haiku*"], modalities: [text, image], json: true, tools: true, context: 200000}

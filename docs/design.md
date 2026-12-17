@@ -959,6 +959,7 @@ targets:
 ### 10.1 架构
 
 - Go 后端 + React/Vite SPA，`go:embed` 打包进 `zevroute` 二进制，以 `zevroute console` 子命令运行；小规模部署可 `zevroute serve --with-console` 单进程运行。
+  - M2 实现说明：M2 的最小 Console（Channels / Switches / Releases）用无构建步骤的原生 ES module 实现，没有引入 Node 工具链。原因是三页 CRUD 不值得多一条构建链。M4 加入图表与 Request Explorer 时再迁到 React/Vite，API 不变。`--with-console` 单进程模式尚未实现。
 - 数据来源：etcd（配置、开关、实例、健康快照、审计）、Prometheus HTTP API（时序）、各实例 `/admin` API（请求 trace、实时状态，通过 etcd 实例注册发现）。
 - 写操作：与 `zrctl` 共用 `internal/release` 包——校验 → 编译 → CAS → 审计，Console 不存在"绕过校验的写入"。
 - 鉴权：OIDC（推荐）或静态 Token；角色 `viewer` / `operator`（可操作开关）/ `admin`（可发布）。`Authenticator` 为扩展接口。

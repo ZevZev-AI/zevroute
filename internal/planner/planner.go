@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"math"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +22,26 @@ import (
 type Health interface {
 	Allowed(target *config.CTarget, now time.Time) bool
 	Factor(target *config.CTarget, now time.Time) float64
+}
+
+// Switches are the operational overrides in force (see internal/ops).
+type Switches interface {
+	// Disabled returns the id of a switch removing t from scene ("" if none).
+	Disabled(scene string, t *config.CTarget, now time.Time) string
+	// Paused returns the id of a switch pausing scene's stage.
+	Paused(scene, stage string, now time.Time) string
+	// Forced returns the target a switch forces scene onto.
+	Forced(scene string, now time.Time) (target string, exclusive bool, id string)
+	// Scale returns the weight factor for t in scene and the switches applied.
+	Scale(scene string, t *config.CTarget, now time.Time) (float64, []string)
+}
+
+// Env is what the planner consults besides the scene and the request.
+type Env struct {
+	Health   Health
+	Switches Switches
+	// Targets resolves force_target switches.
+	Targets map[string]*config.CTarget
 }
 
 // Skip explains why a candidate was removed before sending.
@@ -55,10 +76,46 @@ type Plan struct {
 	Replay      outcome.Replay
 	OnExhausted *config.Exhausted
 	Stages      []Stage
+	// Switches lists the ids of operational switches that shaped the plan.
+	Switches []string
 }
 
-// Build constructs the plan.
+func (p *Plan) noteSwitch(ids ...string) {
+	for _, id := range ids {
+		if id != "" && !contains(p.Switches, id) {
+			p.Switches = append(p.Switches, id)
+		}
+	}
+}
+
+// env carries one Build call's inputs.
+type env struct {
+	scene  *config.CScene
+	f      request.Features
+	health Health
+	sw     Switches
+	now    time.Time
+	plan   *Plan
+}
+
+func (e *env) filter(t *config.CTarget) string {
+	if e.sw != nil {
+		if id := e.sw.Disabled(e.scene.Name, t, e.now); id != "" {
+			e.plan.noteSwitch(id)
+			return "switch_disabled"
+		}
+	}
+	return filter(t, e.f, e.health, e.now)
+}
+
+// Build constructs the plan without operational switches.
 func Build(scene *config.CScene, f request.Features, health Health, now time.Time) *Plan {
+	return BuildEnv(scene, f, Env{Health: health}, now)
+}
+
+// BuildEnv constructs the plan.
+func BuildEnv(scene *config.CScene, f request.Features, en Env, now time.Time) *Plan {
+	health := en.Health
 	p := &Plan{Scene: scene, Budget: scene.Budget, Priority: scene.Priority, Replay: scene.Replay, OnExhausted: scene.OnExhausted}
 	chain := scene.Chain
 	ruleChain := false
@@ -107,8 +164,26 @@ func Build(scene *config.CScene, f request.Features, health Health, now time.Tim
 		weights[sc.Stage] = sc.Weights
 		p.Schedules = append(p.Schedules, sc.Name)
 	}
+	e := &env{scene: scene, f: f, health: health, sw: en.Switches, now: now, plan: p}
+	if en.Switches != nil && len(chain) > 0 {
+		if name, exclusive, id := en.Switches.Forced(scene.Name, now); name != "" {
+			if t := en.Targets[name]; t != nil {
+				p.noteSwitch(id)
+				forced := *chain[0]
+				forced.Spec.Name = "switch:force"
+				forced.Pick = "ordered"
+				forced.Candidates = []config.CCandidate{{Target: t, Weight: 1}}
+				forced.DefaultTarget, forced.DefaultSkip, forced.Hash, forced.Guarantee = nil, false, nil, 0
+				if exclusive {
+					chain = []*config.CStage{&forced}
+				} else {
+					chain = append([]*config.CStage{&forced}, chain...)
+				}
+			}
+		}
+	}
 	for _, st := range chain {
-		p.Stages = append(p.Stages, planStage(scene, st, f, health, now, weights[st.Spec.Name]))
+		p.Stages = append(p.Stages, e.planStage(st, weights[st.Spec.Name]))
 	}
 	return p
 }
@@ -207,6 +282,11 @@ func Eligible(t *config.CTarget, f request.Features) string {
 }
 
 func filter(t *config.CTarget, f request.Features, health Health, now time.Time) string {
+	// Only enabled and canary providers take live traffic, even when a
+	// stage lists them explicitly.
+	if st := t.Provider.Status; st != "" && st != config.StatusEnabled && st != config.StatusCanary {
+		return "provider_" + st
+	}
 	if reason := Eligible(t, f); reason != "" {
 		return reason
 	}
@@ -216,8 +296,16 @@ func filter(t *config.CTarget, f request.Features, health Health, now time.Time)
 	return ""
 }
 
-func planStage(scene *config.CScene, st *config.CStage, f request.Features, health Health, now time.Time, override map[string]int) Stage {
+func (e *env) planStage(st *config.CStage, override map[string]int) Stage {
+	scene, f, health, now := e.scene, e.f, e.health, e.now
 	out := Stage{Stage: st}
+	if e.sw != nil {
+		if id := e.sw.Paused(scene.Name, st.Spec.Name, now); id != "" {
+			e.plan.noteSwitch(id)
+			out.SkipAll, out.SkipNote = true, "switch_paused"
+			return out
+		}
+	}
 	hash := scene.Hash
 	if st.Hash != nil {
 		hash = *st.Hash
@@ -242,7 +330,7 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 				}
 				return out
 			}
-			if r := filter(st.DefaultTarget, f, health, now); r != "" {
+			if r := e.filter(st.DefaultTarget); r != "" {
 				out.Skipped = append(out.Skipped, Skip{st.DefaultTarget.Name, r})
 				out.SkipNote = "no_eligible"
 				return out
@@ -254,7 +342,7 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 		if chosen == nil {
 			return toDefault()
 		}
-		reason := filter(chosen.Target, f, health, now)
+		reason := e.filter(chosen.Target)
 		shed := chosen.Adaptive && (reason == "breaker_open" ||
 			(reason == "" && pos >= kept(chosen.Weight*scale, factor(chosen.Target))))
 		if shed {
@@ -263,7 +351,7 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 			}
 			out.Skipped = append(out.Skipped, Skip{chosen.Target.Name, reason})
 			if sp := chosen.Spillover; sp != nil {
-				if r := filter(sp, f, health, now); r == "" {
+				if r := e.filter(sp); r == "" {
 					out.Order = append(out.Order, Attempt{Target: sp})
 					return out
 				} else {
@@ -298,7 +386,7 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 		spill[t] += w
 	}
 	for _, c := range cands {
-		if reason := filter(c.Target, f, health, now); reason != "" {
+		if reason := e.filter(c.Target); reason != "" {
 			out.Skipped = append(out.Skipped, Skip{c.Target.Name, reason})
 			if c.Adaptive && c.Spillover != nil && reason == "breaker_open" {
 				give(c.Spillover, c.Weight)
@@ -311,6 +399,13 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 					give(c.Spillover, c.Weight-k)
 				}
 				c.Weight = k
+			}
+		}
+		if e.sw != nil && c.Weight > 0 {
+			// Scaling never revives a candidate whose share is zero.
+			if fs, ids := e.sw.Scale(scene.Name, c.Target, now); len(ids) > 0 {
+				e.plan.noteSwitch(ids...)
+				c.Weight = int(math.Max(1, math.Round(float64(c.Weight)*fs)))
 			}
 		}
 		pool = append(pool, c)
@@ -331,7 +426,7 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 		if merged {
 			continue
 		}
-		if reason := filter(t, f, health, now); reason != "" {
+		if reason := e.filter(t); reason != "" {
 			if !skipped(out.Skipped, t.Name) {
 				out.Skipped = append(out.Skipped, Skip{t.Name, reason})
 			}
@@ -339,10 +434,20 @@ func planStage(scene *config.CScene, st *config.CStage, f request.Features, heal
 		}
 		pool = append(pool, config.CCandidate{Target: t, Weight: spill[t]})
 	}
-	switch st.Pick {
-	case "ordered":
-	default:
-		pool = weightedOrder(pool, scene, st, hash, f, key)
+	// Higher-priority groups are tried first; within a group the stage's
+	// pick applies.
+	sort.SliceStable(pool, func(i, j int) bool { return pool[i].Priority > pool[j].Priority })
+	if st.Pick != "ordered" {
+		var ordered []config.CCandidate
+		for i := 0; i < len(pool); {
+			j := i
+			for j < len(pool) && pool[j].Priority == pool[i].Priority {
+				j++
+			}
+			ordered = append(ordered, weightedOrder(pool[i:j], scene, st, hash, f, key)...)
+			i = j
+		}
+		pool = ordered
 	}
 	for _, c := range pool {
 		out.Order = append(out.Order, Attempt{Target: c.Target, Fallback: c.Fallback})

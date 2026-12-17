@@ -8,11 +8,11 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M1（数据面核心）**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M2（控制面与运维）**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
-需要 Docker。启动 etcd + Redis + ZevRoute + 可编程故障上游 + Prometheus：
+需要 Docker。启动 etcd + Redis + ZevRoute + Console + 可编程故障上游 + Prometheus：
 
 ```sh
 cd deploy/compose
@@ -50,14 +50,23 @@ curl -s 'localhost:9090/admin/traces?limit=1'                                   
 docker compose run --rm publish --release r-demo-2 --note "my change"
 ```
 
+Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin）或 `console-ops-change-me-0001`（operator）登录。compose 已初始化托管密钥库，可以直接在“渠道”页新建渠道（Base URL 填 `http://mockupstream:8000/v1`），然后探测、灰度、启用。
+
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
 | `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式 |
+| `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
-| `zrctl publish --etcd URL --config FILE --release ID` | 以 CAS 方式发布不可变 Release 并切换活动指针 |
+| `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；在线实例不支持该 `schema_version` |
+| `zrctl diff --config FILE` / `--to RELEASE` | 与当前活动 Release（或 `--from`）做结构化 diff；`--old FILE` 时离线比较 |
+| `zrctl rollback [RELEASE]` | 改活动指针；不带参数时回到上一个 Release |
+| `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
+| `zrctl switch set/list/delete` | 运维开关，见下文 |
+| `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
+| `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
 
 ## 开发
 
@@ -68,19 +77,52 @@ go run ./cmd/zrctl validate --config examples/config.yaml
 
 端到端测试（`internal/server/e2e*_test.go`）用可编程的模拟上游（`test/mockupstream`，支持三种协议）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底、跨协议兜底、多实例共享配额、variants 与 spillover。共享状态测试使用内嵌的 miniredis，不需要外部 Redis。
 
-## 上游协议
+## 上游协议与方言
 
-Provider 的 `dialect` 决定网关如何与上游通信：
+Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族**（代码实现）+ **一份声明式差异描述**（数据）。接入一个新厂商通常只需要写几行方言，不需要改代码。
 
-| dialect | 上游接口 | 鉴权 |
+三个协议族：
+
+| 协议族 | 上游接口（默认） | 鉴权（默认） |
 |---|---|---|
 | `openai` | `{base_url}/chat/completions` | `Authorization: Bearer` |
 | `anthropic` | `{base_url}/messages` | `x-api-key` + `anthropic-version` |
 | `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`） | `x-goog-api-key` |
 
-`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。
+`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。
 
-某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选，不会直接报错。
+内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：`openai`、`anthropic`、`gemini`、`azure-openai`、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+
+Release 里可以定义自己的方言，或用同名方言覆盖内置方言（`extends` 自己即可在内置版本上追加）：
+
+```yaml
+dialects:
+  relay-gemini:
+    extends: gemini                         # 继承：请求映射按"父在前"执行，错误规则按"子在前"匹配
+    endpoint: {path: "/v1beta/models/{model}:generateContent", stream_path: "/v1beta/models/{model}:streamGenerateContent?alt=sse"}
+    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none
+    headers: {X-Region: "{region}"}
+    vars: {region: tokyo}                   # Provider 可用 dialect_vars 覆盖
+    model: {template: "relay/{model}", map: {flash: gemini-flash-002}}
+    request:                                # 在协议族生成的上游请求体上按顺序执行
+      - {op: move, from: "$.zr_native.media_resolution", to: "$.generationConfig.mediaResolution", map: {medium: MEDIA_RESOLUTION_MEDIUM}}
+      - {op: default, path: "$.generationConfig.maxOutputTokens", value: 8192}
+      - {op: set, path: "$.safetySettings", value: [...], when: "scene == 'moderation'"}
+    response:
+      usage: {input: "$.usage.in", output: "$.usage.out"}
+      request_id_header: X-Relay-Request-Id # 记入 attempt trace，方便找厂商排查
+    errors:                                 # CEL 条件；第一条命中生效，未命中再走协议族内置分类
+      - {when: "status == 400 && body.contains('quota_spent')", outcome: overloaded, key_cooldown_ms: 600000, retry_after_header: x-relay-retry}
+      - {when: "status == 200 && body.contains('\"code\":503')", on_2xx: true, outcome: unavailable}
+providers:
+  relay: {dialect: relay-gemini, base_url: "https://relay.example.com", dialect_vars: {region: osaka}}
+```
+
+- 映射操作：`set`、`default`、`delete`、`map`（枚举转换）、`move` / `rename`、`copy`，都可以带 `when` 条件（可用变量：`model`、`logical_model`、`scene`、`caller`、`stream`、`native`、`vars`）。路径语法是 JSON path 子集：`$.a.b[0]["k"]`。
+- 错误规则的条件可用 `status`、`body`（前 64 KiB）、`header`（小写键）、`stream`。默认只看非 2xx 响应，`on_2xx: true` 的规则也会检查成功的非流式响应体。`key_cooldown_ms` 只冷却当次使用的 Key，同渠道其他 Key 继续服务。
+- CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
+- 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
+- `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
 
 ## 共享状态、自适应份额、时段与灰度
 
@@ -112,11 +154,143 @@ variants:
   - {name: self-hosted-trial, percent: 5, chain_ref: post-analysis-self-hosted}
 ```
 
+## 发布、回滚与运维开关
+
+**发布与回滚**：
+- Release 不可变。发布、回滚都只是改活动指针，并在同一个 etcd 事务里做 CAS 校验，同时写一条审计记录。
+- 实例每 5s 把自己的状态写到 `/runtime/instances/<id>`，lease 15s。状态包括：当前 Release、来源、最近一次拒绝的 Release 和原因、开关数量与是否过期、密钥状态。
+- `zrctl status` 和 `--wait` 用这些数据判断是否收敛；实例退出时会主动注销。
+
+```bash
+export ZEVROUTE_ETCD=http://127.0.0.1:2379
+zrctl diff --config next.yaml                  # ~ scenes.chat.budget_ms: 3000 -> 5000
+zrctl publish --config next.yaml --release r-20261217-02 --note "放宽预算" --wait 30s
+zrctl rollback --wait 10s                      # 回到上一个 Release
+```
+
+**运维开关**：用于"线上出事，现在立刻要改"，不走发布流程，到期自动恢复。
+
+| 类型 | 作用 | 默认失效模式 |
+|---|---|---|
+| `disable_target` / `disable_provider` | 从候选中剔除（`switch_disabled`，L2）；可加 `--scene` 只影响一个场景 | fail_closed |
+| `disable_model` | 按上游模型名 glob 剔除，可配合 `--provider` | fail_closed |
+| `pause_stage` | 跳过某场景的某个 Stage | fail_closed |
+| `force_target` | 场景先走指定 target，原链作为兜底；`--exclusive` 时只走它。仍要过资格和禁用检查 | fail_open |
+| `scale_weight` | 临时把某 target 的权重乘以系数（0, 10]，对 lane 无效 | fail_open |
+
+- **必填项与有效期**：每个开关都必须带 `--reason`。`--ttl` 默认 2h，最长 7d，到期由 etcd lease 删除；`--ttl none` 表示永不过期，会打印警告。
+- **设置前校验**：设置时会对照当前活动 Release 检查引用的 target、场景、Stage 是否存在。
+- **生效检查点**：开关在选路时检查一次，真正发出上游请求前再检查一次，所以排队或重试期间打开的开关也能拦下还没提交的请求。
+- **etcd 失联时的行为**：网关 watch 开关，同时每 10s 全量重读一次。超过 `--switch-stale-after`（默认 60s）连不上 etcd 时，`fail_open` 的开关停止生效，回到 Release 里的静态策略；`fail_closed` 的开关保持生效（宁可不用，也不多用）。此时指标 `zevroute_switches_stale` 为 1。
+- **可观测**：trace 的 `switches` 字段列出影响本次请求的开关；`zrctl plan --switches-from ENDPOINTS` 可以把线上开关代入计划模拟。
+
+```bash
+zrctl switch set disable_target --target relay-a --reason "relay 5xx spike" --ttl 30m --ticket INC-42
+zrctl switch set force_target --scene post-analysis --target official --reason "drill" --ttl 15m
+zrctl switch list
+zrctl switch delete <id>
+```
+
+## 渠道上架（零代码、零重启）
+
+新渠道从接入到承接流量，不改代码、不重启网关：
+
+```bash
+export ZEVROUTE_ETCD=http://127.0.0.1:2379
+# 1) 新建：Key 从 stdin 读入（每行一把），密封进托管密钥库；渠道默认 status: testing，不接流量
+printf '%s\n' "$KEY1" "$KEY2" | zrctl provider add acme --base-url https://api.acme.example/v1 \
+    --models gpt-4o-mini,acme-large --tags discount --weight 50 --keys-stdin
+#    非标准厂商可带自定义方言：--dialect-file vendor.yaml（自定义鉴权头、模型前缀、200 包裹错误等）
+# 2) 一致性探测：由在线网关执行（只有网关能解开密钥），结果存档
+zrctl provider test acme            # auth / chat / stream / json / invalid / latency，--items 可加 tools
+# 3) 晋级：探测未通过的能力（json / tools / stream）会自动从 capabilities 去掉；auth / chat / invalid 未通过时拒绝晋级
+zrctl provider promote acme --to canary
+zrctl provider promote acme --to enabled
+zrctl provider disable acme         # 下架；remove 在仍被场景显式引用时拒绝，并列出引用位置
+```
+
+**每一步都生成新 Release**：
+- 以当前活动 Release 为基础，打印 diff，再走与 `publish` 相同的校验 + CAS + 审计流程；加 `--dry-run` 只看 diff、不发布。
+- 新 target 的能力从内置模型能力库（`catalog/models`）预填；不认识的模型只声明文本能力。
+
+**选择器：新渠道自动入池**。Stage 可以用 `select` 代替（或配合）显式候选，在 Release 编译期展开：
+
+```yaml
+providers:
+  acme: {dialect: openai, base_url: "...", tags: [discount], weight: 50, priority: 0, status: canary}
+scenes:
+  chat:
+    chain:
+      - name: discount
+        select: {model: "gpt-4o-mini", tags: [discount]}   # status 默认 [enabled, canary]
+        weights: {acme-gpt-4o-mini: 20}                      # 可选：覆盖展开后候选的权重
+      - {name: official, candidates: [{target: official}]}
+```
+
+- **排序与权重**：先按 provider 的 `priority` 分组，高优先级组先尝试；同组内按 `weight` 分流。
+- **canary 份额**：canary 渠道在每个优先级组内的份额被 `defaults.canary_max_percent`（默认 5%）封顶。
+- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。影子流量对比尚未实现。
+- **与其他规则一致**：资格、熔断、开关、故障域等规则对展开出来的候选同样生效。
+
+## Console
+
+`zevroute console` 是一个独立进程，只连 etcd，不在请求路径上。它与 `zrctl` 共用同一套发布、开关和审计逻辑，所以两边的操作效果一致，也都会进审计日志。
+
+```bash
+export ZR_CONSOLE_ADMIN=$(openssl rand -hex 24)
+cat > users.yaml <<'YAML'
+users:
+  - {name: ada, role: admin, token: env://ZR_CONSOLE_ADMIN}   # 也可以写 file:///path；不接受明文
+YAML
+zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users users.yaml
+# 非本机访问请加 --tls-cert / --tls-key，或放在 TLS 反向代理后面
+```
+
+| 页面 | 内容 |
+|---|---|
+| 渠道 | 渠道列表（状态、标签、Key 数、各 target 的能力与最近一次探测结果）。新建渠道：可预览 diff；Key 直接密封进密钥库，之后无法读出。另有探测（由在线网关执行）、灰度 / 启用、下架 |
+| 开关 | 当前生效的运维开关和剩余时间。新建或删除开关；开关不走发布流程 |
+| 发布 | 各实例加载的 Release 与收敛情况；Release 历史和 diff、回滚；以当前 Release 为底稿编辑 YAML，校验、预览 diff 后发布；审计日志 |
+
+**角色**：
+
+| 角色 | 权限 |
+|---|---|
+| `viewer` | 只读 |
+| `operator` | 新建渠道、探测、下架；开关（不能设 `ttl: none`） |
+| `admin` | 另外可以灰度 / 启用、强制越过探测闸门（审计备注里会标明）、编辑发布、回滚、永久开关 |
+
+## 托管密钥（secret://）
+
+上游 Key 可以不放环境变量或文件，而是密封后存进 etcd，配置里写 `credentials: [{ref: "secret://relay-key"}]`。之后增删、换 Key 都不需要重新发布 Release，也不需要重启网关。
+
+- **加密方式**：用 HPKE（RFC 9180：X25519 + HKDF-SHA256 + ChaCha20-Poly1305）密封到公钥。etcd 里只有密文和末 4 位，私钥只在网关所在机器上。密文绑定了 secret id 和密钥 id，把一条密文挪到别的 id 下会解不开。不依赖云 KMS。
+- **写入方**：`zrctl` 和 Console 只需要公钥就能写入。值从 stdin 或 `--from-env VAR` 读取，不经过命令行参数。
+- **网关**：`zevroute serve --etcd ... --secrets-key key.pem` 启动时全量同步，之后 watch 变更。etcd 不可用时继续使用内存里已解开的值。
+  - 某个值解不开时（例如重新密封到了本实例还没有的新密钥），网关会继续用最后一次解开的值，同时报 WARN，并在指标 `zevroute_secrets{state="failed"}` 中计数。
+  - Key 池里解不开或已删除的 Key 会被跳过，改用池里的其他 Key；整池都不可用时，该目标以 `no_credential` 跳过（L2）。
+
+```bash
+export ZEVROUTE_ETCD=http://127.0.0.1:2379
+zrctl secrets init --out /secure/zevroute-k1.pem      # 生成私钥（0600）并登记公钥；请立即备份
+printf '%s' "$RELAY_KEY" | zrctl secrets put relay-key
+zrctl secrets list                                      # ID / 末 4 位 / 密钥 / 创建人，不显示明文
+zrctl secrets delete relay-key                          # 当前活动 Release 仍在引用时会拒绝，--force 可跳过
+```
+
+**轮换密钥**。按这个顺序操作，每一步都不会中断服务：
+
+1. `zrctl secrets rotate --out k2.pem`：登记一把备用密钥，此时还不启用。
+2. 用 `--secrets-key k1.pem,k2.pem` 重启所有网关。
+3. `zrctl secrets activate <kid>`：之后新写入的 secret 密封到新密钥。
+4. `zrctl secrets reseal --key k1.pem`：把存量 secret 重新密封到新密钥。
+5. `zrctl secrets list` 里不再出现 `(reseal)` 标记后，网关去掉 k1。
+
 ## 实现状态
 
-| 已完成（M1） | 下一步 |
+| 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色） | 上架时拉取上游模型列表；影子流量对比；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件 |
 
 ## 许可
 

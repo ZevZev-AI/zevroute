@@ -1,0 +1,5 @@
+# Console users for the local demo. Tokens are references, never literals:
+# env://VAR or file:///path, at least 16 characters.
+users:
+  - {name: admin, role: admin, token: env://ZR_CONSOLE_ADMIN}
+  - {name: ops, role: operator, token: env://ZR_CONSOLE_OPS}

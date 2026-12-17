@@ -30,6 +30,8 @@ type Active struct {
 	By      string    `json:"by,omitempty"`
 	At      time.Time `json:"at,omitempty"`
 	Note    string    `json:"note,omitempty"`
+	// Previous is the release this one replaced (the default rollback target).
+	Previous string `json:"previous,omitempty"`
 }
 
 // KV is the subset of etcd the loader needs; tests provide a fake.

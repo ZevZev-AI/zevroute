@@ -1,11 +1,8 @@
-// Command zrctl is the operator CLI. M1 ships validate, plan and publish;
-// diff, rollback, switch, provider and secrets arrive in M2.
+// Command zrctl is the operator CLI.
 package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,12 +10,11 @@ import (
 	"strings"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/kv"
+	"github.com/ZevZev-AI/zevroute/internal/ops"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/request"
-	"github.com/ZevZev-AI/zevroute/internal/store"
 )
 
 func main() {
@@ -33,6 +29,24 @@ func main() {
 		err = plan(os.Args[2:])
 	case "publish":
 		err = publish(os.Args[2:])
+	case "dialect":
+		err = dialectCmd(os.Args[2:])
+	case "secrets":
+		err = secretsCmd(os.Args[2:])
+	case "diff":
+		err = diffCmd(os.Args[2:])
+	case "rollback":
+		err = rollbackCmd(os.Args[2:])
+	case "releases":
+		err = releasesCmd(os.Args[2:])
+	case "status":
+		err = statusCmd(os.Args[2:])
+	case "switch":
+		err = switchCmd(os.Args[2:])
+	case "audit":
+		err = auditCmd(os.Args[2:])
+	case "provider":
+		err = providerCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -46,7 +60,33 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   zrctl validate --config FILE
   zrctl plan --config FILE --scene NAME [--model M] [--caller C] [--modalities text,image] [--stream] [--json] [--native k=v,...] [--request-id ID]
-  zrctl publish --etcd ENDPOINTS --config FILE --release ID [--prefix /zevroute/v1] [--note TEXT]`)
+             [--at RFC3339] [--factor t=0.1,...] [--open t,...] [--switches-from ENDPOINTS]
+  zrctl publish --config FILE --release ID [--note TEXT] [--wait 30s] [--allow-missing-secrets] [--skip-instance-check]
+  zrctl diff (--config FILE | --to RELEASE) [--from RELEASE|--old FILE] [--json]
+  zrctl rollback [RELEASE] [--note TEXT] [--wait 30s]
+  zrctl releases [--json]
+  zrctl status [--wait 30s] [--json]
+  zrctl switch set TYPE --reason TEXT [--scene S] [--stage S] [--target T] [--provider P] [--model GLOB]
+                        [--factor F] [--exclusive] [--fail-mode fail_open|fail_closed] [--ttl 2h|none] [--ticket T] [--id ID] [--force]
+       TYPE: disable_target | disable_provider | disable_model | pause_stage | force_target | scale_weight
+  zrctl switch list [--json]
+  zrctl switch delete ID [--note TEXT]
+  zrctl audit [--limit 50] [--json]
+  zrctl provider add NAME --base-url URL --models m1,m2 [--dialect openai|--dialect-file F] [--keys-stdin|--keys-from-env V1,V2]
+                          [--tags a,b] [--priority N] [--weight N] [--fault-domain D] [--dialect-vars k=v] [--dry-run]
+  zrctl provider test NAME [--targets t1,t2] [--items auth,chat,stream,json,tools,invalid,latency] [--via ADMIN_URL]
+  zrctl provider promote NAME --to canary|enabled [--force] [--dry-run]
+  zrctl provider disable NAME | remove NAME [--delete-secrets] | list
+  zrctl dialect list
+  zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]
+  zrctl secrets init --etcd ENDPOINTS --out KEYFILE
+  zrctl secrets put ID --etcd ENDPOINTS [--from-env VAR] < value
+  zrctl secrets list --etcd ENDPOINTS [--json]
+  zrctl secrets delete ID --etcd ENDPOINTS [--force]
+  zrctl secrets rotate --etcd ENDPOINTS --out NEWKEYFILE   (registers a standby key)
+  zrctl secrets activate KID --etcd ENDPOINTS
+  zrctl secrets reseal --etcd ENDPOINTS --key OLDKEYFILE[,...]
+  Commands that talk to etcd take --etcd ENDPOINTS (default $ZEVROUTE_ETCD) and --prefix (default /zevroute/v1).`)
 	os.Exit(2)
 }
 
@@ -86,6 +126,8 @@ func plan(args []string) error {
 	at := fs.String("at", "", "simulate this time (RFC 3339) for schedules")
 	factors := fs.String("factor", "", "simulate adaptive share factors: target=0.1,...")
 	open := fs.String("open", "", "simulate open breakers: target,...")
+	liveSwitches := fs.String("switches-from", "", "include the switches currently set in this etcd (endpoints)")
+	switchPrefix := fs.String("prefix", "/zevroute/v1", "key prefix for --switches-from")
 	_ = fs.Parse(args)
 	now := time.Now()
 	if *at != "" {
@@ -132,12 +174,34 @@ func plan(args []string) error {
 			f.Native[k] = v
 		}
 	}
-	p := planner.Build(sc, f, h, now)
+	penv := planner.Env{Health: h, Targets: snap.Targets}
+	if *liveSwitches != "" {
+		cli, err := etcdClient(*liveSwitches)
+		if err != nil {
+			return err
+		}
+		defer cli.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		list, err := ops.List(ctx, kv.Etcd{Client: cli}, *switchPrefix, now)
+		if err != nil {
+			return err
+		}
+		penv.Switches = ops.NewView(list, false)
+	}
+	p := planner.BuildEnv(sc, f, penv, now)
 	fmt.Printf("scene %s  rule=%q  variant=%q  schedules=%v  budget=%s  priority=%s  replay=%s\n", sc.Name, p.Rule, p.Variant, p.Schedules, p.Budget, p.Priority, p.Replay)
+	if len(p.Switches) > 0 {
+		fmt.Printf("  switches applied: %s\n", strings.Join(p.Switches, ", "))
+	}
 	for _, st := range p.Stages {
 		fmt.Printf("  stage %-14s pick=%-8s guarantee=%s attempt_timeout=%s\n", st.Stage.Spec.Name, st.Stage.Pick, st.Stage.Guarantee, st.Stage.AttemptTimeout)
 		if st.SkipAll {
-			fmt.Println("    (no attempt: lane default skip)")
+			note := "lane default skip"
+			if st.SkipNote == "switch_paused" {
+				note = "paused by a switch"
+			}
+			fmt.Printf("    (no attempt: %s)\n", note)
 		}
 		for i, a := range st.Order {
 			fmt.Printf("    %d. %s  (%s/%s)\n", i+1, a.Target.Name, a.Target.Provider.Name, a.Target.Model)
@@ -146,56 +210,6 @@ func plan(args []string) error {
 			fmt.Printf("    - skip %s: %s\n", s.Target, s.Reason)
 		}
 	}
-	return nil
-}
-
-func publish(args []string) error {
-	fs := flag.NewFlagSet("publish", flag.ExitOnError)
-	endpoints := fs.String("etcd", "", "etcd endpoints")
-	prefix := fs.String("prefix", "/zevroute/v1", "key prefix")
-	path := fs.String("config", "", "configuration file")
-	release := fs.String("release", "", "release id")
-	note := fs.String("note", "", "note")
-	_ = fs.Parse(args)
-	if *release == "" || strings.ContainsAny(*release, "/ ") {
-		return errors.New("--release is required and must not contain '/' or spaces")
-	}
-	if _, _, err := load(*path); err != nil {
-		return err
-	}
-	data, _ := os.ReadFile(*path)
-	cli, err := clientv3.New(clientv3.Config{Endpoints: strings.Split(*endpoints, ","), DialTimeout: 5 * time.Second})
-	if err != nil {
-		return err
-	}
-	defer cli.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	releaseKey := *prefix + store.ReleasesPrefix + *release
-	activeKey := *prefix + store.ActiveKey
-	cur, err := cli.Get(ctx, activeKey)
-	if err != nil {
-		return err
-	}
-	var expected int64
-	if len(cur.Kvs) > 0 {
-		expected = cur.Kvs[0].ModRevision
-	}
-	user := os.Getenv("USER")
-	active, _ := json.Marshal(store.Active{Release: *release, By: user, At: time.Now().UTC(), Note: *note})
-	res, err := cli.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(activeKey), "=", expected),
-			clientv3.Compare(clientv3.CreateRevision(releaseKey), "=", 0)).
-		Then(clientv3.OpPut(releaseKey, string(data)), clientv3.OpPut(activeKey, string(active))).
-		Commit()
-	if err != nil {
-		return err
-	}
-	if !res.Succeeded {
-		return errors.New("conflict: the active release changed concurrently or this release id already exists")
-	}
-	fmt.Printf("published %s at revision %d\n", *release, res.Header.Revision)
 	return nil
 }
 

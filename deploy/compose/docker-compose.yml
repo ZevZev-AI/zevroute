@@ -1,4 +1,4 @@
-# Local demo: etcd + Redis + ZevRoute + programmable mock upstream + Prometheus.
+# Local demo: etcd + Redis + ZevRoute + Console + programmable mock upstream + Prometheus.
 # Tokens below are demo values for this local stack only.
 name: zevroute-demo
 
@@ -30,6 +30,14 @@ services:
     entrypoint: ["/usr/local/bin/mockupstream", "--listen", ":8000"]
     ports: ["127.0.0.1:8000:8000"]
 
+  secrets-init:
+    <<: *image
+    # Idempotent: generates the key on first run, re-registers it if etcd was reset.
+    entrypoint: ["/usr/local/bin/zrctl", "secrets", "init", "--etcd", "http://etcd:2379", "--out", "/var/lib/zevroute/secrets.pem", "--if-missing"]
+    volumes: ["state:/var/lib/zevroute"]
+    depends_on: {etcd: {condition: service_healthy}}
+    restart: "no"
+
   publish:
     <<: *image
     entrypoint: ["/usr/local/bin/zrctl", "publish", "--etcd", "http://etcd:2379", "--config", "/etc/zevroute/config.yaml", "--release", "r-demo-1", "--note", "compose bootstrap"]
@@ -43,23 +51,45 @@ services:
       - serve
       - --listen=:8080
       - --admin-listen=:9090
+      - --advertise-admin=zevroute:9090
       - --etcd=http://etcd:2379
       - --redis=redis://redis:6379/0
       - --lkg=/tmp/zevroute-lkg.json
       - --callers=/etc/zevroute/callers.yaml
+      - --secrets-key=/var/lib/zevroute/secrets.pem
     environment:
       ZR_DEMO_TOKEN: demo-token-change-me-0001
       RELAY_KEY_1: demo-relay-key-1
       RELAY_KEY_2: demo-relay-key-2
       OFFICIAL_KEY: demo-official-key
-    volumes: ["./callers.yaml:/etc/zevroute/callers.yaml:ro"]
+    volumes: ["./callers.yaml:/etc/zevroute/callers.yaml:ro", "state:/var/lib/zevroute:ro"]
     ports: ["127.0.0.1:8080:8080", "127.0.0.1:9090:9090"]
     depends_on:
       publish: {condition: service_completed_successfully}
+      secrets-init: {condition: service_completed_successfully}
       mockupstream: {condition: service_started}
       redis: {condition: service_healthy}
+
+  console:
+    <<: *image
+    command:
+      - console
+      - --listen=:9300
+      - --etcd=http://etcd:2379
+      - --users=/etc/zevroute/console-users.yaml
+    environment:
+      ZR_CONSOLE_ADMIN: console-admin-change-me-0001
+      ZR_CONSOLE_OPS: console-ops-change-me-0001
+    volumes: ["./console-users.yaml:/etc/zevroute/console-users.yaml:ro"]
+    ports: ["127.0.0.1:9300:9300"]
+    depends_on:
+      publish: {condition: service_completed_successfully}
+      secrets-init: {condition: service_completed_successfully}
 
   prometheus:
     image: prom/prometheus:v3.4.1
     volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
     ports: ["127.0.0.1:9091:9090"]
+
+volumes:
+  state: {}

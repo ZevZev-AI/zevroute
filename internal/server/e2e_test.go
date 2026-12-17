@@ -38,9 +38,15 @@ providers:
   pq: {dialect: openai, base_url: "{{MOCK}}/v1", submit_semantics: billed_once}
   pd: {dialect: openai, base_url: "{{DEAD}}/v1", breaker: {fast_trip_count: 1, cooldown_ms: 60000}}
   pqs: {dialect: openai, base_url: "{{MOCK}}/v1", limits: {window_quota: {requests: 3, window_ms: 3600000, scope: provider_scene}}}
+  paz: {dialect: azure-openai, base_url: "{{MOCK}}", dialect_vars: {api_version: "2025-01-01"}, credentials: [{ref: "env://ZR_T_AN"}]}
+  prl: {dialect: relay-gemini, base_url: "{{MOCK}}", credentials: [{ref: "env://ZR_T_A1", alias: rk1}, {ref: "env://ZR_T_A2", alias: rk2}]}
+  pst: {dialect: openai-compatible-strict, base_url: "{{MOCK}}/v1"}
+  pqa: {dialect: query-auth, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_GM"}]}
   pan: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_AN"}]}
   pgm: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_T_GM"}]}
+  psec: {dialect: openai, base_url: "{{MOCK}}/v1", credentials: [{ref: "secret://relay-s1", alias: s1}, {ref: "secret://relay-s2", alias: s2}]}
 targets:
+  sec: {provider: psec, model: m-sec}
   a:  {provider: pa, model: m-a, capabilities: {json: true}}
   a2: {provider: pa, model: m-a2}
   b:  {provider: pb, model: m-b, capabilities: {json: true}}
@@ -49,8 +55,34 @@ targets:
   d:  {provider: pd, model: m-d}
   v:  {provider: pb, model: m-v, capabilities: {modalities: [image, video]}}
   qs: {provider: pqs, model: m-qs}
+  az: {provider: paz, model: gpt-deploy, capabilities: {json: true}}
+  rl: {provider: prl, model: flash, native: {media_resolution: []}}
+  st: {provider: pst, model: m-st}
+  qa: {provider: pqa, model: m-qa}
   an: {provider: pan, model: claude-x, capabilities: {json: true, tools: true, modalities: [image, audio, file]}, native: {thinking_budget: []}}
   gm: {provider: pgm, model: gem-x, capabilities: {json: true, tools: true, modalities: [image, audio, video, file]}, native: {thinking_budget: [], media_resolution: []}}
+dialects:
+  relay-gemini:
+    extends: gemini
+    endpoint:
+      path: "/v1beta/models/{model}:generateContent"
+      stream_path: "/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    auth: {type: header, name: X-Relay-Key, prefix: "rk "}
+    headers: {X-Client: zevroute, X-Region: "{region}"}
+    vars: {region: tokyo}
+    model: {template: "relay-{model}", map: {flash: gem-flash}}
+    request:
+      - {op: move, from: "$.zr_native.media_resolution", to: "$.generationConfig.mediaResolution", map: {medium: MEDIA_RESOLUTION_MEDIUM}}
+      - {op: default, path: "$.generationConfig.maxOutputTokens", value: 8192}
+      - {op: set, path: "$.labels.scene", value: "dialects"}
+    response:
+      usage: {input: "$.usage.in", output: "$.usage.out"}
+      request_id_header: X-Relay-Request-Id
+    errors:
+      - {when: "status == 400 && body.contains('quota_spent')", outcome: overloaded, key_cooldown_ms: 600000, retry_after_header: x-relay-retry, detail: relay_quota}
+  query-auth:
+    extends: openai
+    auth: {type: query, name: key}
 chains:
   only-b: [{name: new, candidates: [{target: b}]}]
 scenes:
@@ -127,10 +159,28 @@ scenes:
     chain:
       - {name: s1, candidates: [{target: d, adaptive: true, spillover: c}]}
       - {name: s2, candidates: [{target: b}]}
+  dialects:
+    budget_ms: 3000
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: rl}, {target: az}]}
+      - {name: s2, candidates: [{target: c}]}
+  strict:
+    budget_ms: 3000
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: st}, {target: c}]}
+  qauth:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: qa}]}
   xproto:
     budget_ms: 3000
     chain:
       - {name: s1, pick: ordered, candidates: [{target: an}, {target: gm}, {target: a}]}
+  secrets:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: sec}]}
+      - {name: s2, candidates: [{target: c}]}
   json:
     budget_ms: 3000
     contract: {json_output: true}

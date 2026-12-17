@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
@@ -18,7 +19,7 @@ func (openaiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 	for k, v := range call.Req.Body {
 		out[k] = v
 	}
-	model, _ := json.Marshal(call.Target.Model)
+	model, _ := json.Marshal(call.Model)
 	out["model"] = model
 	for k, v := range call.Req.Native {
 		if call.Target.AllowsNative(k, call.Req.Features.Native[k]) {
@@ -26,10 +27,10 @@ func (openaiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 		}
 	}
 	body, err := json.Marshal(out)
-	h := http.Header{}
-	h.Set("Authorization", "Bearer "+call.Key.Value)
-	return "/chat/completions", body, h, err
+	return "/chat/completions", body, http.Header{}, err
 }
+
+func (openaiFamily) auth() config.DialectAuth { return config.DialectAuth{Type: "bearer"} }
 
 func (openaiFamily) classify(status int, h http.Header, body []byte) Result {
 	return classifyStatus(status, h, string(body))
