@@ -1,0 +1,56 @@
+# Local demo: etcd + ZevRoute + programmable mock upstream + Prometheus.
+# Tokens below are demo values for this local stack only.
+name: zevroute-demo
+
+x-image: &image
+  build: {context: ../.., args: {VERSION: compose}}
+  image: zevroute:dev
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.6.8
+    command:
+      - etcd
+      - --advertise-client-urls=http://etcd:2379
+      - --listen-client-urls=http://0.0.0.0:2379
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 2s
+      retries: 30
+
+  mockupstream:
+    <<: *image
+    entrypoint: ["/usr/local/bin/mockupstream", "--listen", ":8000"]
+    ports: ["127.0.0.1:8000:8000"]
+
+  publish:
+    <<: *image
+    entrypoint: ["/usr/local/bin/zrctl", "publish", "--etcd", "http://etcd:2379", "--config", "/etc/zevroute/config.yaml", "--release", "r-demo-1", "--note", "compose bootstrap"]
+    volumes: ["../../examples/config.yaml:/etc/zevroute/config.yaml:ro"]
+    depends_on: {etcd: {condition: service_healthy}}
+    restart: "no"
+
+  zevroute:
+    <<: *image
+    command:
+      - serve
+      - --listen=:8080
+      - --admin-listen=:9090
+      - --etcd=http://etcd:2379
+      - --lkg=/tmp/zevroute-lkg.json
+      - --callers=/etc/zevroute/callers.yaml
+    environment:
+      ZR_DEMO_TOKEN: demo-token-change-me-0001
+      RELAY_KEY_1: demo-relay-key-1
+      RELAY_KEY_2: demo-relay-key-2
+      OFFICIAL_KEY: demo-official-key
+    volumes: ["./callers.yaml:/etc/zevroute/callers.yaml:ro"]
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:9090:9090"]
+    depends_on:
+      publish: {condition: service_completed_successfully}
+      mockupstream: {condition: service_started}
+
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9091:9090"]

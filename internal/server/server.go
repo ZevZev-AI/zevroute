@@ -1,0 +1,267 @@
+// Package server exposes the data-plane HTTP API, health probes and the
+// admin endpoints (metrics, traces, state).
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/ZevZev-AI/zevroute/internal/admission"
+	"github.com/ZevZev-AI/zevroute/internal/budget"
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+)
+
+// MaxBodyBytes bounds request bodies.
+const MaxBodyBytes = 16 << 20
+
+// Caller is an authenticated client.
+type Caller struct {
+	Name  string
+	Token string
+}
+
+// Server wires the data plane together.
+type Server struct {
+	Callers   []Caller
+	Snapshot  func() *config.Snapshot
+	Admission *admission.Controller
+	Executor  *executor.Executor
+	Metrics   *telemetry.Metrics
+	Traces    *telemetry.Ring
+	Log       *slog.Logger
+	Now       func() time.Time
+}
+
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@/-]{1,128}$`)
+
+// Handler is the public API.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/chat/completions", s.chat)
+	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /health/ready", s.ready)
+	return mux
+}
+
+// AdminHandler serves metrics, traces and state; bind it to a private address.
+func (s *Server) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(s.Metrics.Registry, promhttp.HandlerOpts{}))
+	mux.HandleFunc("GET /admin/traces", s.traces)
+	mux.HandleFunc("GET /admin/state", s.state)
+	mux.HandleFunc("GET /health/ready", s.ready)
+	return mux
+}
+
+func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
+	if s.Snapshot() == nil || s.Admission.Draining() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) authenticate(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if !strings.HasPrefix(h, "Bearer ") {
+		return "", false
+	}
+	got := []byte(strings.TrimPrefix(h, "Bearer "))
+	name, ok := "", false
+	for _, c := range s.Callers {
+		if subtle.ConstantTimeCompare(got, []byte(c.Token)) == 1 {
+			name, ok = c.Name, true
+		}
+	}
+	return name, ok
+}
+
+type apiError struct {
+	Code      string              `json:"code"`
+	Message   string              `json:"message"`
+	Retryable bool                `json:"retryable"`
+	RequestID string              `json:"request_id,omitempty"`
+	Attempts  []telemetry.Attempt `json:"attempts,omitempty"`
+}
+
+func writeError(w http.ResponseWriter, status int, e apiError) {
+	if e.Message == "" {
+		e.Message = strings.ReplaceAll(e.Code, "_", " ")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if e.Retryable && status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "1")
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]apiError{"error": e})
+}
+
+func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+	start := s.Now()
+	reqID := r.Header.Get("X-ZR-Request-Id")
+	if !requestIDPattern.MatchString(reqID) {
+		reqID = rand.Text()
+	}
+	w.Header().Set("X-ZR-Request-Id", reqID)
+	fail := func(status int, code string, retryable bool) {
+		writeError(w, status, apiError{Code: code, Retryable: retryable, RequestID: reqID})
+	}
+
+	caller, ok := s.authenticate(r)
+	if !ok {
+		fail(http.StatusUnauthorized, "unauthorized", false)
+		return
+	}
+	snap := s.Snapshot()
+	if snap == nil {
+		fail(http.StatusServiceUnavailable, "configuration_unavailable", true)
+		return
+	}
+	sceneName := r.Header.Get("X-ZR-Scene")
+	scene := snap.Scenes[sceneName]
+	if scene == nil {
+		fail(http.StatusBadRequest, "unknown_scene", false)
+		return
+	}
+	if len(scene.Callers) > 0 && !scene.Callers[caller] {
+		fail(http.StatusForbidden, "scene_forbidden", false)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			fail(http.StatusRequestEntityTooLarge, "request_too_large", false)
+			return
+		}
+		fail(http.StatusBadRequest, "invalid_request", false)
+		return
+	}
+	req, err := request.Parse(data)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, apiError{Code: "invalid_request", Message: err.Error(), RequestID: reqID})
+		return
+	}
+	f := &req.Features
+	f.Caller, f.Scene, f.RequestID = caller, sceneName, reqID
+	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
+		f.RouteKey = rk
+	}
+	if len(scene.Modalities) > 0 {
+		for m := range f.Modalities {
+			if !scene.Modalities[m] {
+				writeError(w, http.StatusBadRequest, apiError{Code: "contract_violation", Message: "modality " + m + " not allowed in scene", RequestID: reqID})
+				return
+			}
+		}
+	}
+
+	plan := planner.Build(scene, *f, executor.HealthView{Breakers: s.Executor.Breakers}, start)
+	release, reason := s.Admission.Acquire(sceneName, scene.Spec.MaxConcurrency, plan.Priority)
+	if reason != "" {
+		s.Metrics.Admission.WithLabelValues(sceneName, reason).Inc()
+		fail(http.StatusTooManyRequests, "admission_rejected", true)
+		return
+	}
+	defer release()
+	s.Metrics.Inflight.WithLabelValues(sceneName).Inc()
+	defer s.Metrics.Inflight.WithLabelValues(sceneName).Dec()
+
+	b := budget.New(start, plan.Budget, callerDeadline(r, start), 300*time.Millisecond, snap.Defaults.MaxReserveRatio)
+	ctx, cancel := context.WithDeadline(r.Context(), b.Deadline)
+	defer cancel()
+
+	out := s.Executor.Execute(ctx, executor.Input{Plan: plan, Req: req, Snapshot: snap, Budget: b}, w)
+	result := "ok"
+	switch {
+	case out.Committed && out.Class == outcome.OK:
+	case out.Committed:
+		result = string(out.Class)
+	case out.Static != nil:
+		result = "exhausted_static"
+		status := out.Static.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-ZR-Fallback", "exhausted-static")
+		w.Header().Set("X-ZR-Release", snap.Release)
+		w.WriteHeader(status)
+		_, _ = w.Write(out.Static.Body)
+	default:
+		result = out.Code
+		if out.Class != outcome.Cancelled {
+			writeError(w, out.Status, apiError{Code: out.Code, Retryable: out.Retryable, RequestID: reqID, Attempts: out.Attempts})
+		}
+	}
+
+	end := s.Now()
+	layer := executor.LayerName(out.Layer)
+	trace := telemetry.Trace{
+		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Caller: caller, Release: snap.Release,
+		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream,
+		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
+		TotalMS: end.Sub(start).Milliseconds(), Attempts: out.Attempts,
+	}
+	s.Traces.Add(trace)
+	s.Metrics.Requests.WithLabelValues(sceneName, result, layer).Inc()
+	s.Metrics.RequestDur.WithLabelValues(sceneName, result).Observe(end.Sub(start).Seconds())
+	s.Log.Info("request", "trace", trace)
+}
+
+func callerDeadline(r *http.Request, now time.Time) time.Time {
+	if v := r.Header.Get("X-ZR-Deadline"); v != "" {
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return t
+		}
+	}
+	if v := r.Header.Get("X-ZR-Timeout-Ms"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return now.Add(time.Duration(n) * time.Millisecond)
+		}
+	}
+	return time.Time{}
+}
+
+func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	out := s.Traces.Query(telemetry.Filter{
+		RequestID: q.Get("request_id"), Scene: q.Get("scene"), Result: q.Get("result"),
+		OnlyFallback: q.Get("fallback") == "1", Limit: limit,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"traces": out})
+}
+
+func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
+	snap := s.Snapshot()
+	body := map[string]any{
+		"draining": s.Admission.Draining(),
+		"inflight": s.Admission.Inflight(),
+		"breakers": s.Executor.Breakers.Snapshot(s.Now()),
+	}
+	if snap != nil {
+		body["release"] = snap.Release
+		body["source"] = snap.Source
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(body)
+}

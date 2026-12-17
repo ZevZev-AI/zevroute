@@ -1,0 +1,178 @@
+// Package telemetry owns Prometheus metrics and the per-request attempt trace.
+// Labels only use configuration-bounded values; request IDs, prompts and
+// credentials never become labels or log fields.
+package telemetry
+
+import (
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// Attempt is one hop in the trace.
+type Attempt struct {
+	Stage   string `json:"stage"`
+	Target  string `json:"target"`
+	Key     string `json:"key,omitempty"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+	Status  int    `json:"status,omitempty"`
+	MS      int64  `json:"ms,omitempty"`
+	TTFTMS  int64  `json:"ttft_ms,omitempty"`
+	Probe   bool   `json:"probe,omitempty"`
+	// AbandonedAfterSubmit marks an attempt that was given up locally after
+	// it may have reached the upstream (cost reconciliation).
+	AbandonedAfterSubmit bool `json:"abandoned_after_submit,omitempty"`
+}
+
+// Trace is the full record of one request.
+type Trace struct {
+	RequestID     string    `json:"request_id"`
+	Time          time.Time `json:"time"`
+	Scene         string    `json:"scene"`
+	Rule          string    `json:"rule,omitempty"`
+	Caller        string    `json:"caller,omitempty"`
+	Release       string    `json:"release"`
+	Model         string    `json:"model,omitempty"`
+	Modalities    []string  `json:"modalities"`
+	Stream        bool      `json:"stream"`
+	DeadlineMS    int64     `json:"deadline_ms"`
+	Result        string    `json:"result"`
+	FallbackLayer string    `json:"fallback_layer"`
+	TotalMS       int64     `json:"total_ms"`
+	Attempts      []Attempt `json:"attempts"`
+}
+
+// Metrics is the metric set.
+type Metrics struct {
+	Registry      *prometheus.Registry
+	Requests      *prometheus.CounterVec
+	RequestDur    *prometheus.HistogramVec
+	Attempts      *prometheus.CounterVec
+	AttemptDur    *prometheus.HistogramVec
+	TTFT          *prometheus.HistogramVec
+	Skips         *prometheus.CounterVec
+	Fallbacks     *prometheus.CounterVec
+	Admission     *prometheus.CounterVec
+	Inflight      *prometheus.GaugeVec
+	Tokens        *prometheus.CounterVec
+	ReleaseInfo   *prometheus.GaugeVec
+	ConfigRejects prometheus.Counter
+}
+
+// NewMetrics registers all metrics on a fresh registry.
+func NewMetrics() *Metrics {
+	r := prometheus.NewRegistry()
+	r.MustRegister(prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
+	durBuckets := []float64{.05, .1, .25, .5, 1, 2, 4, 8, 15, 30, 60, 120, 300}
+	m := &Metrics{
+		Registry:      r,
+		Requests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_requests_total"}, []string{"scene", "result", "fallback_layer"}),
+		RequestDur:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_request_duration_seconds", Buckets: durBuckets}, []string{"scene", "result"}),
+		Attempts:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_attempts_total"}, []string{"scene", "stage", "target", "outcome"}),
+		AttemptDur:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_attempt_duration_seconds", Buckets: durBuckets}, []string{"target", "outcome"}),
+		TTFT:          prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_ttft_seconds", Buckets: durBuckets}, []string{"scene", "target"}),
+		Skips:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_skips_total"}, []string{"scene", "target", "reason"}),
+		Fallbacks:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_fallback_total"}, []string{"scene", "from_stage", "to_stage"}),
+		Admission:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_admission_rejected_total"}, []string{"scene", "reason"}),
+		Inflight:      prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_inflight"}, []string{"scene"}),
+		Tokens:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_tokens_total"}, []string{"scene", "target", "direction"}),
+		ReleaseInfo:   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_config_release_info"}, []string{"release", "source"}),
+		ConfigRejects: prometheus.NewCounter(prometheus.CounterOpts{Name: "zevroute_config_rejected_total"}),
+	}
+	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects)
+	return m
+}
+
+// Ring keeps recent traces, preferring to retain failures and fallbacks.
+type Ring struct {
+	mu       sync.Mutex
+	normal   []Trace
+	notable  []Trace
+	capacity int
+}
+
+// NewRing creates a ring; half of the capacity is reserved for notable traces.
+func NewRing(capacity int) *Ring { return &Ring{capacity: capacity} }
+
+// Add records a trace.
+func (r *Ring) Add(t Trace) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	half := r.capacity / 2
+	if t.Result != "ok" || t.FallbackLayer != "none" {
+		r.notable = appendBounded(r.notable, t, half)
+		return
+	}
+	r.normal = appendBounded(r.normal, t, r.capacity-half)
+}
+
+func appendBounded(list []Trace, t Trace, max int) []Trace {
+	if max <= 0 {
+		return list
+	}
+	if len(list) >= max {
+		copy(list, list[1:])
+		list = list[:len(list)-1]
+	}
+	return append(list, t)
+}
+
+// Filter selects traces.
+type Filter struct {
+	RequestID    string
+	Scene        string
+	Result       string
+	OnlyFallback bool
+	Limit        int
+}
+
+// Query returns newest-first traces matching f.
+func (r *Ring) Query(f Filter) []Trace {
+	r.mu.Lock()
+	all := make([]Trace, 0, len(r.normal)+len(r.notable))
+	all = append(all, r.normal...)
+	all = append(all, r.notable...)
+	r.mu.Unlock()
+	if f.Limit <= 0 || f.Limit > 1000 {
+		f.Limit = 100
+	}
+	var out []Trace
+	// Merge-free: sort by time descending with a simple selection pass.
+	used := make([]bool, len(all))
+	for len(out) < f.Limit {
+		best := -1
+		for i, t := range all {
+			if used[i] || !match(t, f) {
+				continue
+			}
+			if best < 0 || t.Time.After(all[best].Time) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		used[best] = true
+		out = append(out, all[best])
+	}
+	return out
+}
+
+func match(t Trace, f Filter) bool {
+	if f.RequestID != "" && t.RequestID != f.RequestID {
+		return false
+	}
+	if f.Scene != "" && t.Scene != f.Scene {
+		return false
+	}
+	if f.Result != "" && t.Result != f.Result {
+		return false
+	}
+	if f.OnlyFallback && t.FallbackLayer == "none" {
+		return false
+	}
+	return true
+}

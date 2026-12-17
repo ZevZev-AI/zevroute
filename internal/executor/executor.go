@@ -1,0 +1,423 @@
+// Package executor runs an attempt plan: stage by stage, candidate by
+// candidate, inside one absolute deadline, applying the unified outcome table,
+// replay policy, candidate fallback rules, key rotation, same-target retry and
+// fault-domain exclusion. Every hop is recorded in the attempt trace.
+package executor
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/ZevZev-AI/zevroute/internal/breaker"
+	"github.com/ZevZev-AI/zevroute/internal/budget"
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/dialect"
+	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/state"
+	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+)
+
+// Executor holds the long-lived collaborators.
+type Executor struct {
+	Client   *dialect.Client
+	Breakers *breaker.Registry
+	Keys     *credential.Pools
+	State    state.Store
+	Metrics  *telemetry.Metrics
+	Now      func() time.Time
+}
+
+// Input is one request to execute.
+type Input struct {
+	Plan     *planner.Plan
+	Req      *request.Request
+	Snapshot *config.Snapshot
+	Budget   budget.Budget
+}
+
+// Output describes how the request ended when the executor did not already
+// write a successful response.
+type Output struct {
+	Committed bool
+	Class     outcome.Class
+	Status    int
+	Code      string
+	Retryable bool
+	Static    *config.Exhausted
+	Layer     int
+	Attempts  []telemetry.Attempt
+}
+
+// LayerName renders the highest fallback layer used.
+func LayerName(l int) string {
+	if l == 0 {
+		return "none"
+	}
+	return "L" + strconv.Itoa(l)
+}
+
+type run struct {
+	e         *Executor
+	in        Input
+	w         http.ResponseWriter
+	out       Output
+	scene     string
+	submitted bool
+}
+
+func (r *run) layer(l int) {
+	if l > r.out.Layer {
+		r.out.Layer = l
+	}
+}
+
+func (r *run) skip(stage, target, reason string) {
+	r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: target, Outcome: string(outcome.Skipped), Reason: reason})
+	if r.e.Metrics != nil {
+		r.e.Metrics.Skips.WithLabelValues(r.scene, target, reason).Inc()
+	}
+	r.layer(2)
+}
+
+// HealthView adapts the breaker registry to the planner.
+type HealthView struct{ Breakers *breaker.Registry }
+
+// Allowed implements planner.Health.
+func (h HealthView) Allowed(t *config.CTarget, now time.Time) bool {
+	return h.Breakers.Get(t.Name, t.Provider.Breaker).Allowed(now)
+}
+
+// Execute runs the plan. On success the response has already been written
+// and Output.Committed is true.
+func (e *Executor) Execute(ctx context.Context, in Input, w http.ResponseWriter) Output {
+	r := &run{e: e, in: in, w: w, scene: in.Plan.Scene.Name}
+	r.out.Class = outcome.Skipped
+	r.execute(ctx)
+	return r.out
+}
+
+func (r *run) execute(ctx context.Context) {
+	plan := r.in.Plan
+	b := r.in.Budget
+	tried := map[string]bool{}
+	badDomains := map[string]bool{}
+	last := outcome.Class("")
+	prevStage := ""
+	escalated := false
+	budgetOut := false
+
+	for si, ps := range plan.Stages {
+		st := ps.Stage
+		if si > 0 && last != "" && !st.EnterOn[last] {
+			r.finish(last, "")
+			return
+		}
+		if prevStage != "" && r.e.Metrics != nil {
+			r.e.Metrics.Fallbacks.WithLabelValues(r.scene, prevStage, st.Spec.Name).Inc()
+		}
+		for _, s := range ps.Skipped {
+			r.skip(st.Spec.Name, s.Target, s.Reason)
+		}
+		if ps.SkipAll {
+			continue
+		}
+		var reserve time.Duration
+		for _, later := range plan.Stages[si+1:] {
+			if !later.SkipAll && len(later.Order) > 0 {
+				reserve += later.Stage.Guarantee
+			}
+		}
+		stageDeadline := b.StageDeadline(r.e.Now(), reserve)
+		requests := 0
+		stageAttempted := false
+
+	candidates:
+		for _, a := range ps.Order {
+			if requests >= st.MaxAttempts {
+				break
+			}
+			t := a.Target
+			if tried[t.Name] {
+				continue
+			}
+			if badDomains[t.Provider.FaultDomain] {
+				r.skip(st.Spec.Name, t.Name, "fault_domain_degraded")
+				continue
+			}
+			if stageAttempted {
+				r.layer(4)
+			}
+			excludeKeys := map[string]bool{}
+			perTarget, keySwitches := 0, 0
+			for {
+				now := r.e.Now()
+				limit := stageDeadline
+				if a.Fallback != nil && a.Fallback.ReserveMS != nil {
+					limit = b.Deadline.Add(-b.Reserve(now, time.Duration(*a.Fallback.ReserveMS)*time.Millisecond))
+				}
+				if !budget.CanStart(now, limit, st.MinStart) {
+					if !budget.CanStart(now, b.Deadline, st.MinStart) {
+						budgetOut = true
+					}
+					r.skip(st.Spec.Name, t.Name, "budget")
+					break candidates
+				}
+				res, key, sent := r.attempt(ctx, st, a, now, limit, excludeKeys)
+				if !sent {
+					break // skipped before sending; reason already recorded
+				}
+				tried[t.Name] = true
+				stageAttempted = true
+				requests++
+				perTarget++
+				last = res.Class
+				if outcome.SubmissionOf(res.Class) != outcome.NotSubmitted {
+					r.submitted = true
+				}
+
+				switch {
+				case res.Class == outcome.OK:
+					r.out.Committed, r.out.Class = true, outcome.OK
+					if escalated {
+						r.layer(5)
+					}
+					return
+				case res.Committed:
+					r.out.Committed, r.out.Class = true, res.Class
+					return
+				case res.Class == outcome.Cancelled:
+					r.finish(res.Class, "")
+					return
+				case res.Class == outcome.ContentFiltered && plan.Scene.Spec.OnContentFilter != "next":
+					r.finish(res.Class, "content_filtered")
+					return
+				case res.Class == outcome.RequestInvalid && res.Detail != "context_length":
+					r.finish(res.Class, "upstream_rejected_request")
+					return
+				}
+
+				if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
+					cool := res.RetryAfter
+					if cool <= 0 || cool > time.Minute {
+						cool = 5 * time.Second
+						if res.Class == outcome.UpstreamAuth {
+							cool = time.Minute
+						}
+					}
+					r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
+				}
+
+				eff := outcome.Effective(plan.Replay, t.Provider.Semantics)
+				if !outcome.MayReplay(res.Class, eff) {
+					r.finish(res.Class, "upstream_outcome_unknown")
+					return
+				}
+				if !fallbackAllows(a.Fallback, res) {
+					r.finish(res.Class, "")
+					return
+				}
+				// L3: another key of the same provider for key-level rejections.
+				if (res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth) && key.Alias != "" && keySwitches < 2 {
+					excludeKeys[key.Alias] = true
+					if r.e.Keys.Available(t.Provider, excludeKeys, r.e.Now()) {
+						keySwitches++
+						r.layer(3)
+						continue
+					}
+				}
+				// L3: bounded same-target retry.
+				if perTarget < st.MaxAttemptsPerTarget && st.RetryOn[res.Class] && requests < st.MaxAttempts {
+					wait := time.Duration(perTarget) * 200 * time.Millisecond
+					if wait > time.Second {
+						wait = time.Second
+					}
+					if budget.CanStart(r.e.Now().Add(wait), limit, st.MinStart) {
+						select {
+						case <-ctx.Done():
+							r.finish(outcome.Cancelled, "")
+							return
+						case <-time.After(wait):
+						}
+						r.layer(3)
+						continue
+					}
+				}
+				if res.Class == outcome.Overloaded || res.Class == outcome.Unavailable {
+					badDomains[t.Provider.FaultDomain] = true
+				}
+				break
+			}
+		}
+		if !stageAttempted && last == "" {
+			last = outcome.Skipped
+		}
+		if stageAttempted || len(ps.Skipped) > 0 {
+			prevStage = st.Spec.Name
+			escalated = true
+		}
+		if budgetOut {
+			break
+		}
+	}
+
+	if budgetOut {
+		r.finish(outcome.Timeout, "deadline_exceeded")
+		return
+	}
+	if plan.OnExhausted != nil && plan.OnExhausted.Action == "static" {
+		r.out.Static = plan.OnExhausted
+		r.out.Class = outcome.OK
+		r.out.Code = "exhausted_static"
+		r.layer(6)
+		return
+	}
+	if last == "" || last == outcome.Skipped {
+		r.finish(outcome.Skipped, "routes_exhausted")
+		return
+	}
+	r.finish(last, "")
+}
+
+// attempt sends one request. sent is false when the target was skipped
+// before anything reached the network (the skip is recorded).
+func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt, now, limit time.Time, excludeKeys map[string]bool) (dialect.Result, credential.Key, bool) {
+	t := a.Target
+	stage := st.Spec.Name
+	permit, ok := r.e.Breakers.Get(t.Name, t.Provider.Breaker).Acquire(now)
+	if !ok {
+		r.skip(stage, t.Name, "breaker_open")
+		return dialect.Result{}, credential.Key{}, false
+	}
+	releaseSlot := func() {}
+	if max := t.Provider.Spec.Limits.MaxConcurrency; max > 0 {
+		rel, ok := r.e.State.AcquireConcurrency("provider:"+t.Provider.Name, max)
+		if !ok {
+			permit.Done(now, outcome.Skipped)
+			r.skip(stage, t.Name, "concurrency_full")
+			return dialect.Result{}, credential.Key{}, false
+		}
+		releaseSlot = rel
+	}
+	defer releaseSlot()
+	releaseQuota := func() {}
+	if q := t.Provider.Spec.Limits.WindowQuota; q != nil {
+		rel, ok, err := r.e.State.ReserveWindow("provider:"+t.Provider.Name, q.Requests, time.Duration(q.WindowMS)*time.Millisecond, now)
+		if err != nil || !ok {
+			permit.Done(now, outcome.Skipped)
+			reason := "quota_exhausted"
+			if err != nil {
+				reason = "quota_unavailable"
+			}
+			r.skip(stage, t.Name, reason)
+			return dialect.Result{}, credential.Key{}, false
+		}
+		releaseQuota = rel
+	}
+	key, err := r.e.Keys.Pick(t.Provider, excludeKeys, now)
+	if err != nil {
+		releaseQuota()
+		permit.Done(now, outcome.Skipped)
+		r.skip(stage, t.Name, "no_credential")
+		return dialect.Result{}, credential.Key{}, false
+	}
+
+	deadline := budget.AttemptDeadline(now, limit, st.AttemptTimeout)
+	actx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	attemptNo := len(r.out.Attempts) + 1
+	res := r.e.Client.Do(ctx, actx, dialect.Call{
+		Target:       t,
+		Key:          key,
+		Req:          r.in.Req,
+		JSONRequired: r.in.Plan.Scene.Spec.Contract.JSONOutput,
+		TTFT:         st.TTFTTimeout,
+		Commit: func(h http.Header) {
+			h.Set("X-ZR-Target", t.Name)
+			h.Set("X-ZR-Stage", stage)
+			h.Set("X-ZR-Attempts", strconv.Itoa(attemptNo))
+			fallback := "0"
+			if attemptNo > 1 {
+				fallback = "1"
+			}
+			h.Set("X-ZR-Fallback", fallback)
+			h.Set("X-ZR-Release", r.in.Snapshot.Release)
+		},
+	}, r.w)
+	end := r.e.Now()
+	if outcome.SubmissionOf(res.Class) == outcome.NotSubmitted {
+		releaseQuota()
+	}
+	permit.Done(end, res.Class)
+
+	att := telemetry.Attempt{
+		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail,
+		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(),
+	}
+	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {
+		att.AbandonedAfterSubmit = true
+	}
+	r.out.Attempts = append(r.out.Attempts, att)
+	if m := r.e.Metrics; m != nil {
+		m.Attempts.WithLabelValues(r.scene, stage, t.Name, string(res.Class)).Inc()
+		m.AttemptDur.WithLabelValues(t.Name, string(res.Class)).Observe(end.Sub(now).Seconds())
+		if res.TTFT > 0 {
+			m.TTFT.WithLabelValues(r.scene, t.Name).Observe(res.TTFT.Seconds())
+		}
+		if res.Usage.Input > 0 {
+			m.Tokens.WithLabelValues(r.scene, t.Name, "input").Add(float64(res.Usage.Input))
+		}
+		if res.Usage.Output > 0 {
+			m.Tokens.WithLabelValues(r.scene, t.Name, "output").Add(float64(res.Usage.Output))
+		}
+	}
+	return res, key, true
+}
+
+func (r *run) finish(c outcome.Class, code string) {
+	r.out.Class = c
+	r.out.Status = outcome.HTTPStatus(c)
+	if code == "" {
+		code = "upstream_" + string(c)
+	}
+	switch code {
+	case "routes_exhausted":
+		r.out.Status = http.StatusServiceUnavailable
+	case "deadline_exceeded":
+		r.out.Status = http.StatusGatewayTimeout
+	case "upstream_outcome_unknown":
+		r.out.Status = http.StatusBadGateway
+	}
+	r.out.Code = code
+	r.out.Retryable = !r.submitted && c != outcome.Cancelled
+}
+
+func fallbackAllows(f *config.CandidateFallback, res dialect.Result) bool {
+	if f == nil {
+		return true
+	}
+	switch {
+	case res.Class == outcome.Timeout:
+		if f.OnTimeout != nil {
+			return *f.OnTimeout
+		}
+	case res.Status >= 400:
+		if f.HTTPStatus != nil {
+			for _, s := range *f.HTTPStatus {
+				if s == res.Status {
+					return true
+				}
+			}
+			return false
+		}
+	default:
+		if f.OnOther != nil {
+			return *f.OnOther
+		}
+	}
+	return true
+}

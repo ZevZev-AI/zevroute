@@ -1,0 +1,3 @@
+callers:
+  - name: demo-app
+    token: env://ZR_DEMO_TOKEN
