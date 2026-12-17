@@ -295,6 +295,10 @@ dialects:
 - ABI：模块导出 `memory`、`zr_alloc` 和 `zr_<hook>(ptr, len) -> i64`，输入和输出都是 JSON，详见 `internal/plugin`。
 - 失败语义：请求侧钩子失败记为 `skipped`，可以安全兜底；`transform_response` 失败记为 `invalid_output`；`classify_error` 失败时退回声明式错误规则。
 
+实现约定（M5）：
+- `generic_json`：上游请求体从 `{}` 开始，方言 `request` 操作从中立视图 `$.zr_input`（`model`、`system`、`prompt`、`text`、`messages`、`max_tokens`、`temperature`、`top_p`、`stop`、`json`）拷贝字段；只有该协议族可以读取 `$.zr_input`。响应用 `response.text`（多值按顺序拼接）、`finish_reason` + `finish_map`、`usage` 读取，转成 `chat.completion`。必须声明 `endpoint.path` 和 `response.text`；不流式、不带工具，规划器对流式和工具请求判为 `ineligible:stream` / `ineligible:tools`。
+- 内置厂商方言 `deepseek`、`dashscope`、`moonshot`、`zhipu`、`mistral` 均 `extends: openai`，只补错误规则：余额耗尽 / 欠费 → `upstream_auth` 并冷却当前 Key 1 小时，审核拒绝 → `content_filtered`，限流 / 过载 → `overloaded`。
+
 **方言不允许**：任意网络访问、读取环境变量、读取其他渠道的凭据、修改 Outcome 表以外的执行器行为。
 
 ### 2.9 Vendor 上架：在 Console 里直接接入渠道
@@ -943,8 +947,13 @@ targets:
 - **复用**：同一请求内，预处理产物按 `(pipeline, output)` 缓存；兜底到另一个输出格式兼容的目标时直接复用，不重复下载。
 - **并发隔离**：每个预处理后端独立信号量 + 排队（排队等待受截止时间约束），与请求准入分开计量。
 - **流式上传**（未实现）：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。当前实现在内存中组装请求体，受 `max_batch_bytes` 约束。
-- **影子请求**：影子调用不经过预处理，发送调用方的原始引用。
-- **可扩展**：`Preprocessor` 接口允许接入其他预处理（如 PII 脱敏、提示词裁剪），统一享有预算、并发、失败语义与指标。
+- **影子请求**：影子调用不经过媒体预处理，发送调用方的原始引用；文本预处理照常执行（见下）。
+- **文本预处理**（M5）：`kind: text` 的预处理器在进程内改写消息文本，不需要后端与对象存储。
+  - `redact`：内置规则按 `secret_key`、`email`、`cn_id`、`phone`、`card`（Luhn 校验）、`ipv4` 顺序执行，再执行自定义 `patterns`；替换为 `replacement`（默认 `[{name}]`）；`roles` 限定改写哪些角色（默认全部）。只改写文本与多模态 `text` 片段，不动媒体引用和工具调用参数。
+  - `trim`：总字数超过 `max_chars` 时从最早的对话轮丢弃，保留 system 与最后 `keep_last` 条；工具调用与其结果成组丢弃，保留的历史从 user 消息开始；仍超长则失败（`skipped:preprocess_failed`）。
+  - 串联：Target 用 `pipelines: [a, b, ...]` 按顺序执行（至多一个 `media`，`output` 只对 `media` 有意义），与 `pipeline` 互斥。复用键为"预处理器名序列 + output"。
+  - 影子请求按影子目标的文本预处理改写；失败时该次影子调用记为 `preprocess_failed`，不发出。
+- **可扩展**：`Preprocessor` 接口允许接入其他预处理，统一享有预算、并发、失败语义与指标。
 
 ---
 
@@ -1155,7 +1164,7 @@ zevroute/
 | **M2 发布、运维与渠道上架** | 方言引擎（内置方言目录、映射操作、CEL 错误规则）；托管密钥库；选择器入池；一致性探测；`zrctl provider add/test/promote/disable`；**最小 Console：Channels + Switches + Releases 三页**；Release + active 指针、`zrctl validate/diff/plan/publish/rollback/switch/status`、TTL 开关与 `fail_mode`、实例注册与收敛、schema_version 门禁 | 上架端到端用例通过（零代码、零重启）；发布 → 全部实例收敛可见；回滚 < 5s；开关到期自动恢复 |
 | **M3 能力对齐** | 自适应份额 ramp、schedules、variants、提示词变体与 `set_headers`；WASM 插件宿主；`media` 预处理管线（本地 + 远端 + 溢出、`ObjectStore`）；上下文缓存；影子流量（inline + durable）；`IngressCodec`；`zrctl import` 与对齐报告（§16） | 既有配置转译后对齐报告无"不支持"项；决策回放一致率达标（§16.3） |
 | **M4 Dashboard** | Overview / Scenes / Targets / Plan Simulator / Request Explorer / Shadow / Audit（Channels / Switches / Releases 已在 M2） | 在 compose 环境中，用 mockupstream 注入故障，Dashboard 可看到兜底漏斗变化并通过开关止损 |
-| **M5 生态** | 对冲、OTel、Helm chart、Embedding 场景、更多内置方言、协议族与预处理器 | — |
+| **M5 生态** | 对冲（`pick: hedged`）；OTel trace 导出；Helm chart；Embedding 场景（`/v1/embeddings`）；厂商内置方言；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联） | 各项端到端用例通过；Helm chart 在 `helm lint` 与 kubeconform 校验下通过；镜像以只读根文件系统运行时 chat、embeddings 与 OTLP 导出正常 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

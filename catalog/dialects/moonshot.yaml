@@ -1,0 +1,7 @@
+description: Moonshot AI (Kimi) API, OpenAI compatible (base_url https://api.moonshot.cn/v1). Quota exhaustion rotates the key; rate limits fall back.
+extends: openai
+models_endpoint: {path: /models, list: "$.data[*].id"}
+errors:
+  - {when: "body.contains('exceeded_current_quota_error')", outcome: upstream_auth, key_cooldown_ms: 3600000, detail: key_exhausted}
+  - {when: "body.contains('rate_limit_reached_error') || body.contains('engine_overloaded_error')", outcome: overloaded, detail: rate_limited}
+  - {when: "status == 400 && body.contains('high risk')", outcome: content_filtered, detail: risk_rejected}

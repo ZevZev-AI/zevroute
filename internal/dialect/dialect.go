@@ -32,7 +32,7 @@ import (
 const MaxResponseBytes = 16 << 20
 
 // Families lists the protocol families this build implements.
-var Families = []string{"openai", "anthropic", "gemini"}
+var Families = []string{"openai", "anthropic", "gemini", "generic_json"}
 
 // Call is one upstream attempt.
 type Call struct {

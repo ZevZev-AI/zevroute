@@ -17,7 +17,12 @@ var Families = map[string]string{
 	"openai": "openai", "openai_chat": "openai",
 	"anthropic": "anthropic", "anthropic_messages": "anthropic",
 	"gemini": "gemini", "gemini_generate": "gemini",
+	"generic_json": "generic_json",
 }
+
+// FamilyGenericJSON builds requests and reads responses only through the
+// dialect's mapping.
+const FamilyGenericJSON = "generic_json"
 
 // CDialect is a resolved, compiled dialect (extends chain flattened).
 type CDialect struct {
@@ -35,12 +40,16 @@ type CDialect struct {
 	ModelTmpl   string
 	Ops         mapping.Ops
 	UsageIn     mapping.Path
-	UsageOut    mapping.Path
-	RequestID   string
-	Errors      []CErrorRule
-	Models      *ModelsEndpoint
-	ModelsList  mapping.Path
-	Plugin      *CPlugin
+	// RespText, RespFinish and FinishMap read generic_json responses.
+	RespText   mapping.Path
+	RespFinish mapping.Path
+	FinishMap  map[string]string
+	UsageOut   mapping.Path
+	RequestID  string
+	Errors     []CErrorRule
+	Models     *ModelsEndpoint
+	ModelsList mapping.Path
+	Plugin     *CPlugin
 }
 
 // CErrorRule is a compiled dialect error rule.
@@ -220,7 +229,7 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	d := &CDialect{Name: name, Description: s.Description, Headers: s.Headers, Vars: s.Vars}
 	fam, ok := Families[s.Family]
 	if !ok {
-		e.add("%s: family must be one of openai, anthropic, gemini (got %q)", where, s.Family)
+		e.add("%s: family must be one of openai, anthropic, gemini, generic_json (got %q)", where, s.Family)
 	}
 	d.Family = fam
 	if s.Endpoint != nil {
@@ -257,8 +266,33 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		e.add("%s: %v", where, err)
 	}
 	d.Ops = ops
+	if ops.ReadsInput() && fam != FamilyGenericJSON {
+		e.add("%s: $.%s is only available to the generic_json family", where, mapping.InputPrefix)
+	}
+	if fam == FamilyGenericJSON {
+		if d.Path == "" {
+			e.add("%s: generic_json needs endpoint.path", where)
+		}
+		if s.Response == nil || s.Response.Text == "" {
+			e.add("%s: generic_json needs response.text", where)
+		}
+		if d.StreamPath != "" {
+			e.add("%s: generic_json does not stream; remove endpoint.stream_path", where)
+		}
+	}
 	if r := s.Response; r != nil {
 		d.RequestID = r.RequestIDHeader
+		if r.Text != "" {
+			if d.RespText, err = mapping.ParsePath(r.Text, true); err != nil {
+				e.add("%s: response.text: %v", where, err)
+			}
+		}
+		if r.FinishReason != "" {
+			if d.RespFinish, err = mapping.ParsePath(r.FinishReason, false); err != nil {
+				e.add("%s: response.finish_reason: %v", where, err)
+			}
+		}
+		d.FinishMap = r.FinishMap
 		if u := r.Usage; u != nil {
 			if u.Input != "" {
 				if d.UsageIn, err = mapping.ParsePath(u.Input, false); err != nil {

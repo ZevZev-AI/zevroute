@@ -11,6 +11,10 @@ import (
 // ($.zr_native.media_resolution) instead of the upstream body.
 const NativePrefix = "zr_native"
 
+// InputPrefix makes a path read from the neutral request view
+// ($.zr_input.prompt) that the generic_json family builds bodies from.
+const InputPrefix = "zr_input"
+
 // OpSpec is one mapping operation as written in a release.
 type OpSpec struct {
 	Op    string                     `json:"op"`
@@ -28,6 +32,7 @@ type Op struct {
 	path   Path // target
 	from   Path
 	native bool // from reads a native parameter
+	input  bool // from reads the neutral request view
 	value  any
 	vmap   map[string]any
 	when   *Condition
@@ -70,8 +75,8 @@ func compileOp(s OpSpec) (Op, error) {
 		if err != nil {
 			return nil, err
 		}
-		if p[0].Key == NativePrefix {
-			return nil, fmt.Errorf("%s cannot write to $.%s", field, NativePrefix)
+		if p[0].Key == NativePrefix || p[0].Key == InputPrefix {
+			return nil, fmt.Errorf("%s cannot write to $.%s", field, p[0].Key)
 		}
 		return p, nil
 	}
@@ -110,6 +115,12 @@ func compileOp(s OpSpec) (Op, error) {
 			}
 			op.native = true
 		}
+		if op.from[0].Key == InputPrefix {
+			if len(op.from) < 2 {
+				return op, fmt.Errorf("from %q: name a field of $.%s", s.From, InputPrefix)
+			}
+			op.input, op.from = true, op.from[1:]
+		}
 		if op.path, err = need("to", s.To); err != nil {
 			return op, err
 		}
@@ -139,6 +150,19 @@ func compileOp(s OpSpec) (Op, error) {
 type Input struct {
 	Vars   RequestVars
 	Native map[string]json.RawMessage // allowed native parameters only
+	// Request is the neutral request view ($.zr_input), when the family
+	// provides one.
+	Request any
+}
+
+// ReadsInput reports whether any operation reads $.zr_input.
+func (ops Ops) ReadsInput() bool {
+	for _, op := range ops {
+		if op.input {
+			return true
+		}
+	}
+	return false
 }
 
 func scalarKey(v any) (string, bool) {
@@ -211,6 +235,13 @@ func (ops Ops) Apply(body map[string]any, in Input) error {
 					}
 					ok = true
 				}
+			} else if op.input {
+				if in.Request == nil {
+					continue
+				}
+				if v, ok = op.from.Get(in.Request); ok {
+					v = clone(v)
+				}
 			} else {
 				v, ok = op.from.Get(body)
 			}
@@ -220,7 +251,7 @@ func (ops Ops) Apply(body map[string]any, in Input) error {
 			if err := op.path.Set(body, op.mapped(v)); err != nil {
 				return err
 			}
-			if op.kind != "copy" && !op.native {
+			if op.kind != "copy" && !op.native && !op.input {
 				op.from.Delete(body)
 			}
 		}

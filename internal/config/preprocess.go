@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -26,6 +27,135 @@ type CPreprocessor struct {
 	// Local is true when some backend runs in process (and so needs the
 	// store for signed_https and object_uri output).
 	Local bool
+	// Text preprocessors: redaction rules in order, the roles they apply
+	// to, and the trim budget (TrimMax 0: no trimming).
+	Redactors   []Redactor
+	Replacement string
+	RedactRoles map[string]bool
+	TrimMax     int
+	TrimKeep    int
+}
+
+// Redactor masks one kind of sensitive text.
+type Redactor struct {
+	Name string
+	Re   *regexp.Regexp
+	// Valid, when set, confirms a match (e.g. a card number's checksum).
+	Valid func(string) bool
+}
+
+// Kinds of preprocessors.
+const (
+	KindMedia = "media"
+	KindText  = "text"
+)
+
+// builtinRedactors are applied in this order; earlier, more specific
+// patterns win (an 18-digit ID or a +-prefixed phone number is not taken
+// for a card number).
+var builtinRedactors = []Redactor{
+	{Name: "secret_key", Re: regexp.MustCompile(`\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}`)},
+	{Name: "email", Re: regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)},
+	{Name: "cn_id", Re: regexp.MustCompile(`\b\d{17}[\dXx]\b`)},
+	{Name: "phone", Re: regexp.MustCompile(`(?:\+86[- ]?)?\b1[3-9]\d{9}\b|\+[1-9]\d{7,14}\b`)},
+	{Name: "card", Re: regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`), Valid: luhn},
+	{Name: "ipv4", Re: regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)},
+}
+
+// BuiltinRedactors lists the built-in redaction names in order.
+func BuiltinRedactors() []string {
+	out := make([]string, len(builtinRedactors))
+	for i, r := range builtinRedactors {
+		out[i] = r.Name
+	}
+	return out
+}
+
+// luhn checks a card number's checksum, ignoring spaces and dashes.
+func luhn(s string) bool {
+	sum, n := 0, 0
+	for i := len(s) - 1; i >= 0; i-- {
+		c := s[i]
+		if c == ' ' || c == '-' {
+			continue
+		}
+		d := int(c - '0')
+		if n%2 == 1 {
+			if d *= 2; d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		n++
+	}
+	return n >= 13 && sum%10 == 0
+}
+
+var textRoles = map[string]bool{"system": true, "developer": true, "user": true, "assistant": true, "tool": true}
+
+func compileText(e *errs, w string, p Preprocessor, cp *CPreprocessor) {
+	if len(p.Backends) > 0 || len(p.Overflow) > 0 || p.Store != "" || p.SignedTTLMS != 0 || p.Limits.MaxAssetBytes != 0 || p.Limits.MaxBatchBytes != 0 || len(p.Limits.AllowedHosts) > 0 || p.Limits.AllowPrivate {
+		e.add("%s: backends, overflow, store, signed_ttl_ms and limits only apply to media preprocessors", w)
+	}
+	if p.Redact == nil && p.Trim == nil {
+		e.add("%s: a text preprocessor needs redact or trim", w)
+	}
+	if r := p.Redact; r != nil {
+		want := map[string]bool{}
+		for _, b := range r.Builtins {
+			want[b] = true
+		}
+		for _, b := range builtinRedactors {
+			if want[b.Name] {
+				cp.Redactors = append(cp.Redactors, b)
+				delete(want, b.Name)
+			}
+		}
+		for b := range want {
+			e.add("%s: unknown redact builtin %q (%s)", w, b, strings.Join(BuiltinRedactors(), ", "))
+		}
+		for i, pat := range r.Patterns {
+			if !namePattern.MatchString(pat.Name) {
+				e.add("%s: redact patterns[%d]: invalid name", w, i)
+			}
+			re, err := regexp.Compile(pat.Regex)
+			if err != nil || pat.Regex == "" {
+				e.add("%s: redact patterns[%d]: bad regex: %v", w, i, err)
+				continue
+			}
+			if re.MatchString("") {
+				e.add("%s: redact patterns[%d]: regex matches the empty string", w, i)
+			}
+			cp.Redactors = append(cp.Redactors, Redactor{Name: pat.Name, Re: re})
+		}
+		if len(cp.Redactors) == 0 {
+			e.add("%s: redact needs builtins or patterns", w)
+		}
+		cp.Replacement = r.Replacement
+		if cp.Replacement == "" {
+			cp.Replacement = "[{name}]"
+		}
+		cp.RedactRoles = map[string]bool{}
+		roles := r.Roles
+		if len(roles) == 0 {
+			roles = []string{"system", "developer", "user", "assistant", "tool"}
+		}
+		for _, role := range roles {
+			if !textRoles[role] {
+				e.add("%s: unknown redact role %q", w, role)
+			}
+			cp.RedactRoles[role] = true
+		}
+	}
+	if t := p.Trim; t != nil {
+		cp.TrimMax, cp.TrimKeep = t.MaxChars, t.KeepLast
+		if cp.TrimKeep == 0 {
+			cp.TrimKeep = 1
+		}
+		if t.MaxChars < 100 || t.KeepLast < 0 {
+			e.add("%s: trim needs max_chars >= 100 and keep_last >= 0", w)
+		}
+	}
 }
 
 // CObjectStore is a compiled object store.
@@ -35,8 +165,11 @@ type CObjectStore struct {
 	Endpoint *url.URL
 }
 
-// CTargetPreprocess is a target's compiled preprocessing step.
+// CTargetPreprocess is a target's compiled preprocessing.
 type CTargetPreprocess struct {
+	// Steps run in order; Pipeline is the media step among them (nil when
+	// there is none).
+	Steps     []*CPreprocessor
 	Pipeline  *CPreprocessor
 	Output    string
 	Timeout   time.Duration
@@ -80,10 +213,21 @@ func compilePreprocessors(e *errs, doc *Document, stores map[string]*CObjectStor
 		if !namePattern.MatchString(name) {
 			e.add("%s: invalid name", w)
 		}
-		if p.Kind != "media" {
-			e.add("%s: kind must be media", w)
-		}
 		cp := &CPreprocessor{Name: name, Spec: p, SignedTTL: ms(p.SignedTTLMS), MaxAsset: int64(p.Limits.MaxAssetBytes), MaxBatch: int64(p.Limits.MaxBatchBytes)}
+		switch p.Kind {
+		case KindMedia:
+			if p.Redact != nil || p.Trim != nil {
+				e.add("%s: redact and trim belong to text preprocessors", w)
+			}
+		case KindText:
+			compileText(e, w, p, cp)
+			raw, _ := json.Marshal(p)
+			cp.Fingerprint = fmt.Sprintf("%x", sha256.Sum256(raw))
+			out[name] = cp
+			continue
+		default:
+			e.add("%s: kind must be media or text", w)
+		}
 		if cp.SignedTTL == 0 {
 			cp.SignedTTL = time.Hour
 		} else if cp.SignedTTL < time.Minute || cp.SignedTTL > 7*24*time.Hour {
@@ -187,14 +331,44 @@ func compileTargetPreprocess(e *errs, where string, tp *TargetPreprocess, pipes 
 	if tp == nil {
 		return nil
 	}
-	out := &CTargetPreprocess{Pipeline: pipes[tp.Pipeline], Output: tp.Output, Timeout: ms(tp.TimeoutMS), OnFailure: tp.OnFailure}
-	if out.Pipeline == nil {
-		e.add("%s: preprocess: unknown pipeline %q", where, tp.Pipeline)
+	out := &CTargetPreprocess{Output: tp.Output, Timeout: ms(tp.TimeoutMS), OnFailure: tp.OnFailure}
+	names := tp.Pipelines
+	if tp.Pipeline != "" {
+		if len(names) > 0 {
+			e.add("%s: preprocess: pipeline and pipelines are exclusive", where)
+		}
+		names = []string{tp.Pipeline}
+	}
+	if len(names) == 0 {
+		e.add("%s: preprocess needs a pipeline", where)
 		return nil
 	}
-	switch tp.Output {
-	case OutputInline:
-	case OutputSigned, OutputObjectURI:
+	seen := map[string]bool{}
+	for _, n := range names {
+		p := pipes[n]
+		if p == nil {
+			e.add("%s: preprocess: unknown pipeline %q", where, n)
+			return nil
+		}
+		if seen[n] {
+			e.add("%s: preprocess: pipeline %q repeated", where, n)
+		}
+		seen[n] = true
+		out.Steps = append(out.Steps, p)
+		if p.Spec.Kind == KindMedia {
+			if out.Pipeline != nil {
+				e.add("%s: preprocess: at most one media pipeline", where)
+			}
+			out.Pipeline = p
+		}
+	}
+	switch {
+	case out.Pipeline == nil:
+		if tp.Output != "" {
+			e.add("%s: preprocess output only applies to media pipelines", where)
+		}
+	case tp.Output == OutputInline:
+	case tp.Output == OutputSigned || tp.Output == OutputObjectURI:
 		if out.Pipeline.Local && out.Pipeline.Store == nil {
 			e.add("%s: preprocess output %s needs a store for the pipeline's local backends", where, tp.Output)
 		}

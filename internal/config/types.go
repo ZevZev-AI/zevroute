@@ -39,14 +39,44 @@ type Document struct {
 // Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
 // or inlines the media a request references.
 type Preprocessor struct {
+	// Kind is media (fetch and re-host media) or text (redact, trim).
 	Kind     string        `json:"kind"`
-	Backends []PreBackend  `json:"backends"`
+	Backends []PreBackend  `json:"backends,omitempty"`
 	Overflow []PreOverflow `json:"overflow,omitempty"`
 	// Store names the object store for signed_https and object_uri output.
 	Store string `json:"store,omitempty"`
 	// SignedTTLMS is the lifetime of signed URLs (default 3600000).
 	SignedTTLMS int         `json:"signed_ttl_ms,omitempty"`
 	Limits      MediaLimits `json:"limits,omitempty"`
+	// Redact and Trim configure a text preprocessor.
+	Redact *RedactSpec `json:"redact,omitempty"`
+	Trim   *TrimSpec   `json:"trim,omitempty"`
+}
+
+// RedactSpec masks sensitive text before it leaves for a target.
+type RedactSpec struct {
+	// Builtins: email, phone, cn_id, card, ipv4, secret_key.
+	Builtins []string        `json:"builtins,omitempty"`
+	Patterns []RedactPattern `json:"patterns,omitempty"`
+	// Replacement may use {name}; default "[{name}]".
+	Replacement string `json:"replacement,omitempty"`
+	// Roles whose messages are redacted (default: all of system, developer,
+	// user, assistant and tool).
+	Roles []string `json:"roles,omitempty"`
+}
+
+// RedactPattern is a named RE2 expression.
+type RedactPattern struct {
+	Name  string `json:"name"`
+	Regex string `json:"regex"`
+}
+
+// TrimSpec drops the oldest conversation turns to fit a size budget.
+type TrimSpec struct {
+	// MaxChars bounds the text of all messages (a token budget proxy).
+	MaxChars int `json:"max_chars"`
+	// KeepLast non-system messages are never dropped (default 1).
+	KeepLast int `json:"keep_last,omitempty"`
 }
 
 // PreBackend runs a pipeline: local (in process) or remote (an HTTP
@@ -100,9 +130,12 @@ type ObjectStore struct {
 
 // TargetPreprocess runs a pipeline for one target.
 type TargetPreprocess struct {
-	Pipeline string `json:"pipeline"`
-	// Output: inline_base64, signed_https or object_uri.
-	Output    string `json:"output"`
+	Pipeline string `json:"pipeline,omitempty"`
+	// Pipelines run in order (e.g. [redact-pii, media]); exclusive with
+	// Pipeline. At most one may be a media pipeline.
+	Pipelines []string `json:"pipelines,omitempty"`
+	// Output: inline_base64, signed_https or object_uri (media pipelines).
+	Output    string `json:"output,omitempty"`
 	TimeoutMS int    `json:"timeout_ms,omitempty"`
 	// OnFailure: skip_target (default) or original_refs (send the caller's
 	// references unchanged).
@@ -598,6 +631,13 @@ type DialectModel struct {
 type DialectResponse struct {
 	Usage           *UsagePaths `json:"usage,omitempty"`
 	RequestIDHeader string      `json:"request_id_header,omitempty"`
+	// Text locates the answer text (generic_json family; required there).
+	// A list of strings is joined.
+	Text string `json:"text,omitempty"`
+	// FinishReason locates the finish reason (generic_json family), mapped
+	// through FinishMap to OpenAI values (stop, length, content_filter).
+	FinishReason string            `json:"finish_reason,omitempty"`
+	FinishMap    map[string]string `json:"finish_map,omitempty"`
 }
 
 // UsagePaths locate token counts in a buffered upstream response.

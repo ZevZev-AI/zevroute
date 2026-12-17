@@ -1,0 +1,6 @@
+description: DeepSeek API (OpenAI compatible; base_url https://api.deepseek.com). Exhausted balance rotates the key; overload falls back.
+extends: openai
+models_endpoint: {path: /models, list: "$.data[*].id"}
+errors:
+  - {when: "status == 402", outcome: upstream_auth, key_cooldown_ms: 3600000, detail: key_exhausted}
+  - {when: "status == 503", outcome: overloaded, detail: server_overloaded}

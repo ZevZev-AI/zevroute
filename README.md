@@ -107,17 +107,21 @@ go run ./cmd/zrctl validate --config examples/config.yaml
 
 Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族**（代码实现）+ **一份声明式差异描述**（数据）。接入一个新厂商通常只需要写几行方言，不需要改代码。
 
-三个协议族：
+四个协议族：
 
 | 协议族 | 上游接口（默认） | 鉴权（默认） |
 |---|---|---|
 | `openai` | `{base_url}/chat/completions`（Embedding 为 `/embeddings`） | `Authorization: Bearer` |
 | `anthropic` | `{base_url}/messages` | `x-api-key` + `anthropic-version` |
 | `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`，Embedding 为 `:batchEmbedContents`） | `x-goog-api-key` |
+| `generic_json` | 方言的 `endpoint.path`（必填） | `Authorization: Bearer` |
 
 `anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。
 
-内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：`openai`、`anthropic`、`gemini`、`azure-openai`、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：
+
+- 通用：`openai`、`anthropic`、`gemini`、`azure-openai`、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+- 厂商：`deepseek`、`dashscope`（阿里云百炼兼容模式）、`moonshot`、`zhipu`（智谱 GLM v4）、`mistral`。它们在 `openai` 基础上补了各家的错误码：余额耗尽或欠费会冷却当前 Key 并换 Key，内容审核拒绝归为 `content_filtered`，限流和过载归为 `overloaded`。
 
 Release 里可以定义自己的方言，或用同名方言覆盖内置方言（`extends` 自己即可在内置版本上追加）：
 
@@ -149,6 +153,30 @@ providers:
 - CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
 - 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
 - `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
+
+### generic_json：非 OpenAI 形状的 HTTP 接口
+
+协议族 `generic_json` 用来接入"JSON 进、JSON 出"、但请求和响应都不是三大协议形状的接口（自研推理服务、内部问答 API 等），不需要写插件。上游请求体从空对象开始，由方言的 `request` 操作从中立视图 `$.zr_input` 拼出来；响应按 `response` 里的路径读取。
+
+```yaml
+dialects:
+  qa-api:
+    family: generic_json
+    endpoint: {path: "/api/answer/{model}"}
+    request:
+      - {op: copy, from: "$.zr_input.prompt", to: "$.input.question"}
+      - {op: copy, from: "$.zr_input.system", to: "$.input.instructions"}
+      - {op: copy, from: "$.zr_input.max_tokens", to: "$.params.max_len"}
+    response:
+      text: "$.output.segments[*].text"    # 多个值按顺序拼接
+      finish_reason: "$.output.stop"
+      finish_map: {END: stop, MAX_LEN: length}
+      usage: {input: "$.meter.in", output: "$.meter.out"}
+```
+
+- `$.zr_input` 提供：`model`、`system`、`prompt`（最后一条 user 消息）、`text`（`role: 内容` 逐行拼接的全文）、`messages`（原始消息数组）、`max_tokens`、`temperature`、`top_p`、`stop`、`json`。只有 `generic_json` 方言能读取 `$.zr_input`。
+- 网关把响应转成 OpenAI 的 `chat.completion` 返回给调用方。
+- `generic_json` 不支持流式和工具调用：流式请求和带工具的请求会跳过这类目标（`ineligible:stream` / `ineligible:tools`），一致性探测的对应项标为不适用。
 
 ## 方言插件（WebAssembly）
 
@@ -471,6 +499,33 @@ targets:
 - 远端后端的协议见 `docs/design.md` §8.3。HTTP 429 和不可用可以触发溢出，溢出只发生一次。
 - 指标：`zevroute_preprocess_total{pipeline, backend, result}` 和 `zevroute_preprocess_duration_seconds`。
 
+## 文本预处理：脱敏与裁剪
+
+`kind: text` 的预处理器在发给上游之前改写消息文本。一个 Target 可以用 `pipelines` 串起多个预处理器（至多一个 `media`），按顺序执行：
+
+```yaml
+preprocessors:
+  pii:
+    kind: text
+    redact:
+      builtins: [secret_key, email, cn_id, card, phone, ipv4]
+      patterns: [{name: order, regex: "ORD-[0-9]{6}"}]
+      replacement: "[{name}]"        # 默认值；{name} 换成命中的规则名
+      roles: [user, tool]            # 默认所有角色（system、developer、user、assistant、tool）
+  fit-8k:
+    kind: text
+    trim: {max_chars: 24000, keep_last: 2}
+targets:
+  external: {provider: p, model: m, preprocess: {pipelines: [pii, fit-8k]}}
+  vision:   {provider: p, model: v, preprocess: {pipelines: [pii, rehost], output: signed_https}}
+```
+
+- **脱敏**：内置规则依次为 `secret_key`（常见 API Key 格式）、`email`、`cn_id`（18 位身份证号）、`phone`（中国大陆手机号与 `+` 开头的国际号码）、`card`（银行卡号，过 Luhn 校验才算命中）、`ipv4`，与 `builtins` 里的书写顺序无关；之后再执行自定义 `patterns`。自定义正则不能匹配空字符串。只改写文本内容（含多模态消息里的 `text` 片段），图片引用和工具调用参数保持原样。
+- **裁剪**：消息文本总字数超过 `max_chars` 时，从最早的对话轮开始丢弃，system 消息和最后 `keep_last` 条消息始终保留；工具调用和它的结果一起丢弃，保留下来的历史从一条 user 消息开始。只保留这些仍然超长时，预处理失败。
+- 失败语义与媒体预处理相同：跳过该目标（`skipped:preprocess_failed`），兜底到下一个。
+- 影子请求同样会经过影子目标的文本预处理；预处理失败时这次影子调用记为 `preprocess_failed`，不会发出。
+- 只有发往该 Target 的请求被改写，调用方原始请求、trace 和其他目标都不受影响。
+
 ## 影子流量
 
 把一部分请求复制给另一个 target 做对比，调用方无感知：
@@ -562,7 +617,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量 | 上架时拉取上游模型列表；多模态与原生参数的探测项；`serve --with-console` 单进程模式；方言里的服务账号鉴权与 `generic_json` 协议族；大媒体流式上传 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联） | 上架时拉取上游模型列表；多模态与原生参数的探测项；`serve --with-console` 单进程模式；方言里的服务账号鉴权；大媒体流式上传 |
 
 ## 许可
 

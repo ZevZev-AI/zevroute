@@ -1,0 +1,6 @@
+description: Alibaba Cloud Model Studio, OpenAI-compatible mode (base_url https://dashscope.aliyuncs.com/compatible-mode/v1). Content inspection is content_filtered; arrears rotate the key.
+extends: openai
+errors:
+  - {when: "body.contains('DataInspectionFailed') || body.contains('data_inspection_failed')", outcome: content_filtered, detail: data_inspection}
+  - {when: "body.contains('Arrearage')", outcome: upstream_auth, key_cooldown_ms: 3600000, detail: key_exhausted}
+  - {when: "body.contains('Throttling')", outcome: overloaded, detail: throttling}

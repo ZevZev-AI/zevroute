@@ -129,6 +129,10 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
 	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) { s.embed(w, r, openai, "") })
+	// A non-OpenAI "JSON in, JSON out" API for the generic_json family:
+	// {"input": {"prompt", "system"}, "parameters": {...}} answers
+	// {"output": {"segments": [{"text"}], "stop": "END"}, "meter": {"in", "out"}}.
+	mux.HandleFunc("POST /generic/{model}", s.generic)
 	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
 		model, method, ok := strings.Cut(r.PathValue("call"), ":")
 		if ok && method == "batchEmbedContents" {
@@ -344,6 +348,58 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	case gemini:
 		fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":%s}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"responseId":"gm_mock"}`, text)
 	}
+}
+
+func (s *Server) generic(w http.ResponseWriter, r *http.Request) {
+	model := r.PathValue("model")
+	raw, _ := io.ReadAll(r.Body)
+	var body struct {
+		Input struct {
+			Prompt string `json:"prompt"`
+			System string `json:"system"`
+		} `json:"input"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Input.Prompt == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"input.prompt is required"}}`)
+		return
+	}
+	s.mu.Lock()
+	b := s.behaviors[model]
+	s.calls[model]++
+	s.auths[model] = append(s.auths[model], tokenOf(r))
+	s.bodies[model] = raw
+	s.urls[model] = r.URL.RequestURI()
+	s.headers[model] = r.Header.Clone()
+	s.mu.Unlock()
+	if b.DelayMS > 0 {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Duration(b.DelayMS) * time.Millisecond):
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if b.Status != 0 && b.Status != http.StatusOK {
+		w.WriteHeader(b.Status)
+		fmt.Fprintf(w, `{"error":{"message":"mock status %d"}}`, b.Status)
+		return
+	}
+	if b.Body != "" {
+		_, _ = io.WriteString(w, b.Body)
+		return
+	}
+	content := b.Content
+	if content == "" {
+		content = "generic " + model + ": " + body.Input.Prompt
+	}
+	half := len(content) / 2
+	out, _ := json.Marshal(map[string]any{
+		"output": map[string]any{"segments": []map[string]string{{"text": content[:half]}, {"text": content[half:]}}, "stop": "END"},
+		"meter":  map[string]int{"in": 7, "out": 3},
+	})
+	_, _ = w.Write(out)
 }
 
 // embed answers embedding requests with deterministic vectors: input i of

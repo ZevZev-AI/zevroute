@@ -1,0 +1,7 @@
+description: Zhipu BigModel (GLM) API v4, OpenAI compatible (base_url https://open.bigmodel.cn/api/paas/v4). Business error codes map to outcomes.
+extends: openai
+errors:
+  # Codes come as {"error": {"code": "1301", ...}}.
+  - {when: 'body.matches(r''"code"\s*:\s*"?1301\b'')', outcome: content_filtered, detail: sensitive_content}
+  - {when: 'body.matches(r''"code"\s*:\s*"?(1112|1113)\b'')', outcome: upstream_auth, key_cooldown_ms: 3600000, detail: key_exhausted}
+  - {when: 'body.matches(r''"code"\s*:\s*"?(1302|1303|1305)\b'')', outcome: overloaded, detail: rate_limited}
