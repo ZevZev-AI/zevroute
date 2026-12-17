@@ -1,4 +1,4 @@
-# Local demo: etcd + ZevRoute + programmable mock upstream + Prometheus.
+# Local demo: etcd + Redis + ZevRoute + programmable mock upstream + Prometheus.
 # Tokens below are demo values for this local stack only.
 name: zevroute-demo
 
@@ -15,6 +15,13 @@ services:
       - --listen-client-urls=http://0.0.0.0:2379
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       retries: 30
 
@@ -37,6 +44,7 @@ services:
       - --listen=:8080
       - --admin-listen=:9090
       - --etcd=http://etcd:2379
+      - --redis=redis://redis:6379/0
       - --lkg=/tmp/zevroute-lkg.json
       - --callers=/etc/zevroute/callers.yaml
     environment:
@@ -49,6 +57,7 @@ services:
     depends_on:
       publish: {condition: service_completed_successfully}
       mockupstream: {condition: service_started}
+      redis: {condition: service_healthy}
 
   prometheus:
     image: prom/prometheus:v3.4.1

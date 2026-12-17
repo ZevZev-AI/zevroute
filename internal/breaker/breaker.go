@@ -1,7 +1,12 @@
 // Package breaker is the one circuit breaker implementation: sliding-window
 // failure ratio, fast trip on connection failures, single real-request probe
-// in half-open, doubling cooldown and generation checks so stale results
-// cannot clear a newer outage.
+// in half-open, doubling cooldown, a stepped traffic ramp after recovery
+// (adaptive share), and generation checks so stale results cannot clear a
+// newer outage.
+//
+// The state machine is a serializable Data value plus pure transition
+// functions, so the process-local breaker and the cluster-wide shared breaker
+// (state: shared, kept in the StateStore) follow exactly the same rules.
 package breaker
 
 import (
@@ -19,7 +24,156 @@ const (
 	Closed   State = "closed"
 	Open     State = "open"
 	HalfOpen State = "half_open"
+	Ramping  State = "ramping"
 )
+
+// rampTripSamples is the minimum number of samples in a ramp step before
+// the step's failure ratio may reopen the breaker.
+const rampTripSamples = 5
+
+// Data is the serializable state. HalfOpen is never stored: it is Open with
+// an expired cooldown.
+type Data struct {
+	State      State  `json:"state"`
+	Gen        uint64 `json:"gen"`
+	OpenUntil  int64  `json:"open_until_ms,omitempty"`
+	CooldownMS int64  `json:"cooldown_ms,omitempty"`
+	Step       int    `json:"step,omitempty"`
+	StepStart  int64  `json:"step_start_ms,omitempty"`
+}
+
+func initial(cfg config.BreakerConfig) Data {
+	return Data{State: Closed, CooldownMS: int64(cfg.CooldownMS)}
+}
+
+// view is the observable state at now.
+func (d Data) view(now time.Time) State {
+	if d.State == Open && now.UnixMilli() >= d.OpenUntil {
+		return HalfOpen
+	}
+	return d.State
+}
+
+// factor is the share of its declared weight an adaptive candidate keeps.
+func (d Data) factor(cfg config.BreakerConfig, now time.Time) float64 {
+	switch d.view(now) {
+	case Open:
+		return 0
+	case HalfOpen:
+		// Enough traffic to find a probe request.
+		if len(cfg.RampSteps) > 0 {
+			return float64(cfg.RampSteps[0]) / 100
+		}
+		return 0.05
+	case Ramping:
+		if d.Step < len(cfg.RampSteps) {
+			return float64(cfg.RampSteps[d.Step]) / 100
+		}
+	}
+	return 1
+}
+
+func (d *Data) open(cfg config.BreakerConfig, now time.Time, backoff bool) {
+	if d.CooldownMS <= 0 {
+		d.CooldownMS = int64(cfg.CooldownMS)
+	}
+	if backoff {
+		d.CooldownMS *= 2
+		if max := int64(cfg.MaxCooldownMS); d.CooldownMS > max {
+			d.CooldownMS = max
+		}
+	}
+	d.State = Open
+	d.Gen++
+	d.OpenUntil = now.UnixMilli() + d.CooldownMS
+	d.Step, d.StepStart = 0, 0
+}
+
+func (d *Data) close(cfg config.BreakerConfig) {
+	d.State = Closed
+	d.Gen++
+	d.CooldownMS = int64(cfg.CooldownMS)
+	d.Step, d.StepStart = 0, 0
+}
+
+// probeDone applies the result of the half-open probe. It reports whether
+// the state changed.
+func (d *Data) probeDone(cfg config.BreakerConfig, now time.Time, c outcome.Class) bool {
+	switch {
+	case c == outcome.OK:
+		if len(cfg.RampSteps) == 0 || cfg.RampSteps[0] >= 100 {
+			d.close(cfg)
+			return true
+		}
+		d.State = Ramping
+		d.Gen++
+		d.Step, d.StepStart = 0, now.UnixMilli()
+		return true
+	case outcome.CountsFailure(c):
+		d.open(cfg, now, true)
+		return true
+	}
+	// Neutral outcomes (cancelled, rejected request) decide nothing.
+	return false
+}
+
+// counts are the samples evaluate looks at: the sliding window (closed) and
+// everything recorded in the current generation (ramp step).
+type counts struct {
+	winOK, winFail int
+	genOK, genFail int
+}
+
+// evaluate applies sample-driven transitions.
+func (d *Data) evaluate(cfg config.BreakerConfig, now time.Time, n counts) bool {
+	switch d.State {
+	case Closed:
+		total := n.winOK + n.winFail
+		if total >= cfg.MinSamples && total > 0 && float64(n.winFail)/float64(total) >= cfg.OpenRatio {
+			d.open(cfg, now, false)
+			return true
+		}
+	case Ramping:
+		total := n.genOK + n.genFail
+		if total >= rampTripSamples && float64(n.genFail)/float64(total) >= cfg.OpenRatio {
+			// The recovery did not hold: back off further.
+			d.open(cfg, now, true)
+			return true
+		}
+		if now.UnixMilli()-d.StepStart >= int64(cfg.RampStepMS) && total >= cfg.RampMinSamples &&
+			float64(n.genFail)/float64(total) < cfg.RampMaxFailRatio {
+			d.Step++
+			if d.Step >= len(cfg.RampSteps) || cfg.RampSteps[d.Step] >= 100 {
+				d.close(cfg)
+				return true
+			}
+			d.Gen++
+			d.StepStart = now.UnixMilli()
+			return true
+		}
+	}
+	return false
+}
+
+// Permit is granted for one attempt and must be completed with Done.
+type Permit struct {
+	parts []permitPart
+	probe bool
+}
+
+type permitPart interface {
+	done(now time.Time, c outcome.Class)
+}
+
+// Probe reports whether this permit carries a half-open recovery probe.
+func (p Permit) Probe() bool { return p.probe }
+
+// Done records the attempt outcome.
+func (p Permit) Done(now time.Time, c outcome.Class) {
+	for _, part := range p.parts {
+		part.done(now, c)
+	}
+}
 
 const buckets = 10
 
@@ -29,117 +183,106 @@ type bucket struct {
 	failures  int
 }
 
-// Breaker guards one target.
+// Breaker is the process-local breaker for one target.
 type Breaker struct {
 	mu            sync.Mutex
 	cfg           config.BreakerConfig
-	state         State
+	d             Data
 	window        [buckets]bucket
+	genOK         int
+	genFail       int
 	fast          []time.Time
-	openUntil     time.Time
-	cooldown      time.Duration
 	probeInFlight bool
-	gen           uint64
 }
 
-// Permit is granted for one attempt and must be completed with Done.
-type Permit struct {
+func newBreaker(cfg config.BreakerConfig) *Breaker {
+	return &Breaker{cfg: cfg, d: initial(cfg)}
+}
+
+type localPermit struct {
 	b     *Breaker
 	gen   uint64
 	probe bool
 }
 
-// Probe reports whether this permit is the half-open recovery probe.
-func (p Permit) Probe() bool { return p.probe }
-
-func newBreaker(cfg config.BreakerConfig) *Breaker {
-	return &Breaker{cfg: cfg, state: Closed, cooldown: time.Duration(cfg.CooldownMS) * time.Millisecond}
-}
-
-// State returns the current state, advancing an expired open breaker.
+// State returns the current state.
 func (b *Breaker) State(now time.Time) State {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state == Open && !now.Before(b.openUntil) {
-		return HalfOpen
-	}
-	return b.state
+	return b.d.view(now)
 }
 
 // Allowed is the planner's non-mutating check: false while open, or while a
 // half-open probe is already in flight.
 func (b *Breaker) Allowed(now time.Time) bool {
-	if b == nil || b.cfg.Disabled {
+	if b.cfg.Disabled {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	switch b.state {
+	switch b.d.view(now) {
 	case Open:
-		return !now.Before(b.openUntil)
+		return false
 	case HalfOpen:
 		return !b.probeInFlight
 	}
 	return true
 }
 
+// Factor is the adaptive share factor in [0, 1].
+func (b *Breaker) Factor(now time.Time) float64 {
+	if b.cfg.Disabled {
+		return 1
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.d.factor(b.cfg, now)
+}
+
+func (b *Breaker) acquire(now time.Time) (*localPermit, bool) {
+	if b.cfg.Disabled {
+		return nil, true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch b.d.view(now) {
+	case Open:
+		return nil, false
+	case HalfOpen:
+		if b.probeInFlight {
+			return nil, false
+		}
+		b.probeInFlight = true
+		return &localPermit{b: b, gen: b.d.Gen, probe: true}, true
+	}
+	return &localPermit{b: b, gen: b.d.Gen}, true
+}
+
 // Acquire is called immediately before sending. It returns false when the
 // target must be skipped.
 func (b *Breaker) Acquire(now time.Time) (Permit, bool) {
-	if b == nil || b.cfg.Disabled {
-		return Permit{}, true
+	lp, ok := b.acquire(now)
+	if !ok || lp == nil {
+		return Permit{}, ok
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.state == Open {
-		if now.Before(b.openUntil) {
-			return Permit{}, false
-		}
-		b.state = HalfOpen
-		b.gen++
-	}
-	if b.state == HalfOpen {
-		if b.probeInFlight {
-			return Permit{}, false
-		}
-		b.probeInFlight = true
-		return Permit{b: b, gen: b.gen, probe: true}, true
-	}
-	return Permit{b: b, gen: b.gen}, true
+	return Permit{parts: []permitPart{lp}, probe: lp.probe}, true
 }
 
-// Done records the attempt outcome.
-func (p Permit) Done(now time.Time, c outcome.Class) {
+func (p *localPermit) done(now time.Time, c outcome.Class) {
 	b := p.b
-	if b == nil {
-		return
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if p.probe {
-		if p.gen != b.gen || b.state != HalfOpen {
+		if p.gen != b.d.Gen {
 			return
 		}
 		b.probeInFlight = false
-		switch {
-		case c == outcome.OK:
-			b.state = Closed
-			b.gen++
-			b.window = [buckets]bucket{}
-			b.fast = nil
-			b.cooldown = time.Duration(b.cfg.CooldownMS) * time.Millisecond
-		case outcome.CountsFailure(c):
-			b.cooldown *= 2
-			if max := time.Duration(b.cfg.MaxCooldownMS) * time.Millisecond; b.cooldown > max {
-				b.cooldown = max
-			}
-			b.open(now)
+		if b.d.probeDone(b.cfg, now, c) {
+			b.reset()
 		}
-		// Neutral outcomes (cancelled, rejected request) release the probe slot
-		// without deciding health.
 		return
 	}
-	if p.gen != b.gen || b.state != Closed {
+	if p.gen != b.d.Gen || (b.d.State != Closed && b.d.State != Ramping) {
 		return
 	}
 	if c != outcome.OK && !outcome.CountsFailure(c) {
@@ -148,9 +291,14 @@ func (p Permit) Done(now time.Time, c outcome.Class) {
 	bk := b.bucket(now)
 	if c == outcome.OK {
 		bk.successes++
-		return
+		b.genOK++
+		if b.d.State == Closed {
+			return // successes never trip a closed breaker
+		}
+	} else {
+		bk.failures++
+		b.genFail++
 	}
-	bk.failures++
 	if c == outcome.ConnectFailed && b.cfg.FastTripCount > 0 {
 		cut := now.Add(-time.Duration(b.cfg.FastTripMS) * time.Millisecond)
 		kept := b.fast[:0]
@@ -161,22 +309,23 @@ func (p Permit) Done(now time.Time, c outcome.Class) {
 		}
 		b.fast = append(kept, now)
 		if len(b.fast) >= b.cfg.FastTripCount {
-			b.open(now)
+			b.d.open(b.cfg, now, b.d.State == Ramping)
+			b.reset()
 			return
 		}
 	}
-	succ, fail := b.totals(now)
-	if total := succ + fail; total >= b.cfg.MinSamples && total > 0 && float64(fail)/float64(total) >= b.cfg.OpenRatio {
-		b.open(now)
+	ok, fail := b.totals(now)
+	if b.d.evaluate(b.cfg, now, counts{winOK: ok, winFail: fail, genOK: b.genOK, genFail: b.genFail}) {
+		b.reset()
 	}
 }
 
-func (b *Breaker) open(now time.Time) {
-	b.state = Open
-	b.gen++
-	b.openUntil = now.Add(b.cooldown)
+// reset clears samples after a generation change.
+func (b *Breaker) reset() {
 	b.window = [buckets]bucket{}
+	b.genOK, b.genFail = 0, 0
 	b.fast = nil
+	b.probeInFlight = false
 }
 
 func (b *Breaker) width() time.Duration {
@@ -204,44 +353,18 @@ func (b *Breaker) totals(now time.Time) (succ, fail int) {
 	return
 }
 
-// Registry holds one breaker per target name.
-type Registry struct {
-	mu sync.Mutex
-	m  map[string]*Breaker
-}
-
-// NewRegistry creates an empty registry.
-func NewRegistry() *Registry { return &Registry{m: map[string]*Breaker{}} }
-
-// Get returns the breaker for name, creating it or updating its configuration
-// while keeping state.
-func (r *Registry) Get(name string, cfg config.BreakerConfig) *Breaker {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	b, ok := r.m[name]
-	if !ok {
-		b = newBreaker(cfg)
-		r.m[name] = b
-		return b
-	}
+func (b *Breaker) setConfig(cfg config.BreakerConfig) {
 	b.mu.Lock()
-	if b.cfg != cfg {
-		b.cfg = cfg
-		if b.state == Closed {
-			b.cooldown = time.Duration(cfg.CooldownMS) * time.Millisecond
-		}
+	defer b.mu.Unlock()
+	if b.cfg.Equal(cfg) {
+		return
 	}
-	b.mu.Unlock()
-	return b
-}
-
-// Snapshot returns each breaker's state.
-func (r *Registry) Snapshot(now time.Time) map[string]State {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make(map[string]State, len(r.m))
-	for k, b := range r.m {
-		out[k] = b.State(now)
+	b.cfg = cfg
+	if b.d.State == Closed {
+		b.d.CooldownMS = int64(cfg.CooldownMS)
 	}
-	return out
+	if b.d.State == Ramping && b.d.Step >= len(cfg.RampSteps) {
+		b.d.close(cfg)
+		b.reset()
+	}
 }

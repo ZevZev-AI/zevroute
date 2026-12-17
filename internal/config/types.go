@@ -50,10 +50,13 @@ type Limits struct {
 	WindowQuota    *WindowQuota `json:"window_quota,omitempty"`
 }
 
-// WindowQuota caps requests per fixed UTC-aligned window.
+// WindowQuota caps requests per fixed UTC-aligned window. Scope "provider"
+// (default) shares one counter across scenes; "provider_scene" gives each
+// scene its own counter on this provider.
 type WindowQuota struct {
-	Requests int `json:"requests"`
-	WindowMS int `json:"window_ms"`
+	Requests int    `json:"requests"`
+	WindowMS int    `json:"window_ms"`
+	Scope    string `json:"scope,omitempty"`
 }
 
 // BreakerConfig tunes the unified circuit breaker. Zero fields use defaults.
@@ -66,6 +69,17 @@ type BreakerConfig struct {
 	CooldownMS    int     `json:"cooldown_ms,omitempty"`
 	MaxCooldownMS int     `json:"max_cooldown_ms,omitempty"`
 	Disabled      bool    `json:"disabled,omitempty"`
+	// RampSteps are the traffic shares (percent) an adaptive candidate gets
+	// after recovery, e.g. [5, 10, 25, 50, 100]; ramp_off skips the ramp and
+	// a recovered breaker closes directly.
+	RampSteps        []int   `json:"ramp_steps,omitempty"`
+	RampOff          bool    `json:"ramp_off,omitempty"`
+	RampStepMS       int     `json:"ramp_step_ms,omitempty"`
+	RampMinSamples   int     `json:"ramp_min_samples,omitempty"`
+	RampMaxFailRatio float64 `json:"ramp_max_fail_ratio,omitempty"`
+	// State "local" (default) keeps the breaker in process; "shared" also
+	// keeps a cluster-wide breaker in the StateStore.
+	State string `json:"state,omitempty"`
 }
 
 // Target is provider × upstream model × capabilities.
@@ -101,6 +115,27 @@ type Scene struct {
 	Rules           []Rule     `json:"rules,omitempty"`
 	Chain           []Stage    `json:"chain,omitempty"`
 	ChainRef        string     `json:"chain_ref,omitempty"`
+	Schedules       []Schedule `json:"schedules,omitempty"`
+	Variants        []Variant  `json:"variants,omitempty"`
+}
+
+// Schedule overrides candidate weights of a stage during busy hours.
+// Outside the windows the declared weights apply.
+type Schedule struct {
+	Name    string         `json:"name"`
+	TZ      string         `json:"tz,omitempty"`
+	Busy    string         `json:"busy"`
+	Days    []string       `json:"days,omitempty"`
+	Stage   string         `json:"stage"`
+	Weights map[string]int `json:"weights"`
+}
+
+// Variant sends a stable percentage of the scene's default-chain traffic to
+// another chain (canary, A/B).
+type Variant struct {
+	Name     string  `json:"name"`
+	Percent  float64 `json:"percent"`
+	ChainRef string  `json:"chain_ref"`
 }
 
 // Contract constrains requests and responses of a scene.
@@ -171,6 +206,11 @@ type Candidate struct {
 	Target   string             `json:"target"`
 	Weight   int                `json:"weight,omitempty"`
 	Fallback *CandidateFallback `json:"fallback,omitempty"`
+	// Adaptive scales the candidate's share by its breaker's ramp factor.
+	Adaptive bool `json:"adaptive,omitempty"`
+	// Spillover receives the share this candidate gives up (breaker open
+	// or ramping). Without it the share goes to the other candidates.
+	Spillover string `json:"spillover,omitempty"`
 }
 
 // CandidateFallback narrows when a failure of this candidate may fall through.

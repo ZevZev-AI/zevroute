@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"path"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -82,6 +84,51 @@ type CScene struct {
 	Rules       []*CRule
 	Chain       []*CStage
 	OnExhausted *Exhausted
+	Schedules   []*CSchedule
+	Variants    []*CVariant
+}
+
+// CVariant is a compiled variant: BasisPoints out of 10000 requests.
+type CVariant struct {
+	Name        string
+	BasisPoints int
+	Chain       []*CStage
+}
+
+// CSchedule is a compiled schedule.
+type CSchedule struct {
+	Name    string
+	Loc     *time.Location
+	Windows [][2]int // minutes since local midnight, [start, end)
+	Days    map[time.Weekday]bool
+	Stage   string
+	Weights map[string]int
+}
+
+// Active reports whether now falls in one of the busy windows. A window that
+// crosses midnight belongs to the day it starts on.
+func (s *CSchedule) Active(now time.Time) bool {
+	t := now.In(s.Loc)
+	m := t.Hour()*60 + t.Minute()
+	day := func(d time.Weekday) bool { return len(s.Days) == 0 || s.Days[d] }
+	for _, w := range s.Windows {
+		a, b := w[0], w[1]
+		switch {
+		case a == b:
+			if day(t.Weekday()) {
+				return true
+			}
+		case a < b:
+			if m >= a && m < b && day(t.Weekday()) {
+				return true
+			}
+		default:
+			if (m >= a && day(t.Weekday())) || (m < b && day(t.AddDate(0, 0, -1).Weekday())) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CRule is a compiled scene rule.
@@ -111,9 +158,11 @@ type CStage struct {
 
 // CCandidate is a compiled candidate.
 type CCandidate struct {
-	Target   *CTarget
-	Weight   int
-	Fallback *CandidateFallback
+	Target    *CTarget
+	Weight    int
+	Fallback  *CandidateFallback
+	Adaptive  bool
+	Spillover *CTarget
 }
 
 var defaultEnterOn = []outcome.Class{
@@ -129,6 +178,8 @@ var DefaultBreaker = BreakerConfig{
 	WindowMS: 30000, MinSamples: 20, OpenRatio: 0.5,
 	FastTripCount: 3, FastTripMS: 10000,
 	CooldownMS: 30000, MaxCooldownMS: 900000,
+	RampSteps: []int{5, 10, 25, 50, 100}, RampStepMS: 60000, RampMinSamples: 20, RampMaxFailRatio: 0.25,
+	State: "local",
 }
 
 // Decode parses YAML or JSON strictly: unknown fields reject the document.
@@ -204,6 +255,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 		e.add("defaults: max_reserve_ratio must be in (0,0.9] and min_start_ms >= 0")
 	}
 	snap.Defaults.Breaker = mergeBreaker(DefaultBreaker, d.Breaker)
+	validateBreaker(&e, "defaults", snap.Defaults.Breaker)
 
 	if len(doc.Providers) == 0 || len(doc.Targets) == 0 || len(doc.Scenes) == 0 {
 		e.add("providers, targets and scenes are all required")
@@ -234,8 +286,13 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("provider %q: credentials[%d] weight out of range", name, i)
 			}
 		}
-		if q := p.Limits.WindowQuota; q != nil && (q.Requests < 1 || q.WindowMS < 1000) {
-			e.add("provider %q: window_quota needs requests >= 1 and window_ms >= 1000", name)
+		if q := p.Limits.WindowQuota; q != nil {
+			if q.Requests < 1 || q.WindowMS < 1000 {
+				e.add("provider %q: window_quota needs requests >= 1 and window_ms >= 1000", name)
+			}
+			if q.Scope != "" && q.Scope != "provider" && q.Scope != "provider_scene" {
+				e.add("provider %q: window_quota scope must be provider or provider_scene", name)
+			}
 		}
 		if p.Limits.MaxConcurrency < 0 {
 			e.add("provider %q: max_concurrency must be >= 0", name)
@@ -249,7 +306,9 @@ func Compile(doc *Document) (*Snapshot, error) {
 		if fd == "" {
 			fd = name
 		}
-		snap.Providers[name] = &CProvider{Name: name, Spec: p, FaultDomain: fd, Semantics: sem, Breaker: mergeBreaker(snap.Defaults.Breaker, p.Breaker)}
+		br := mergeBreaker(snap.Defaults.Breaker, p.Breaker)
+		validateBreaker(&e, "provider "+name, br)
+		snap.Providers[name] = &CProvider{Name: name, Spec: p, FaultDomain: fd, Semantics: sem, Breaker: br}
 	}
 
 	for name, t := range doc.Targets {
@@ -390,6 +449,49 @@ func Compile(doc *Document) (*Snapshot, error) {
 			}
 			cs.Rules = append(cs.Rules, cr)
 		}
+
+		var bp int
+		seenVariant := map[string]bool{}
+		for i, v := range s.Variants {
+			vw := fmt.Sprintf("%s variant[%d]", where, i)
+			if !namePattern.MatchString(v.Name) || seenVariant[v.Name] {
+				e.add("%s: name must be unique and valid", vw)
+			}
+			seenVariant[v.Name] = true
+			points := int(math.Round(v.Percent * 100))
+			if v.Percent <= 0 || v.Percent > 100 || math.Abs(float64(points)-v.Percent*100) > 1e-6 {
+				e.add("%s: percent must be in (0, 100] with at most two decimals", vw)
+			}
+			bp += points
+			c, ok := chains[v.ChainRef]
+			if !ok {
+				e.add("%s: unknown chain_ref %q", vw, v.ChainRef)
+			}
+			checkBudget(&e, vw, cs.Budget, c)
+			cs.Variants = append(cs.Variants, &CVariant{Name: v.Name, BasisPoints: points, Chain: c})
+		}
+		if bp > 10000 {
+			e.add("%s: variant percents sum above 100", where)
+		}
+
+		// Stages a schedule may refer to: the scene chain plus rule and
+		// variant chains.
+		stagesByName := map[string][]*CStage{}
+		collect := func(chain []*CStage) {
+			for _, st := range chain {
+				stagesByName[st.Spec.Name] = append(stagesByName[st.Spec.Name], st)
+			}
+		}
+		collect(cs.Chain)
+		for _, r := range cs.Rules {
+			collect(r.Chain)
+		}
+		for _, v := range cs.Variants {
+			collect(v.Chain)
+		}
+		for i, sc := range s.Schedules {
+			cs.Schedules = append(cs.Schedules, compileSchedule(&e, fmt.Sprintf("%s schedule[%d]", where, i), sc, stagesByName[sc.Stage]))
+		}
 		snap.Scenes[name] = cs
 	}
 	if err := e.err(); err != nil {
@@ -450,7 +552,21 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 					e.add("%s candidate[%d]: reserve_ms must be >= 0", sw, j)
 				}
 			}
-			cs.Candidates = append(cs.Candidates, CCandidate{Target: t, Weight: w, Fallback: c.Fallback})
+			cc := CCandidate{Target: t, Weight: w, Fallback: c.Fallback, Adaptive: c.Adaptive}
+			if c.Spillover != "" {
+				switch sp := snap.Targets[c.Spillover]; {
+				case sp == nil:
+					e.add("%s candidate[%d]: unknown spillover target %q", sw, j, c.Spillover)
+				case sp == t:
+					e.add("%s candidate[%d]: spillover must be another target", sw, j)
+				default:
+					cc.Spillover = sp
+				}
+				if !c.Adaptive {
+					e.add("%s candidate[%d]: spillover requires adaptive: true", sw, j)
+				}
+			}
+			cs.Candidates = append(cs.Candidates, cc)
 		}
 		switch st.Default {
 		case "":
@@ -600,7 +716,7 @@ func validPriority(p string) bool { return p == "critical" || p == "standard" ||
 
 func isSensitiveHeader(h string) bool {
 	switch strings.ToLower(h) {
-	case "authorization", "x-api-key", "api-key", "proxy-authorization", "cookie":
+	case "authorization", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization", "cookie":
 		return true
 	}
 	return false
@@ -633,6 +749,24 @@ func mergeBreaker(base BreakerConfig, o *BreakerConfig) BreakerConfig {
 		out.MaxCooldownMS = o.MaxCooldownMS
 	}
 	out.Disabled = o.Disabled
+	if len(o.RampSteps) > 0 {
+		out.RampSteps = append([]int(nil), o.RampSteps...)
+	}
+	if o.RampOff {
+		out.RampSteps = nil
+	}
+	if o.RampStepMS > 0 {
+		out.RampStepMS = o.RampStepMS
+	}
+	if o.RampMinSamples > 0 {
+		out.RampMinSamples = o.RampMinSamples
+	}
+	if o.RampMaxFailRatio > 0 {
+		out.RampMaxFailRatio = o.RampMaxFailRatio
+	}
+	if o.State != "" {
+		out.State = o.State
+	}
 	return out
 }
 
@@ -642,3 +776,117 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
+
+var weekdays = map[string]time.Weekday{
+	"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
+	"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
+}
+
+func parseClock(s string) (int, bool) {
+	t, err := time.Parse("15:04", strings.TrimSpace(s))
+	if err != nil {
+		if strings.TrimSpace(s) == "24:00" {
+			return 24 * 60, true
+		}
+		return 0, false
+	}
+	return t.Hour()*60 + t.Minute(), true
+}
+
+func compileSchedule(e *errs, where string, s Schedule, stages []*CStage) *CSchedule {
+	out := &CSchedule{Name: s.Name, Stage: s.Stage, Weights: s.Weights, Days: map[time.Weekday]bool{}}
+	if s.Name == "" {
+		e.add("%s: name is required", where)
+	}
+	tz := s.TZ
+	if tz == "" {
+		tz = "UTC"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		e.add("%s: unknown tz %q", where, s.TZ)
+		loc = time.UTC
+	}
+	out.Loc = loc
+	for _, part := range strings.Split(s.Busy, ",") {
+		from, to, ok := strings.Cut(part, "-")
+		a, ok1 := parseClock(from)
+		b, ok2 := parseClock(to)
+		if !ok || !ok1 || !ok2 || a >= 24*60 {
+			e.add("%s: busy must be HH:MM-HH:MM[,HH:MM-HH:MM...], got %q", where, s.Busy)
+			continue
+		}
+		if b == 24*60 {
+			b = 0
+		}
+		out.Windows = append(out.Windows, [2]int{a, b})
+	}
+	for _, d := range s.Days {
+		wd, ok := weekdays[strings.ToLower(d)]
+		if !ok {
+			e.add("%s: unknown day %q (use mon..sun)", where, d)
+		}
+		out.Days[wd] = true
+	}
+	if len(stages) == 0 {
+		e.add("%s: no stage named %q in the scene's chains", where, s.Stage)
+	}
+	if len(s.Weights) == 0 {
+		e.add("%s: weights are required", where)
+	}
+	for _, st := range stages {
+		names := map[string]bool{}
+		for _, c := range st.Candidates {
+			names[c.Target.Name] = true
+		}
+		total := 0
+		for t, w := range s.Weights {
+			if !names[t] {
+				e.add("%s: %q is not a candidate of stage %q", where, t, s.Stage)
+			}
+			if w < 0 || w > 10000 {
+				e.add("%s: weight for %q out of range", where, t)
+			}
+			total += w
+		}
+		for _, c := range st.Candidates {
+			if _, ok := s.Weights[c.Target.Name]; !ok {
+				total += c.Weight
+			}
+		}
+		modulus := 100
+		if st.Hash != nil && st.Hash.Modulus > 0 {
+			modulus = st.Hash.Modulus
+		}
+		if (st.Pick == "lane" || st.DefaultTarget != nil) && total > modulus {
+			e.add("%s: weights sum %d exceeds %d in stage %q", where, total, modulus, s.Stage)
+		}
+		if st.Pick == "lane" && st.DefaultTarget == nil && !st.DefaultSkip && total < modulus {
+			e.add("%s: lane weights sum below %d without default in stage %q", where, modulus, s.Stage)
+		}
+		if st.Pick == "weighted" && total == 0 {
+			e.add("%s: all weights are zero in stage %q", where, s.Stage)
+		}
+	}
+	return out
+}
+
+func validateBreaker(e *errs, where string, b BreakerConfig) {
+	if b.State != "local" && b.State != "shared" {
+		e.add("%s: breaker state must be local or shared", where)
+	}
+	prev := 0
+	for _, s := range b.RampSteps {
+		if s <= prev || s > 100 {
+			e.add("%s: ramp_steps must increase within (0, 100]", where)
+			break
+		}
+		prev = s
+	}
+	if b.RampMaxFailRatio <= 0 || b.RampMaxFailRatio >= 1 || b.OpenRatio <= 0 || b.OpenRatio > 1 {
+		e.add("%s: breaker ratios must be in (0, 1)", where)
+	}
+}
+
+// Equal reports whether two breaker configurations are identical.
+func (b BreakerConfig) Equal(o BreakerConfig) bool { return reflect.DeepEqual(b, o) }

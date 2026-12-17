@@ -32,6 +32,8 @@ type Trace struct {
 	Time          time.Time `json:"time"`
 	Scene         string    `json:"scene"`
 	Rule          string    `json:"rule,omitempty"`
+	Variant       string    `json:"variant,omitempty"`
+	Schedules     []string  `json:"schedules,omitempty"`
 	Caller        string    `json:"caller,omitempty"`
 	Release       string    `json:"release"`
 	Model         string    `json:"model,omitempty"`
@@ -59,6 +61,7 @@ type Metrics struct {
 	Tokens        *prometheus.CounterVec
 	ReleaseInfo   *prometheus.GaugeVec
 	ConfigRejects prometheus.Counter
+	StateErrors   *prometheus.CounterVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -68,7 +71,7 @@ func NewMetrics() *Metrics {
 	durBuckets := []float64{.05, .1, .25, .5, 1, 2, 4, 8, 15, 30, 60, 120, 300}
 	m := &Metrics{
 		Registry:      r,
-		Requests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_requests_total"}, []string{"scene", "result", "fallback_layer"}),
+		Requests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_requests_total"}, []string{"scene", "variant", "result", "fallback_layer"}),
 		RequestDur:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_request_duration_seconds", Buckets: durBuckets}, []string{"scene", "result"}),
 		Attempts:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_attempts_total"}, []string{"scene", "stage", "target", "outcome"}),
 		AttemptDur:    prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_attempt_duration_seconds", Buckets: durBuckets}, []string{"target", "outcome"}),
@@ -80,9 +83,10 @@ func NewMetrics() *Metrics {
 		Tokens:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_tokens_total"}, []string{"scene", "target", "direction"}),
 		ReleaseInfo:   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_config_release_info"}, []string{"release", "source"}),
 		ConfigRejects: prometheus.NewCounter(prometheus.CounterOpts{Name: "zevroute_config_rejected_total"}),
+		StateErrors:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_state_store_errors_total"}, []string{"op"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
-		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects)
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors)
 	return m
 }
 

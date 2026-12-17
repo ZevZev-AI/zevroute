@@ -11,6 +11,9 @@ providers:
     credentials:
       - {ref: env://RELAY_KEY_1, alias: relay-1}
       - {ref: env://RELAY_KEY_2, alias: relay-2}
+    # One breaker for the whole cluster (needs --redis); recovery ramps
+    # 5% -> 10% -> 25% -> 50% -> 100% for adaptive candidates.
+    breaker: {state: shared}
   official:
     dialect: gemini            # same chain, different protocol: translated in and out
     base_url: http://mockupstream:8000/v1beta
@@ -25,6 +28,11 @@ targets:
   flash@relay:    {provider: discount-relay, model: flash-relay,    capabilities: {json: true, modalities: [image]}}
   flash@official: {provider: official,       model: flash-official, capabilities: {json: true, modalities: [image, video, audio]}}
   small@self:     {provider: self-hosted,    model: small-self,     capabilities: {json: true}}
+
+chains:
+  post-analysis-self-hosted:
+    - {name: self-hosted, candidates: [{target: small@self}], attempt_timeout_ms: 30000, guarantee_ms: 20000}
+    - {name: official, candidates: [{target: flash@official}]}
 
 scenes:
   comment-moderation:
@@ -51,9 +59,17 @@ scenes:
   post-analysis:
     budget_ms: 60000
     replay: definite_only
+    # Evening peak (China time): shift most traffic off the relay.
+    schedules:
+      - {name: cn-evening, tz: Asia/Shanghai, busy: "19:00-01:00", stage: discount, weights: {flash@relay: 30, flash@official: 70}}
+    # Canary: a stable 5% of requests try the self-hosted chain first.
+    variants:
+      - {name: self-hosted-trial, percent: 5, chain_ref: post-analysis-self-hosted}
     chain:
       - name: discount
-        candidates: [{target: flash@relay, weight: 70}, {target: flash@official, weight: 30}]
+        candidates:
+          - {target: flash@relay, weight: 70, adaptive: true, spillover: flash@official}
+          - {target: flash@official, weight: 30}
         attempt_timeout_ms: 30000
         guarantee_ms: 20000
       - name: official
