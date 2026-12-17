@@ -420,7 +420,8 @@ func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 	}
 	out := ring.Query(telemetry.Filter{
 		RequestID: q.Get("request_id"), Scene: q.Get("scene"), Result: q.Get("result"),
-		OnlyFallback: q.Get("fallback") == "1", Limit: limit,
+		OnlyFallback: q.Get("fallback") == "1", OnlyFailed: q.Get("failed") == "1",
+		OnlyDegraded: q.Get("degraded") == "1", Limit: limit,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"traces": out})
@@ -432,6 +433,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 		"draining": s.Admission.Draining(),
 		"inflight": s.Admission.Inflight(),
 		"breakers": s.Executor.Breakers.Snapshot(s.Now()),
+		"keys":     s.Executor.Keys.Cooldowns(s.Now()),
 	}
 	if snap != nil {
 		body["release"] = snap.Release

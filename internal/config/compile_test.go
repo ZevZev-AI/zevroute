@@ -59,6 +59,8 @@ func TestRejections(t *testing.T) {
 		"schedule foreign target":   {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"09:00-18:00\", stage: s1, weights: {x: 1}}]", "not a candidate"},
 		"variant unknown chain":     {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 5, chain_ref: nope}]", "unknown chain_ref"},
 		"variant over 100":          {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 100.5, chain_ref: nope}]", "percent"},
+		"pricing currency":          {"t: {provider: p, model: m}", "t: {provider: p, model: m, pricing: {input_per_mtok: 1, output_per_mtok: 2, currency: usd}}", "3-letter"},
+		"negative pricing":          {"t: {provider: p, model: m}", "t: {provider: p, model: m, pricing: {input_per_mtok: -1, output_per_mtok: 2}}", "pricing must be"},
 		"variant precision":         {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 0.125, chain_ref: nope}]", "two decimals"},
 	}
 	for name, c := range cases {

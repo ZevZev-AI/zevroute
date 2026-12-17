@@ -959,6 +959,7 @@ targets:
 | `zevroute_attempt_duration_seconds` (hist) | `target, outcome` |
 | `zevroute_ttft_seconds` (hist) | `scene, target` |
 | `zevroute_fallback_total` | `scene, from_stage, to_stage, reason` |
+| `zevroute_stage_total` | `scene, stage, result(served\|next\|ended)`：每个进入的 Stage 记一次去向，Dashboard 的兜底漏斗由它画出 |
 | `zevroute_skips_total` | `scene, target, reason` |
 | `zevroute_breaker_state` (gauge) | `target, state` |
 | `zevroute_admission_rejected_total` | `scene, reason` |
@@ -986,7 +987,8 @@ targets:
 ### 10.1 架构
 
 - Go 后端 + React/Vite SPA，`go:embed` 打包进 `zevroute` 二进制，以 `zevroute console` 子命令运行；小规模部署可 `zevroute serve --with-console` 单进程运行。
-  - M2 实现说明：M2 的最小 Console（Channels / Switches / Releases）用无构建步骤的原生 ES module 实现，没有引入 Node 工具链。原因是三页 CRUD 不值得多一条构建链。M4 加入图表与 Request Explorer 时再迁到 React/Vite，API 不变。`--with-console` 单进程模式尚未实现。
+  - 实现说明：M2 的最小 Console 用无构建步骤的原生 ES module 实现；M4 迁到 React/Vite（源码 `web/console`，`npm run build` 输出到 `internal/console/web` 并随仓库提交，Go 构建不需要 Node；CI 检查构建产物与源码一致）。图表为自绘 SVG，不引入图表库；页面在严格 CSP（`script-src 'self'; style-src 'self'`）下运行。`--with-console` 单进程模式尚未实现。
+  - 实例发现：网关以 `--advertise-admin` 把 admin 地址写进实例注册，Console 并发请求各实例的 `/admin/state`（熔断、进行中、冷却 Key）与 `/admin/traces`，单实例 3s 超时，失败的实例在页面上列出。
 - 数据来源：etcd（配置、开关、实例、健康快照、审计）、Prometheus HTTP API（时序）、各实例 `/admin` API（请求 trace、实时状态，通过 etcd 实例注册发现）。
 - 写操作：与 `zrctl` 共用 `internal/release` 包——校验 → 编译 → CAS → 审计，Console 不存在"绕过校验的写入"。
 - 鉴权：OIDC（推荐）或静态 Token；角色 `viewer` / `operator`（可操作开关）/ `admin`（可发布）。`Authenticator` 为扩展接口。
@@ -997,7 +999,7 @@ targets:
 | 页面 | 内容 |
 |---|---|
 | **Overview** | 全局 QPS、成功率、兜底率（按层）、P50/P95、估算成本；Top 异常场景/渠道；活跃开关；Release 收敛（`N/M 实例在 r-…`） |
-| **Scenes** | 场景列表（QPS、成功率、兜底率、预算使用 P95、终局兜底次数）→ 场景详情：兜底链可视化（Stage → 候选，实时权重与熔断状态叠加）、**兜底漏斗**（各 Stage 成功/流出 Sankey）、预算消耗分布、最近失败 trace |
+| **Scenes** | 场景列表（QPS、成功率、兜底率、预算使用 P95、终局兜底次数）→ 场景详情：兜底链可视化（Stage → 候选，实时权重与熔断状态叠加）、**兜底漏斗**（各 Stage 在此服务 / 转下一 Stage / 在此结束，按 `zevroute_stage_total`）、预算消耗分布、最近失败 trace |
 | **Channels（渠道上架）** | 渠道列表（状态、类型、Key 数、健康、成本）；新建渠道向导（选方言 → 地址与密钥 → 拉模型与映射 → 能力 → 一键测试 → 晋级 → 生成 Release 并发布）；探测报告；Key 管理（添加、轮换、自动禁用恢复）；自定义方言编辑器（带"发一个样例请求看映射结果"的试运行） |
 | **Targets & Providers** | 健康矩阵（target × instance 熔断状态）、错误分类堆叠图、延迟/TTFT 分位、配额使用、Key 冷却状态、成本 |
 | **Switches** | 当前开关（剩余 TTL 倒计时、原因、操作人）；一键创建（禁用/暂停 Stage/强制/调权，必填原因）；到期提醒 |

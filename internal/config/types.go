@@ -251,6 +251,16 @@ type Target struct {
 	Tags []string `json:"tags,omitempty"`
 	// Preprocess runs a preprocessor before requests are sent here.
 	Preprocess *TargetPreprocess `json:"preprocess,omitempty"`
+	// Pricing estimates cost on the Dashboard (not billing).
+	Pricing *Pricing `json:"pricing,omitempty"`
+}
+
+// Pricing is a target's price per million tokens.
+type Pricing struct {
+	InputPerMTok  float64 `json:"input_per_mtok"`
+	OutputPerMTok float64 `json:"output_per_mtok"`
+	// Currency labels the prices (default USD).
+	Currency string `json:"currency,omitempty"`
 }
 
 // Capabilities describe what a target can serve; used for eligibility.

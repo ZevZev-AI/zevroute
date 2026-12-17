@@ -77,6 +77,7 @@ services:
       - --listen=:9300
       - --etcd=http://etcd:2379
       - --users=/etc/zevroute/console-users.yaml
+      - --prometheus=http://prometheus:9090
     environment:
       ZR_CONSOLE_ADMIN: console-admin-change-me-0001
       ZR_CONSOLE_OPS: console-ops-change-me-0001
@@ -85,6 +86,14 @@ services:
     depends_on:
       publish: {condition: service_completed_successfully}
       secrets-init: {condition: service_completed_successfully}
+
+  # Steady demo traffic so the Dashboard has something to show.
+  load:
+    <<: *image
+    entrypoint: ["/usr/local/bin/zrload", "--url", "http://zevroute:8080/v1/chat/completions", "--qps", "5"]
+    environment:
+      ZR_LOAD_TOKEN: demo-token-change-me-0001
+    depends_on: {zevroute: {condition: service_started}}
 
   prometheus:
     image: prom/prometheus:v3.4.1

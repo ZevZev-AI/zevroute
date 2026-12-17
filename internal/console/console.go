@@ -1,6 +1,7 @@
 // Package console is the operator Console: a JSON API over the same
 // release, switch, secret and probe operations zrctl uses, plus an embedded
-// single-page UI (Channels, Switches, Releases). It can seal new keys but
+// single-page UI (Dashboard, Channels, Switches, Releases; source in
+// web/console, built into web/ with npm run build). It can seal new keys but
 // never read existing ones: it only holds the public key.
 package console
 
@@ -106,6 +107,20 @@ type Server struct {
 	Prefix string
 	Users  []User
 	Log    *slog.Logger
+	// Prom serves the Dashboard's time series (nil: charts are hidden and
+	// live instance data is shown instead).
+	Prom *Prometheus
+	// HTTP reaches gateways' admin APIs (default: 5s timeout).
+	HTTP *http.Client
+	// Now is the clock (default time.Now).
+	Now func() time.Time
+}
+
+func (s *Server) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 func (s *Server) manager() *release.Manager {
@@ -143,6 +158,13 @@ func (s *Server) Handler() http.Handler {
 	api("POST /api/releases", Admin, s.publish)
 	api("POST /api/rollback", Admin, s.rollback)
 	api("GET /api/diff", Viewer, s.diff)
+	api("GET /api/dashboard/overview", Viewer, s.dashOverview)
+	api("GET /api/dashboard/scenes", Viewer, s.dashScenes)
+	api("GET /api/dashboard/scenes/{name}", Viewer, s.dashScene)
+	api("GET /api/dashboard/targets", Viewer, s.dashTargets)
+	api("POST /api/dashboard/plan", Viewer, s.dashPlan)
+	api("GET /api/dashboard/traces", Viewer, s.dashTraces)
+	api("GET /api/dashboard/shadow", Viewer, s.dashShadow)
 	api("GET /api/audit", Viewer, func(r *http.Request) (any, error) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		if limit <= 0 || limit > 1000 {

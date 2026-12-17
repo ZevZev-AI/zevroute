@@ -18,9 +18,12 @@ type Attempt struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
 	Status  int    `json:"status,omitempty"`
-	MS      int64  `json:"ms,omitempty"`
-	TTFTMS  int64  `json:"ttft_ms,omitempty"`
-	Probe   bool   `json:"probe,omitempty"`
+	// StartMS is when the attempt was sent (or skipped), from the start of
+	// the request.
+	StartMS int64 `json:"start_ms"`
+	MS      int64 `json:"ms,omitempty"`
+	TTFTMS  int64 `json:"ttft_ms,omitempty"`
+	Probe   bool  `json:"probe,omitempty"`
 	// UpstreamID is the upstream's own request id, for vendor support.
 	UpstreamID string `json:"upstream_id,omitempty"`
 	// AbandonedAfterSubmit marks an attempt that was given up locally after
@@ -107,6 +110,9 @@ type Metrics struct {
 	// Preprocess counts preprocessing runs by backend and result.
 	Preprocess    *prometheus.CounterVec
 	PreprocessDur *prometheus.HistogramVec
+	// Stages counts, per stage a request entered, how it left: served,
+	// next (moved to a later stage) or ended (failed there).
+	Stages *prometheus.CounterVec
 	// PluginCalls counts WebAssembly plugin hook calls.
 	PluginCalls *prometheus.CounterVec
 	PluginDur   *prometheus.HistogramVec
@@ -149,6 +155,8 @@ func NewMetrics() *Metrics {
 		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
 			Help: "preprocessing runs: ok, failed, or the overflow condition that ended them"}, []string{"pipeline", "backend", "result"}),
 		PreprocessDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_preprocess_duration_seconds", Buckets: durBuckets}, []string{"pipeline", "backend"}),
+		Stages: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_stage_total",
+			Help: "requests leaving a stage: served, next or ended"}, []string{"scene", "stage", "result"}),
 		PluginCalls: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_plugin_calls_total",
 			Help: "WebAssembly plugin hook calls by result (ok, error)"}, []string{"plugin", "hook", "result"}),
 		PluginDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_plugin_duration_seconds",
@@ -156,7 +164,7 @@ func NewMetrics() *Metrics {
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages)
 	return m
 }
 
@@ -200,6 +208,10 @@ type Filter struct {
 	Scene        string
 	Result       string
 	OnlyFallback bool
+	// OnlyFailed keeps requests whose result is not ok.
+	OnlyFailed bool
+	// OnlyDegraded keeps requests that failed or fell back.
+	OnlyDegraded bool
 	Limit        int
 }
 
@@ -246,6 +258,12 @@ func match(t Trace, f Filter) bool {
 		return false
 	}
 	if f.OnlyFallback && t.FallbackLayer == "none" {
+		return false
+	}
+	if f.OnlyFailed && t.Result == "ok" {
+		return false
+	}
+	if f.OnlyDegraded && t.Result == "ok" && t.FallbackLayer == "none" {
 		return false
 	}
 	return true
