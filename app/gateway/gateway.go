@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -42,6 +43,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/plugin"
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/server"
@@ -131,6 +133,7 @@ func serve(role string, args []string) error {
 	etcdCert := fs.String("etcd-cert", "", "etcd client certificate")
 	etcdKey := fs.String("etcd-key", "", "etcd client key")
 	lkgPath := fs.String("lkg", "", "last-known-good file (default: none)")
+	pluginCache := fs.String("plugin-cache", "", "directory for fetched WebAssembly plugins (default: plugins/ next to --lkg)")
 	bootstrap := fs.String("config", "", "bootstrap/file-mode configuration")
 	callersPath := fs.String("callers", "", "callers file (required)")
 	maxInflight := fs.Int("max-inflight", 512, "instance concurrency limit")
@@ -212,8 +215,13 @@ func serve(role string, args []string) error {
 		}
 	}
 	var lastReject atomic.Pointer[instance.Rejection]
+	if *pluginCache == "" && *lkgPath != "" {
+		*pluginCache = filepath.Join(filepath.Dir(*lkgPath), "plugins")
+	}
+	plugins := &plugin.Host{Prefix: *etcdPrefix, CacheDir: *pluginCache, Metrics: metrics, Log: log}
 	loader := &store.Loader{
-		Prefix: *etcdPrefix, LKGPath: *lkgPath, Bootstrap: *bootstrap, Log: log,
+		Prepare: plugins.Prepare,
+		Prefix:  *etcdPrefix, LKGPath: *lkgPath, Bootstrap: *bootstrap, Log: log,
 		OnLoad: func(s *config.Snapshot) {
 			metrics.ReleaseInfo.Reset()
 			metrics.ReleaseInfo.WithLabelValues(s.Release, s.Source).Set(1)
@@ -248,6 +256,7 @@ func serve(role string, args []string) error {
 		}
 		defer cli.Close()
 		loader.KV = store.EtcdKV{Client: cli}
+		plugins.Get = kv.Etcd{Client: cli}.Get
 		if *secretsKey != "" {
 			ring, err := secrets.LoadKeyring(strings.Split(*secretsKey, ",")...)
 			if err != nil {
@@ -349,6 +358,8 @@ func serve(role string, args []string) error {
 		close(regDone)
 	}
 
+	client := dialect.NewClient()
+	client.Plugins = plugins
 	adm := admission.New(*maxInflight)
 	srv := &server.Server{
 		Mode:      mode,
@@ -356,7 +367,7 @@ func serve(role string, args []string) error {
 		Snapshot:  loader.Current,
 		Admission: adm,
 		Executor: &executor.Executor{
-			Client: dialect.NewClient(), Breakers: breakers, Keys: keys,
+			Client: client, Breakers: breakers, Keys: keys,
 			State: stateStore, Metrics: metrics, Now: time.Now,
 		},
 		Metrics: metrics,

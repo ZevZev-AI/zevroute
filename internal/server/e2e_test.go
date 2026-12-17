@@ -21,6 +21,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/plugin"
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/shadow"
@@ -30,6 +31,8 @@ import (
 )
 
 const token = "test-caller-token-0123456789"
+
+var sharedPlugins = &plugin.Host{}
 
 const configTmpl = `
 schema_version: 1
@@ -269,8 +272,17 @@ func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, 
 	}
 	keys := credential.NewPools()
 	keys.SetRand(func(int) int { return 0 }) // always the first available key
+	client := dialect.NewClient()
+	if len(snap.Plugins) > 0 {
+		// One host for all tests: compiling a module is the slow part.
+		host := sharedPlugins
+		if err := host.Prepare(t.Context(), snap); err != nil {
+			t.Fatal(err)
+		}
+		client.Plugins = host
+	}
 	exec := &executor.Executor{
-		Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: keys,
+		Client: client, Breakers: breaker.NewRegistry(), Keys: keys,
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
 	exec.Cache = &ctxcache.Manager{KV: st.(state.KV), Client: exec.Client, Metrics: exec.Metrics}

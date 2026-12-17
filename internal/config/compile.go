@@ -37,6 +37,8 @@ type Snapshot struct {
 	Scenes    map[string]*CScene
 	Dialects  map[string]*CDialect
 	Defaults  CDefaults
+	// Plugins by name.
+	Plugins map[string]*CPlugin
 	// Preprocessors and ObjectStores by name.
 	Preprocessors map[string]*CPreprocessor
 	ObjectStores  map[string]*CObjectStore
@@ -301,7 +303,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 		return nil, fmt.Errorf("unsupported schema_version %d (this build supports %d)", doc.SchemaVersion, SchemaVersion)
 	}
 	snap := &Snapshot{Providers: map[string]*CProvider{}, Targets: map[string]*CTarget{}, Scenes: map[string]*CScene{}, Dialects: map[string]*CDialect{}}
-	dr := &dialectResolver{e: &e, release: doc.Dialects, compiled: map[string]*CDialect{}, visiting: map[string]bool{}}
+	snap.Plugins = compilePlugins(&e, doc)
+	dr := &dialectResolver{e: &e, release: doc.Dialects, compiled: map[string]*CDialect{}, visiting: map[string]bool{}, plugins: snap.Plugins}
 	for name := range doc.Dialects {
 		if !namePattern.MatchString(name) {
 			e.add("dialect %q: invalid name", name)

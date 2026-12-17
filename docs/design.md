@@ -289,6 +289,12 @@ dialects:
 
 **沙箱插件兜底**：方言描述不了的情况（非常规签名算法、异步任务轮询、多步握手），用 WebAssembly 插件（纯 Go 运行时 wazero 加载）实现 `transform_request` / `transform_response` / `classify_error` / `sign`。插件文件随 Release 引用（存对象存储或 etcd，按内容哈希校验），运行在无网络、限内存、限时间的沙箱里。**新增插件也不需要重新构建或重新部署网关**。
 
+实现约定（M3）：
+- 插件以 sha256 标识。字节默认分块存放在 etcd 的 `/config/plugins/<sha256>` 下，由 `zrctl plugin push` 写入；也可以用 `url` 指向 https:// 或 file:// 地址。
+- Release 生效前，必须加载完它引用的所有插件并通过哈希校验，否则拒绝这个 Release。拉取过的插件按哈希缓存在本地，供 LKG 冷启动使用。
+- ABI：模块导出 `memory`、`zr_alloc` 和 `zr_<hook>(ptr, len) -> i64`，输入和输出都是 JSON，详见 `internal/plugin`。
+- 失败语义：请求侧钩子失败记为 `skipped`，可以安全兜底；`transform_response` 失败记为 `invalid_output`；`classify_error` 失败时退回声明式错误规则。
+
 **方言不允许**：任意网络访问、读取环境变量、读取其他渠道的凭据、修改 Outcome 表以外的执行器行为。
 
 ### 2.9 Vendor 上架：在 Console 里直接接入渠道

@@ -106,6 +106,9 @@ type translator interface {
 // Client is the upstream HTTP client.
 type Client struct {
 	HTTP *http.Client
+	// Plugins runs dialect plugins (nil: dialects with a plugin are sent
+	// without it, which the gateway never configures).
+	Plugins PluginHost
 }
 
 // NewClient builds a client that never follows redirects or uses proxies.
@@ -160,6 +163,13 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		return time.Since(start)
 	}
 
+	if err := c.pluginRequestHooks(ctx, &rd, call, stream); err != nil {
+		if parent.Err() != nil {
+			return Result{Class: outcome.Cancelled, Detail: "plugin"}
+		}
+		// Nothing was sent: another candidate may still serve it.
+		return Result{Class: outcome.Skipped, Detail: "plugin: " + err.Error()}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rd.URL, bytes.NewReader(rd.Body))
 	if err != nil {
 		return Result{Class: outcome.UpstreamAuth, Detail: "bad_url"}
@@ -180,7 +190,10 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		ttft := firstByte()
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		r, ok := applyRules(d, resp.StatusCode, resp.Header, snippet, stream, false)
+		r, ok := c.pluginClassify(ctx, d, resp.StatusCode, resp.Header, snippet)
+		if !ok {
+			r, ok = applyRules(d, resp.StatusCode, resp.Header, snippet, stream, false)
+		}
 		if !ok {
 			r = fam.classify(resp.StatusCode, resp.Header, snippet)
 		}
@@ -192,7 +205,11 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	}
 	if stream {
 		// For streams the TTFT clock runs until content begins.
-		r := c.stream(parent, resp, fam.newStream(call.Model), call, w, firstByte)
+		tr := fam.newStream(call.Model)
+		if p := c.plugin(d, "transform_response"); p != nil {
+			tr = &pluginStream{translator: tr, c: c, ctx: ctx, p: p, headers: flat(resp.Header)}
+		}
+		r := c.stream(parent, resp, tr, call, w, firstByte)
 		r.UpstreamID = upstreamID
 		return r
 	}
@@ -203,6 +220,13 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	}
 	if len(data) > MaxResponseBytes {
 		return Result{Class: outcome.InvalidOutput, Detail: "too_large", TTFT: ttft}
+	}
+	if data, err = c.pluginTransform(ctx, d, resp.StatusCode, resp.Header, data); err != nil {
+		return Result{Class: outcome.InvalidOutput, Status: resp.StatusCode, Detail: "plugin: " + err.Error(), TTFT: ttft, UpstreamID: upstreamID}
+	}
+	if r, ok := c.pluginClassify(ctx, d, resp.StatusCode, resp.Header, data); ok {
+		r.TTFT, r.UpstreamID = ttft, upstreamID
+		return r
 	}
 	if r, ok := applyRules(d, resp.StatusCode, resp.Header, data, false, true); ok {
 		r.TTFT, r.UpstreamID = ttft, upstreamID

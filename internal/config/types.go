@@ -32,6 +32,8 @@ type Document struct {
 	Preprocessors map[string]Preprocessor `json:"preprocessors,omitempty"`
 	// ObjectStores are where preprocessors put media for upstreams to read.
 	ObjectStores map[string]ObjectStore `json:"object_stores,omitempty"`
+	// Plugins are sandboxed WebAssembly modules dialects can use (§2.8).
+	Plugins map[string]Plugin `json:"plugins,omitempty"`
 }
 
 // Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
@@ -530,6 +532,21 @@ type Dialect struct {
 	Response       *DialectResponse   `json:"response,omitempty"`
 	Errors         []DialectErrorRule `json:"errors,omitempty"`
 	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
+	// Plugin names a WebAssembly plugin for what the declarative fields
+	// cannot express (signing, unusual envelopes, error classification).
+	Plugin string `json:"plugin,omitempty"`
+}
+
+// Plugin is a WebAssembly module, identified by the SHA-256 of its bytes.
+// The bytes come from the release store (zrctl plugin push) unless URL
+// names a file:// or https:// location; either way they must match SHA256.
+type Plugin struct {
+	SHA256 string `json:"sha256"`
+	URL    string `json:"url,omitempty"`
+	// MemoryMiB caps the module's linear memory (default 32, max 1024).
+	MemoryMiB int `json:"memory_mib,omitempty"`
+	// TimeoutMS bounds each hook call (default 200, max 10000).
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 // DialectEndpoint overrides the family's request paths. Templates may use

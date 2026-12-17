@@ -190,3 +190,41 @@ preprocessors:
 		})
 	}
 }
+
+func TestPluginConfig(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	base := strings.Replace(valid, "providers:\n  p: {dialect: openai,", "providers:\n  p: {dialect: signed,", 1) + `
+plugins:
+  sig: {sha256: "` + sha + `"}
+dialects:
+  base-signed: {extends: openai, plugin: sig}
+  signed: {extends: base-signed, auth: {type: none}}
+`
+	snap, err := Load([]byte(base), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := snap.Providers["p"].Dialect.Plugin
+	if p == nil || p.SHA256 != sha || p.Memory != 32 || p.Timeout.Milliseconds() != 200 {
+		t.Fatalf("plugin not inherited through extends or defaults missing: %+v", p)
+	}
+	cases := map[string]struct{ from, to, want string }{
+		"unknown plugin": {"plugin: sig}", "plugin: nope}", "unknown plugin"},
+		"bad sha":        {`sha256: "` + sha + `"`, `sha256: "abc"`, "64 hex"},
+		"http url":       {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", url: "http://x.example.com/p.wasm"}`, "https:// or file://"},
+		"memory":         {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", memory_mib: 4096}`, "memory_mib"},
+		"timeout":        {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", timeout_ms: 60000}`, "timeout_ms"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(base, c.from, c.to, 1)
+			if doc == base {
+				t.Fatalf("replacement did not apply")
+			}
+			_, err := Load([]byte(doc), "r", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}

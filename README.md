@@ -61,13 +61,14 @@ Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin
 | `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
-| `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；在线实例不支持该 `schema_version` |
+| `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；引用了未推送的插件；在线实例不支持该 `schema_version` |
 | `zrctl diff --config FILE` / `--to RELEASE` | 与当前活动 Release（或 `--from`）做结构化 diff；`--old FILE` 时离线比较 |
 | `zrctl rollback [RELEASE]` | 改活动指针；不带参数时回到上一个 Release |
 | `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
 | `zrctl switch set/list/delete` | 运维开关，见下文 |
 | `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
 | `zrctl import` / `zrctl replay` | 配置转译与决策回放，见下文 |
+| `zrctl plugin push/inspect/run` | WebAssembly 方言插件，见下文 |
 | `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
 
 ## 开发
@@ -125,6 +126,46 @@ providers:
 - CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
 - 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
 - `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
+
+## 方言插件（WebAssembly）
+
+有些情况方言的声明式字段表达不了，比如非常规的请求签名、厂商自定义的响应信封、HTTP 200 里包着的错误码。这些可以交给 WebAssembly 插件处理，网关不需要重新构建：
+
+```bash
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o envelope.wasm ./examples/plugins/envelope
+zrctl plugin inspect envelope.wasm                 # 本地加载，列出导出的钩子
+echo '{"url":"https://x","headers":{},"body":"{}","credential":"k","time":"2026-01-01T00:00:00Z"}' \
+  | zrctl plugin run envelope.wasm sign            # 按网关的方式调用一个钩子
+zrctl plugin push envelope.wasm                    # 存进 etcd（按内容哈希分块），打印 sha256
+```
+
+```yaml
+plugins:
+  envelope: {sha256: 6372d0…a534, timeout_ms: 200, memory_mib: 32}   # 或加 url: https://… / file://…
+dialects:
+  vendor-x: {extends: openai, auth: {type: none}, plugin: envelope}
+```
+
+- **钩子**：插件可以导出四个钩子，均为可选：
+  - `transform_request`：改写请求的 URL、头和请求体；
+  - `sign`：拿到凭据，给请求签名；
+  - `transform_response`：改写缓冲响应，流式响应逐个事件调用；
+  - `classify_error`：把响应映射为 outcome，HTTP 200 的响应也会经过它。
+  - ABI 见 `internal/plugin` 的包文档，示例见 `examples/plugins/envelope`。
+- **沙箱**：
+  - 运行时是纯 Go 的 wazero，只提供 WASI preview 1。
+  - 不挂载文件系统，也没有环境变量；WASI 本身不提供网络。
+  - 内存按 `memory_mib` 封顶，每次调用受 `timeout_ms` 限制，超时直接终止实例。
+- **失败语义**：
+  - 请求侧钩子出错，或超时，表示请求还没有发出：记为 `skipped`，然后兜底到下一个目标。
+  - `transform_response` 出错记为 `invalid_output`。
+  - `classify_error` 出错时退回方言的错误规则。
+- **加载**：
+  - Release 生效前，必须加载完它引用的所有插件，并通过哈希校验；有一个失败，这个 Release 就会被拒绝，网关继续使用当前配置。
+  - `zrctl publish` 会检查插件是否已经推送。
+  - 拉取过的插件按哈希缓存在 `--plugin-cache`（默认是 `--lkg` 所在目录下的 `plugins/`）。etcd 不可用时，网关仍能从 LKG 冷启动。
+- **指标**：`zevroute_plugin_calls_total{plugin, hook, result}`、`zevroute_plugin_duration_seconds`。
+- **模块选择**：Go 编出的插件约 5 MB，启动也较慢。热路径建议用 TinyGo 或 Rust。
 
 ## 共享状态、自适应份额、时段与灰度
 
@@ -425,7 +466,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色） | 上架时拉取上游模型列表；影子流量对比；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式 | 上架时拉取上游模型列表；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的服务账号鉴权与 `generic_json` 协议族；大媒体流式上传 |
 
 ## 许可
 

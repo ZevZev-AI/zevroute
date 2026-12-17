@@ -107,6 +107,9 @@ type Metrics struct {
 	// Preprocess counts preprocessing runs by backend and result.
 	Preprocess    *prometheus.CounterVec
 	PreprocessDur *prometheus.HistogramVec
+	// PluginCalls counts WebAssembly plugin hook calls.
+	PluginCalls *prometheus.CounterVec
+	PluginDur   *prometheus.HistogramVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -146,10 +149,14 @@ func NewMetrics() *Metrics {
 		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
 			Help: "preprocessing runs: ok, failed, or the overflow condition that ended them"}, []string{"pipeline", "backend", "result"}),
 		PreprocessDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_preprocess_duration_seconds", Buckets: durBuckets}, []string{"pipeline", "backend"}),
+		PluginCalls: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_plugin_calls_total",
+			Help: "WebAssembly plugin hook calls by result (ok, error)"}, []string{"plugin", "hook", "result"}),
+		PluginDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_plugin_duration_seconds",
+			Buckets: []float64{.0001, .0005, .001, .005, .01, .05, .1, .5, 1}}, []string{"plugin", "hook"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur)
 	return m
 }
 

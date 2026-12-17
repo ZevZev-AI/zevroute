@@ -59,6 +59,8 @@ func Main() {
 		err = importCmd(os.Args[2:])
 	case "replay":
 		err = replayCmd(os.Args[2:])
+	case "plugin":
+		err = pluginCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -93,6 +95,9 @@ func usage() {
   zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]
   zrctl import --from NAME --input FILE [--out release.yaml] [--report import-report.md] [--opt k=v ...] [--allow-unsupported] | --list
   zrctl replay --config FILE --log FILE [--from NAME] [--min-rate 1.0] [--report mismatches.jsonl]
+  zrctl plugin push FILE.wasm [--name N]            store a WebAssembly plugin in etcd, print its sha256
+  zrctl plugin inspect FILE.wasm [--memory-mib N]   load locally, list exported hooks
+  zrctl plugin run FILE.wasm HOOK < input.json      call one hook locally
   zrctl secrets init --etcd ENDPOINTS --out KEYFILE [--if-missing]
   zrctl secrets put ID --etcd ENDPOINTS [--from-env VAR] < value
   zrctl secrets list --etcd ENDPOINTS [--json]

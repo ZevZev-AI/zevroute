@@ -56,8 +56,11 @@ type Loader struct {
 	LKGPath   string
 	Bootstrap string
 	OnLoad    func(*config.Snapshot)
-	OnReject  func(release string, err error)
-	Log       *slog.Logger
+	// Prepare readies runtime resources a snapshot needs (plugins) before
+	// it is activated; an error rejects the snapshot.
+	Prepare  func(context.Context, *config.Snapshot) error
+	OnReject func(release string, err error)
+	Log      *slog.Logger
 
 	current atomic.Pointer[config.Snapshot]
 }
@@ -84,7 +87,7 @@ func (l *Loader) Start(ctx context.Context) error {
 		l.Log.Warn("etcd load failed, trying last-known-good", "error", err)
 	}
 	if l.LKGPath != "" {
-		if err := l.loadLKG(); err == nil {
+		if err := l.loadLKG(ctx); err == nil {
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			l.Log.Warn("last-known-good unusable", "error", err)
@@ -96,6 +99,9 @@ func (l *Loader) Start(ctx context.Context) error {
 			return fmt.Errorf("read bootstrap: %w", err)
 		}
 		snap, err := config.Load(data, "bootstrap", 0, "bootstrap")
+		if err == nil {
+			err = l.prepare(ctx, snap)
+		}
 		if err != nil {
 			return fmt.Errorf("bootstrap: %w", err)
 		}
@@ -132,6 +138,9 @@ func (l *Loader) applyActive(ctx context.Context, val []byte, rev int64) error {
 		return fmt.Errorf("release %q not found", a.Release)
 	}
 	snap, err := config.Load(doc, a.Release, rev, "etcd")
+	if err == nil {
+		err = l.prepare(ctx, snap)
+	}
 	if err != nil {
 		if l.OnReject != nil {
 			l.OnReject(a.Release, err)
@@ -170,7 +179,16 @@ func (l *Loader) writeLKG(snap *config.Snapshot) error {
 	return os.Rename(tmp, l.LKGPath)
 }
 
-func (l *Loader) loadLKG() error {
+func (l *Loader) prepare(ctx context.Context, snap *config.Snapshot) error {
+	if l.Prepare == nil || len(snap.Plugins) == 0 {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return l.Prepare(pctx, snap)
+}
+
+func (l *Loader) loadLKG(ctx context.Context) error {
 	data, err := os.ReadFile(l.LKGPath)
 	if err != nil {
 		return err
@@ -180,6 +198,9 @@ func (l *Loader) loadLKG() error {
 		return err
 	}
 	snap, err := config.Load(f.Document, f.Release, f.Revision, "lkg")
+	if err == nil {
+		err = l.prepare(ctx, snap)
+	}
 	if err != nil {
 		return err
 	}

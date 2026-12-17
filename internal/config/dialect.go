@@ -39,6 +39,7 @@ type CDialect struct {
 	Errors      []CErrorRule
 	Models      *ModelsEndpoint
 	ModelsList  mapping.Path
+	Plugin      *CPlugin
 }
 
 // CErrorRule is a compiled dialect error rule.
@@ -82,6 +83,7 @@ type dialectResolver struct {
 	release  map[string]Dialect
 	compiled map[string]*CDialect
 	visiting map[string]bool
+	plugins  map[string]*CPlugin
 }
 
 func (r *dialectResolver) spec(name string) (Dialect, bool, bool) {
@@ -164,6 +166,9 @@ func mergeDialect(p, c Dialect) Dialect {
 	if c.ModelsEndpoint != nil {
 		out.ModelsEndpoint = c.ModelsEndpoint
 	}
+	if c.Plugin != "" {
+		out.Plugin = c.Plugin
+	}
 	return out
 }
 
@@ -196,6 +201,11 @@ func (r *dialectResolver) get(name string) *CDialect {
 	d := compileDialect(r.e, where, name, spec)
 	if d != nil {
 		d.Builtin = builtin
+		if spec.Plugin != "" {
+			if d.Plugin = r.plugins[spec.Plugin]; d.Plugin == nil {
+				r.e.add("%s: unknown plugin %q", where, spec.Plugin)
+			}
+		}
 	}
 	r.compiled[name] = d
 	return d
