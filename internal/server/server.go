@@ -215,13 +215,13 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	end := s.Now()
 	layer := executor.LayerName(out.Layer)
 	trace := telemetry.Trace{
-		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Caller: caller, Release: snap.Release,
+		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Caller: caller, Release: snap.Release,
 		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream,
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: out.Attempts,
 	}
 	s.Traces.Add(trace)
-	s.Metrics.Requests.WithLabelValues(sceneName, result, layer).Inc()
+	s.Metrics.Requests.WithLabelValues(sceneName, plan.Variant, result, layer).Inc()
 	s.Metrics.RequestDur.WithLabelValues(sceneName, result).Observe(end.Sub(start).Seconds())
 	s.Log.Info("request", "trace", trace)
 }

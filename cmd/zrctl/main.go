@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,7 +83,33 @@ func plan(args []string) error {
 	native := fs.String("native", "", "native params k=v,...")
 	reqID := fs.String("request-id", "simulated-request", "request id (bucketing)")
 	routeKey := fs.String("route-key", "", "route key")
+	at := fs.String("at", "", "simulate this time (RFC 3339) for schedules")
+	factors := fs.String("factor", "", "simulate adaptive share factors: target=0.1,...")
+	open := fs.String("open", "", "simulate open breakers: target,...")
 	_ = fs.Parse(args)
+	now := time.Now()
+	if *at != "" {
+		t, err := time.Parse(time.RFC3339, *at)
+		if err != nil {
+			return fmt.Errorf("--at: %w", err)
+		}
+		now = t
+	}
+	h := simHealth{open: map[string]bool{}, factor: map[string]float64{}}
+	for _, name := range strings.Split(*open, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			h.open[name] = true
+		}
+	}
+	for _, kv := range strings.Split(*factors, ",") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || f < 0 || f > 1 {
+				return fmt.Errorf("--factor %s: want a number in [0, 1]", kv)
+			}
+			h.factor[k] = f
+		}
+	}
 	snap, _, err := load(*path)
 	if err != nil {
 		return err
@@ -105,8 +132,8 @@ func plan(args []string) error {
 			f.Native[k] = v
 		}
 	}
-	p := planner.Build(sc, f, nil, time.Now())
-	fmt.Printf("scene %s  rule=%q  budget=%s  priority=%s  replay=%s\n", sc.Name, p.Rule, p.Budget, p.Priority, p.Replay)
+	p := planner.Build(sc, f, h, now)
+	fmt.Printf("scene %s  rule=%q  variant=%q  schedules=%v  budget=%s  priority=%s  replay=%s\n", sc.Name, p.Rule, p.Variant, p.Schedules, p.Budget, p.Priority, p.Replay)
 	for _, st := range p.Stages {
 		fmt.Printf("  stage %-14s pick=%-8s guarantee=%s attempt_timeout=%s\n", st.Stage.Spec.Name, st.Stage.Pick, st.Stage.Guarantee, st.Stage.AttemptTimeout)
 		if st.SkipAll {
@@ -170,4 +197,19 @@ func publish(args []string) error {
 	}
 	fmt.Printf("published %s at revision %d\n", *release, res.Header.Revision)
 	return nil
+}
+
+// simHealth lets plan simulate breaker states.
+type simHealth struct {
+	open   map[string]bool
+	factor map[string]float64
+}
+
+func (h simHealth) Allowed(t *config.CTarget, _ time.Time) bool { return !h.open[t.Name] }
+
+func (h simHealth) Factor(t *config.CTarget, _ time.Time) float64 {
+	if f, ok := h.factor[t.Name]; ok {
+		return f
+	}
+	return 1
 }

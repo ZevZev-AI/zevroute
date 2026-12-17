@@ -92,6 +92,11 @@ func (h HealthView) Allowed(t *config.CTarget, now time.Time) bool {
 	return h.Breakers.Get(t.Name, t.Provider.Breaker).Allowed(now)
 }
 
+// Factor implements planner.Health.
+func (h HealthView) Factor(t *config.CTarget, now time.Time) float64 {
+	return h.Breakers.Get(t.Name, t.Provider.Breaker).Factor(now)
+}
+
 // Execute runs the plan. On success the response has already been written
 // and Output.Committed is true.
 func (e *Executor) Execute(ctx context.Context, in Input, w http.ResponseWriter) Output {
@@ -306,7 +311,11 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	defer releaseSlot()
 	releaseQuota := func() {}
 	if q := t.Provider.Spec.Limits.WindowQuota; q != nil {
-		rel, ok, err := r.e.State.ReserveWindow("provider:"+t.Provider.Name, q.Requests, time.Duration(q.WindowMS)*time.Millisecond, now)
+		qkey := "provider:" + t.Provider.Name
+		if q.Scope == "provider_scene" {
+			qkey += ":scene:" + r.scene
+		}
+		rel, ok, err := r.e.State.ReserveWindow(qkey, q.Requests, time.Duration(q.WindowMS)*time.Millisecond, now)
 		if err != nil || !ok {
 			permit.Done(now, outcome.Skipped)
 			reason := "quota_exhausted"
@@ -346,6 +355,9 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 			}
 			h.Set("X-ZR-Fallback", fallback)
 			h.Set("X-ZR-Release", r.in.Snapshot.Release)
+			if v := r.in.Plan.Variant; v != "" {
+				h.Set("X-ZR-Variant", v)
+			}
 		},
 	}, r.w)
 	end := r.e.Now()

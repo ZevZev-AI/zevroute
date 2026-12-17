@@ -8,11 +8,11 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M1a（数据面核心）**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M1（数据面核心）**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
-需要 Docker。启动 etcd + ZevRoute + 可编程故障上游 + Prometheus：
+需要 Docker。启动 etcd + Redis + ZevRoute + 可编程故障上游 + Prometheus：
 
 ```sh
 cd deploy/compose
@@ -56,7 +56,7 @@ docker compose run --rm publish --release r-demo-2 --note "my change"
 |---|---|
 | `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
-| `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除 |
+| `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
 | `zrctl publish --etcd URL --config FILE --release ID` | 以 CAS 方式发布不可变 Release 并切换活动指针 |
 
 ## 开发
@@ -66,7 +66,7 @@ go test -race ./...
 go run ./cmd/zrctl validate --config examples/config.yaml
 ```
 
-端到端测试（`internal/server/e2e_test.go`）用可编程的模拟上游（`test/mockupstream`）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底。
+端到端测试（`internal/server/e2e*_test.go`）用可编程的模拟上游（`test/mockupstream`，支持三种协议）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底、跨协议兜底、多实例共享配额、variants 与 spillover。共享状态测试使用内嵌的 miniredis，不需要外部 Redis。
 
 ## 上游协议
 
@@ -82,11 +82,41 @@ Provider 的 `dialect` 决定网关如何与上游通信：
 
 某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选，不会直接报错。
 
+## 共享状态、自适应份额、时段与灰度
+
+**共享状态**：`zevroute serve --redis redis://host:6379/0`（或 `--redis env://VAR`）启用 Redis。不加时所有状态都在进程内。
+
+- 窗口配额（`limits.window_quota`）在所有副本间共享，`scope: provider_scene` 让每个场景在该渠道有独立额度。Redis 不可用时配额**拒绝使用**（`skipped:quota_unavailable`），请求走同层其他候选，宁可少用也不超用。
+- 并发上限仍按实例计算。
+- 熔断器设置 `breaker: {state: shared}` 后，全集群共用一个熔断状态和恢复份额，半开探针全集群只放行一个请求。本地熔断仍然保留，用于快速熔断。Redis 不可用时共享熔断**保持最后一次读到的状态**（从未读到则视为健康），并计入 `zevroute_state_store_errors_total`。
+
+**自适应份额**：熔断恢复后不再直接放开全部流量，而是按 `ramp_steps`（默认 5% → 10% → 25% → 50% → 100%）逐级放量。每一级至少持续 60 秒、积累 20 个样本，且失败率低于 25% 才进入下一级；某一级失败率达到 `open_ratio` 就重新熔断，冷却时间翻倍。候选设置 `adaptive: true` 后，它的权重会乘以当前份额，让出的份额交给 `spillover` 指定的目标（未指定则按比例分给同层其他候选）。熔断打开时，它的全部份额也会交给 `spillover`，请求留在本层，不再降级到下一层。`pick: lane` 车道同样适用，并保持粘性：份额变大时，原本留在车道里的请求不会被移出。
+
+```yaml
+candidates:
+  - {target: flash@relay, weight: 70, adaptive: true, spillover: flash@official}
+  - {target: flash@official, weight: 30}
+```
+
+**时段权重（schedules）**：在指定时区的忙时窗口内覆盖某一层的候选权重。窗口可以跨午夜，跨午夜的窗口算作开始那一天。
+
+```yaml
+schedules:
+  - {name: cn-evening, tz: Asia/Shanghai, busy: "19:00-01:00", days: [fri, sat], stage: discount, weights: {flash@relay: 30, flash@official: 70}}
+```
+
+**灰度 / A/B（variants）**：把场景默认链上固定比例的请求（按 `routing_key` 稳定分桶，精度 0.01%）切到另一条链。命中规则并换了链的请求不参与切分。响应头 `X-ZR-Variant`、trace 和 `zevroute_requests_total{variant}` 都会标出所属 variant。
+
+```yaml
+variants:
+  - {name: self-hosted-trial, percent: 5, chain_ref: post-analysis-self-hosted}
+```
+
 ## 实现状态
 
-| 已完成（M1a） | 下一步 |
+| 已完成（M1） | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；进程内配额与并发；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M1b**（进行中）：共享状态（Redis：配额、共享熔断）、schedules、variants、自适应份额 ramp。**M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
 
 ## 许可
 

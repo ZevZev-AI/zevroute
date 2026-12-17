@@ -1,6 +1,7 @@
-// Package state holds counters that bound traffic: window quotas and
-// concurrency. M1 ships the process-local implementation; a shared Redis
-// implementation behind the same interface follows in M1b.
+// Package state holds counters that bound traffic (window quotas and
+// concurrency) and the shared breaker state. Local is the process-local
+// implementation for single instances and tests; Redis shares window quotas
+// and breakers across replicas.
 package state
 
 import (

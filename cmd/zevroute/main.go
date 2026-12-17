@@ -2,6 +2,8 @@
 package main
 
 import (
+	_ "time/tzdata" // schedules name IANA zones; distroless images have no zoneinfo
+
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -105,6 +107,8 @@ func serve(args []string) error {
 	callersPath := fs.String("callers", "", "callers file (required)")
 	maxInflight := fs.Int("max-inflight", 512, "instance concurrency limit")
 	drainTimeout := fs.Duration("drain-timeout", 5*time.Minute, "time allowed for accepted requests on shutdown")
+	redisURL := fs.String("redis", "", "shared StateStore: redis:// or rediss:// URL, or env://VAR holding it (empty: process-local state)")
+	redisPrefix := fs.String("redis-prefix", "zevroute:", "key prefix in the shared StateStore")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -117,11 +121,47 @@ func serve(args []string) error {
 	}
 
 	metrics := telemetry.NewMetrics()
+	breakers := breaker.NewRegistry()
+	var stateStore state.Store = state.NewLocal()
+	if *redisURL != "" {
+		url := *redisURL
+		if name, ok := strings.CutPrefix(url, "env://"); ok {
+			url = os.Getenv(name)
+			if url == "" {
+				return fmt.Errorf("--redis: %s is empty", name)
+			}
+		}
+		rs, err := state.OpenRedis(url, state.RedisOptions{Prefix: *redisPrefix})
+		if err != nil {
+			return fmt.Errorf("--redis: %w", err)
+		}
+		defer rs.Close()
+		onErr := func(op string, err error) {
+			metrics.StateErrors.WithLabelValues(op).Inc()
+		}
+		rs.OnError = onErr
+		pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := rs.Ping(pctx); err != nil {
+			// Not fatal: quotas fail closed and shared breakers fail open
+			// until the store is reachable.
+			log.Warn("shared state store unreachable at startup", "error", err)
+		}
+		cancel()
+		breakers.UseShared(rs, breaker.SharedOptions{OnError: onErr})
+		stateStore = rs
+	}
 	loader := &store.Loader{
 		Prefix: *etcdPrefix, LKGPath: *lkgPath, Bootstrap: *bootstrap, Log: log,
 		OnLoad: func(s *config.Snapshot) {
 			metrics.ReleaseInfo.Reset()
 			metrics.ReleaseInfo.WithLabelValues(s.Release, s.Source).Set(1)
+			if *redisURL == "" {
+				for name, p := range s.Providers {
+					if p.Breaker.State == "shared" {
+						log.Warn("breaker state: shared needs --redis; using a local breaker", "provider", name)
+					}
+				}
+			}
 		},
 		OnReject: func(string, error) { metrics.ConfigRejects.Inc() },
 	}
@@ -155,8 +195,8 @@ func serve(args []string) error {
 		Snapshot:  loader.Current,
 		Admission: adm,
 		Executor: &executor.Executor{
-			Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: credential.NewPools(),
-			State: state.NewLocal(), Metrics: metrics, Now: time.Now,
+			Client: dialect.NewClient(), Breakers: breakers, Keys: credential.NewPools(),
+			State: stateStore, Metrics: metrics, Now: time.Now,
 		},
 		Metrics: metrics,
 		Traces:  telemetry.NewRing(10000),

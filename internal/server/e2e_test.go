@@ -37,6 +37,7 @@ providers:
   pc: {dialect: openai, base_url: "{{MOCK}}/v1", fault_domain: dc}
   pq: {dialect: openai, base_url: "{{MOCK}}/v1", submit_semantics: billed_once}
   pd: {dialect: openai, base_url: "{{DEAD}}/v1", breaker: {fast_trip_count: 1, cooldown_ms: 60000}}
+  pqs: {dialect: openai, base_url: "{{MOCK}}/v1", limits: {window_quota: {requests: 3, window_ms: 3600000, scope: provider_scene}}}
   pan: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_AN"}]}
   pgm: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_T_GM"}]}
 targets:
@@ -47,6 +48,7 @@ targets:
   q:  {provider: pq, model: m-q}
   d:  {provider: pd, model: m-d}
   v:  {provider: pb, model: m-v, capabilities: {modalities: [image, video]}}
+  qs: {provider: pqs, model: m-qs}
   an: {provider: pan, model: claude-x, capabilities: {json: true, tools: true, modalities: [image, audio, file]}, native: {thinking_budget: []}}
   gm: {provider: pgm, model: gem-x, capabilities: {json: true, tools: true, modalities: [image, audio, video, file]}, native: {thinking_budget: [], media_resolution: []}}
 chains:
@@ -106,6 +108,25 @@ scenes:
     on_content_filter: next
     chain:
       - {name: s1, pick: ordered, candidates: [{target: a}, {target: b}]}
+  shared-quota:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: qs}]}
+      - {name: s2, candidates: [{target: c}]}
+  shared-quota-2:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: qs}]}
+  canary:
+    budget_ms: 3000
+    variants: [{name: to-b, percent: 100, chain_ref: only-b}]
+    chain:
+      - {name: s1, candidates: [{target: a}]}
+  adaptive:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: d, adaptive: true, spillover: c}]}
+      - {name: s2, candidates: [{target: b}]}
   xproto:
     budget_ms: 3000
     chain:
@@ -120,6 +141,7 @@ scenes:
 type harness struct {
 	t    *testing.T
 	mock *mockupstream.Server
+	ms   *httptest.Server
 	url  string
 	exec *executor.Executor
 	ring *telemetry.Ring
@@ -127,13 +149,22 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil, nil, state.NewLocal())
+}
+
+// newHarnessWith builds a gateway; mock and dead are shared when given so
+// several gateways can front the same upstreams.
+func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store) *harness {
+	t.Helper()
 	t.Setenv("ZR_T_A1", "secret-key-one")
 	t.Setenv("ZR_T_A2", "secret-key-two")
 	t.Setenv("ZR_T_AN", "anthropic-key")
 	t.Setenv("ZR_T_GM", "gemini-key")
-	mock := mockupstream.New()
-	ms := httptest.NewServer(mock.Handler())
-	t.Cleanup(ms.Close)
+	if mock == nil {
+		mock = mockupstream.New()
+		ms = httptest.NewServer(mock.Handler())
+		t.Cleanup(ms.Close)
+	}
 	dead, _ := net.Listen("tcp", "127.0.0.1:0")
 	deadURL := "http://" + dead.Addr().String()
 	dead.Close()
@@ -147,7 +178,7 @@ func newHarness(t *testing.T) *harness {
 	keys.SetRand(func(int) int { return 0 }) // always the first available key
 	exec := &executor.Executor{
 		Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: keys,
-		State: state.NewLocal(), Metrics: telemetry.NewMetrics(), Now: time.Now,
+		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
 	ring := telemetry.NewRing(100)
 	srv := &server.Server{
@@ -162,7 +193,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	gw := httptest.NewServer(srv.Handler())
 	t.Cleanup(gw.Close)
-	return &harness{t: t, mock: mock, url: gw.URL, exec: exec, ring: ring}
+	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring}
 }
 
 type reply struct {
