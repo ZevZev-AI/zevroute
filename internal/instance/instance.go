@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/kv"
@@ -119,4 +120,16 @@ func List(ctx context.Context, store kv.Store, prefix string) ([]Info, error) {
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out, nil
+}
+
+// AdminURL turns an instance's advertised admin address into a URL.
+func AdminURL(i Info) string {
+	a := i.Admin
+	if strings.HasPrefix(a, ":") {
+		a = "127.0.0.1" + a
+	}
+	if !strings.Contains(a, "://") {
+		a = "http://" + a
+	}
+	return a
 }

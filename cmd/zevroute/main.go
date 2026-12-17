@@ -51,6 +51,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "zevroute:", err)
 			os.Exit(1)
 		}
+	case "console":
+		if err := consoleCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "zevroute:", err)
+			os.Exit(1)
+		}
 	case "version":
 		fmt.Println(version)
 	default:
@@ -59,7 +64,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute version")
+	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute console [flags] | zevroute version")
 	os.Exit(2)
 }
 

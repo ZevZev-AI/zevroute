@@ -3,11 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -249,21 +248,10 @@ func pickInstance(f *ctl) (string, error) {
 	}
 	for _, i := range st.Instances {
 		if i.Release == st.Active.Release && i.Admin != "" {
-			return adminURL(i), nil
+			return instance.AdminURL(i), nil
 		}
 	}
 	return "", errors.New("no live instance on the active release; pass --via http://ADMIN_ADDR")
-}
-
-func adminURL(i instance.Info) string {
-	a := i.Admin
-	if strings.HasPrefix(a, ":") {
-		a = "127.0.0.1" + a
-	}
-	if !strings.Contains(a, "://") {
-		a = "http://" + a
-	}
-	return a
 }
 
 func providerTest(args []string) error {
@@ -290,20 +278,9 @@ func providerTest(args []string) error {
 			return err
 		}
 	}
-	body, _ := json.Marshal(map[string]any{"provider": pos[0], "targets": splitList(*targets), "items": *items, "samples": *samples})
 	fmt.Fprintf(os.Stderr, "probing %s via %s (this makes real upstream calls)\n", pos[0], base)
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Post(strings.TrimRight(base, "/")+"/admin/probe", "application/json", bytes.NewReader(body))
+	reports, err := probe.Remote(context.Background(), base, pos[0], splitList(*targets), *items, *samples)
 	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("probe: %s: %s", resp.Status, strings.TrimSpace(string(data)))
-	}
-	var reports []probe.Report
-	if err := json.Unmarshal(data, &reports); err != nil {
 		return err
 	}
 	for _, r := range reports {
@@ -340,9 +317,6 @@ func providerTest(args []string) error {
 	return nil
 }
 
-// blocking items prevent promotion; capability items are dropped instead.
-var blocking = map[probe.Item]bool{probe.Auth: true, probe.Chat: true, probe.Invalid: true}
-
 func providerPromote(args []string) error {
 	f := newCtl("provider promote")
 	to := f.fs.String("to", config.StatusEnabled, "canary or enabled (shadow is accepted but receives no traffic yet)")
@@ -358,36 +332,15 @@ func providerPromote(args []string) error {
 		return errors.New("usage: zrctl provider promote NAME --to canary|enabled")
 	}
 	name := pos[0]
-	if *to != config.StatusCanary && *to != config.StatusEnabled && *to != config.StatusShadow {
-		return errors.New("--to must be shadow, canary or enabled")
-	}
 	reports, err := probe.Latest(f.ctx, f.kv, *f.prefix, name)
 	if err != nil {
 		return err
 	}
 	var notes []string
 	d, err := f.manager().Derive(f.ctx, func(doc *config.Document) error {
-		targets := release.ProviderTargets(doc, name)
-		if !*force {
-			var problems []string
-			for _, t := range targets {
-				r, ok := reports[t]
-				if !ok {
-					problems = append(problems, t+": never probed")
-					continue
-				}
-				for _, it := range r.Failed() {
-					if blocking[it] {
-						problems = append(problems, fmt.Sprintf("%s: %s failed", t, it))
-					}
-				}
-			}
-			if len(problems) > 0 {
-				return fmt.Errorf("not promoting %s (run zrctl provider test, or --force):\n  %s", name, strings.Join(problems, "\n  "))
-			}
-		}
-		notes = release.ApplyProbe(doc, name, reports)
-		return release.SetProviderStatus(doc, name, *to)
+		var err error
+		notes, err = release.Promote(doc, name, *to, reports, *force)
+		return err
 	})
 	if err != nil {
 		return err
@@ -395,7 +348,7 @@ func providerPromote(args []string) error {
 	for _, n := range notes {
 		fmt.Println("note:", n)
 	}
-	return publishDraft(f, d, "promote", name, *note, *dryRun)
+	return publishDraft(f, d, "promote", name, release.PromoteNote(*note, *force), *dryRun)
 }
 
 func providerSetStatus(args []string, status string) error {

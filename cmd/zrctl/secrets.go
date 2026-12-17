@@ -53,12 +53,21 @@ func secretsKeygen(args []string, rotate bool) error {
 	}
 	f := newCtl("secrets " + name)
 	out := f.fs.String("out", "", "file to write the new private key to (must not exist)")
+	ifMissing := new(bool)
+	if !rotate {
+		ifMissing = f.fs.Bool("if-missing", false, "succeed without change when the store is already initialized and --out holds its active key (for repeatable bootstrap)")
+	}
 	if _, err := f.parse(args); err != nil {
 		return err
 	}
 	defer f.close()
 	if *out == "" {
 		return errors.New("--out is required")
+	}
+	if *ifMissing {
+		if done, err := alreadyInitialized(f, *out); err != nil || done {
+			return err
+		}
 	}
 	now := time.Now()
 	kp, err := secrets.GenerateKeyPair(now)
@@ -286,4 +295,41 @@ func secretsReseal(args []string) error {
 		return fmt.Errorf("could not open %d secrets with the given keys: %s", len(failed), strings.Join(failed, ", "))
 	}
 	return nil
+}
+
+// alreadyInitialized makes init repeatable. It returns true when the store's
+// active key is the one in file, and initializes an empty store with an
+// existing file's key. A store initialized with some other key is an error:
+// the caller would otherwise run gateways that cannot open any secret.
+func alreadyInitialized(f *ctl, file string) (bool, error) {
+	pub, err := secrets.ActivePublic(f.ctx, f.kv, *f.prefix)
+	initialized := !errors.Is(err, secrets.ErrNotInitialized)
+	if err != nil && initialized {
+		return false, err
+	}
+	data, rerr := os.ReadFile(file)
+	if !initialized && errors.Is(rerr, os.ErrNotExist) {
+		return false, nil // fresh start: generate a key
+	}
+	if rerr != nil {
+		return false, rerr
+	}
+	kps, err := secrets.ParsePEM(data)
+	if err != nil {
+		return false, err
+	}
+	if !initialized {
+		if err := secrets.Init(f.ctx, f.kv, *f.prefix, kps[0], time.Now()); err != nil {
+			return false, err
+		}
+		fmt.Printf("active key %s registered from %s\n", kps[0].KID, file)
+		return true, nil
+	}
+	for _, kp := range kps {
+		if kp.KID == pub.KID {
+			fmt.Printf("secret store already initialized with key %s (%s)\n", pub.KID, file)
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("secret store already initialized with key %s, which %s does not hold", pub.KID, file)
 }

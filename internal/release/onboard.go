@@ -254,3 +254,49 @@ func RemoveProvider(doc *config.Document, provider string) ([]string, error) {
 	delete(doc.Providers, provider)
 	return secretIDs, nil
 }
+
+// PromoteNote marks a forced promotion in the release note, so the audit log
+// shows that the probe gate was overridden.
+func PromoteNote(note string, force bool) string {
+	if !force {
+		return note
+	}
+	if note == "" {
+		return "forced past probe gate"
+	}
+	return "forced past probe gate: " + note
+}
+
+// blockingProbe items prevent promotion; capability items are dropped.
+var blockingProbe = map[probe.Item]bool{probe.Auth: true, probe.Chat: true, probe.Invalid: true}
+
+// Promote moves a provider to status to. Unless force, every target needs a
+// probe report without blocking failures; failed capabilities are removed.
+func Promote(doc *config.Document, provider, to string, reports map[string]probe.Report, force bool) ([]string, error) {
+	if to != config.StatusCanary && to != config.StatusEnabled && to != config.StatusShadow {
+		return nil, errors.New("promote to shadow, canary or enabled")
+	}
+	if _, ok := doc.Providers[provider]; !ok {
+		return nil, fmt.Errorf("provider %s not found", provider)
+	}
+	if !force {
+		var problems []string
+		for _, t := range ProviderTargets(doc, provider) {
+			r, ok := reports[t]
+			if !ok {
+				problems = append(problems, t+": never probed")
+				continue
+			}
+			for _, it := range r.Failed() {
+				if blockingProbe[it] {
+					problems = append(problems, fmt.Sprintf("%s: %s failed", t, it))
+				}
+			}
+		}
+		if len(problems) > 0 {
+			return nil, fmt.Errorf("not promoting %s (probe it first, or force):\n  %s", provider, strings.Join(problems, "\n  "))
+		}
+	}
+	notes := ApplyProbe(doc, provider, reports)
+	return notes, SetProviderStatus(doc, provider, to)
+}

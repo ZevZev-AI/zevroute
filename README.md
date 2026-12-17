@@ -8,11 +8,11 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M1（数据面核心）**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M2（控制面与运维）**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
-需要 Docker。启动 etcd + Redis + ZevRoute + 可编程故障上游 + Prometheus：
+需要 Docker。启动 etcd + Redis + ZevRoute + Console + 可编程故障上游 + Prometheus：
 
 ```sh
 cd deploy/compose
@@ -50,11 +50,14 @@ curl -s 'localhost:9090/admin/traces?limit=1'                                   
 docker compose run --rm publish --release r-demo-2 --note "my change"
 ```
 
+Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin）或 `console-ops-change-me-0001`（operator）登录。compose 已初始化托管密钥库，可以直接在“渠道”页新建渠道（Base URL 填 `http://mockupstream:8000/v1`），然后探测、灰度、启用。
+
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
 | `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式 |
+| `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
 | `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；在线实例不支持该 `schema_version` |
@@ -63,7 +66,7 @@ docker compose run --rm publish --release r-demo-2 --note "my change"
 | `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
 | `zrctl switch set/list/delete` | 运维开关，见下文 |
 | `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
-| `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文 |
+| `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
 
 ## 开发
 
@@ -229,6 +232,34 @@ scenes:
 - **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。影子流量对比尚未实现。
 - **与其他规则一致**：资格、熔断、开关、故障域等规则对展开出来的候选同样生效。
 
+## Console
+
+`zevroute console` 是一个独立进程，只连 etcd，不在请求路径上。它与 `zrctl` 共用同一套发布、开关和审计逻辑，所以两边的操作效果一致，也都会进审计日志。
+
+```bash
+export ZR_CONSOLE_ADMIN=$(openssl rand -hex 24)
+cat > users.yaml <<'YAML'
+users:
+  - {name: ada, role: admin, token: env://ZR_CONSOLE_ADMIN}   # 也可以写 file:///path；不接受明文
+YAML
+zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users users.yaml
+# 非本机访问请加 --tls-cert / --tls-key，或放在 TLS 反向代理后面
+```
+
+| 页面 | 内容 |
+|---|---|
+| 渠道 | 渠道列表（状态、标签、Key 数、各 target 的能力与最近一次探测结果）。新建渠道：可预览 diff；Key 直接密封进密钥库，之后无法读出。另有探测（由在线网关执行）、灰度 / 启用、下架 |
+| 开关 | 当前生效的运维开关和剩余时间。新建或删除开关；开关不走发布流程 |
+| 发布 | 各实例加载的 Release 与收敛情况；Release 历史和 diff、回滚；以当前 Release 为底稿编辑 YAML，校验、预览 diff 后发布；审计日志 |
+
+**角色**：
+
+| 角色 | 权限 |
+|---|---|
+| `viewer` | 只读 |
+| `operator` | 新建渠道、探测、下架；开关（不能设 `ttl: none`） |
+| `admin` | 另外可以灰度 / 启用、强制越过探测闸门（审计备注里会标明）、编辑发布、回滚、永久开关 |
+
 ## 托管密钥（secret://）
 
 上游 Key 可以不放环境变量或文件，而是密封后存进 etcd，配置里写 `credentials: [{ref: "secret://relay-key"}]`。之后增删、换 Key 都不需要重新发布 Release，也不需要重启网关。
@@ -257,9 +288,9 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 ## 实现状态
 
-| 已完成（M1） | 下一步 |
+| 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**（进行中）：方言引擎、托管密钥库、运维开关与发布管理（diff / 回滚 / 收敛 / 审计）、零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）已完成；接下来是最小 Console。上架时拉取上游模型列表、影子流量放在后续；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件放在后续里程碑 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色） | 上架时拉取上游模型列表；影子流量对比；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件 |
 
 ## 许可
 
