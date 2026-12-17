@@ -1,12 +1,15 @@
-// Package mockupstream is a programmable OpenAI-compatible upstream for
-// fallback tests and demos: latency, status codes, Retry-After, broken
+// Package mockupstream is a programmable upstream for fallback tests and
+// demos. It speaks OpenAI Chat Completions, Anthropic Messages and Gemini
+// generateContent, and injects latency, status codes, Retry-After, broken
 // streams, invalid JSON and embedded errors, selected per upstream model.
 package mockupstream
 
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,8 @@ type Behavior struct {
 	ChunkDelayMS     int    `json:"chunk_delay_ms,omitempty"`
 	BreakAfterChunks int    `json:"break_after_chunks,omitempty"`
 	AbortBeforeBody  bool   `json:"abort_before_body,omitempty"`
+	// StreamRaw, when set, is written verbatim as the SSE stream body.
+	StreamRaw string `json:"stream_raw,omitempty"`
 	// KeyStatus overrides Status for a specific bearer token (key-level faults).
 	KeyStatus map[string]int `json:"key_status,omitempty"`
 }
@@ -34,11 +39,21 @@ type Server struct {
 	behaviors map[string]Behavior
 	calls     map[string]int
 	auths     map[string][]string
+	bodies    map[string][]byte
+	headers   map[string]http.Header
 }
+
+type protocol int
+
+const (
+	openai protocol = iota
+	anthropic
+	gemini
+)
 
 // New creates a mock with no behaviors (every model answers 200 "ok").
 func New() *Server {
-	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}}
+	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}}
 }
 
 // Set programs the behavior for model.
@@ -62,10 +77,43 @@ func (s *Server) Auths(model string) []string {
 	return append([]string(nil), s.auths[model]...)
 }
 
-// Handler serves /v1/chat/completions plus a small admin API.
+// LastBody returns the last request body model received.
+func (s *Server) LastBody(model string) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.bodies[model]...)
+}
+
+// LastHeader returns the last request headers model received.
+func (s *Server) LastHeader(model string) http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.headers[model].Clone()
+}
+
+// Handler serves the three protocol families plus a small admin API:
+//
+//	POST /v1/chat/completions                       OpenAI
+//	POST /v1/messages                               Anthropic
+//	POST /v1beta/models/{model}:generateContent     Gemini
+//	POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.chat)
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, openai, "") })
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
+	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
+		model, method, ok := strings.Cut(r.PathValue("call"), ":")
+		if !ok || (method != "generateContent" && method != "streamGenerateContent") {
+			http.NotFound(w, r)
+			return
+		}
+		if method == "streamGenerateContent" && r.URL.Query().Get("alt") != "sse" {
+			http.Error(w, "mock only streams with alt=sse", http.StatusBadRequest)
+			return
+		}
+		r.Header.Set("X-Mock-Stream", strconv.FormatBool(method == "streamGenerateContent"))
+		s.serve(w, r, gemini, model)
+	})
 	mux.HandleFunc("PUT /_mock/behaviors/{model}", func(w http.ResponseWriter, r *http.Request) {
 		var b Behavior
 		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
@@ -83,21 +131,38 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, pathModel string) {
+	raw, err := io.ReadAll(r.Body)
 	var body struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err != nil || json.Unmarshal(raw, &body) != nil {
 		http.Error(w, `{"error":{"message":"bad json"}}`, http.StatusBadRequest)
 		return
 	}
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	var token string
+	switch proto {
+	case openai:
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	case anthropic:
+		token = r.Header.Get("x-api-key")
+		if r.Header.Get("anthropic-version") == "" {
+			http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"anthropic-version header is required"}}`, http.StatusBadRequest)
+			return
+		}
+	case gemini:
+		token = r.Header.Get("x-goog-api-key")
+		body.Model = pathModel
+		body.Stream = r.Header.Get("X-Mock-Stream") == "true"
+	}
 	s.mu.Lock()
 	b := s.behaviors[body.Model]
 	s.calls[body.Model]++
 	n := s.calls[body.Model]
 	s.auths[body.Model] = append(s.auths[body.Model], token)
+	s.bodies[body.Model] = raw
+	s.headers[body.Model] = r.Header.Clone()
 	s.mu.Unlock()
 
 	if b.DelayMS > 0 {
@@ -135,7 +200,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		content = "ok from " + body.Model
 	}
 	if body.Stream {
-		s.stream(w, r, body.Model, content, b)
+		s.stream(w, r, proto, body.Model, content, b)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -144,13 +209,30 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text, _ := json.Marshal(content)
-	fmt.Fprintf(w, `{"id":"mock","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, body.Model, text)
+	switch proto {
+	case openai:
+		fmt.Fprintf(w, `{"id":"mock","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, body.Model, text)
+	case anthropic:
+		fmt.Fprintf(w, `{"id":"msg_mock","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":%s}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`, body.Model, text)
+	case gemini:
+		fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":%s}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"responseId":"gm_mock"}`, text)
+	}
 }
 
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, model, content string, b Behavior) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, proto protocol, model, content string, b Behavior) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
+	if b.StreamRaw != "" {
+		_, _ = io.WriteString(w, b.StreamRaw)
+		return
+	}
+	if proto == anthropic {
+		fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"model\":%q,\"usage\":{\"input_tokens\":10}}}\n\n", model)
+		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		fmt.Fprint(w, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+		_ = rc.Flush()
+	}
 	chunks := b.StreamChunks
 	if chunks == 0 {
 		chunks = 3
@@ -167,9 +249,27 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, model, content s
 			}
 		}
 		piece, _ := json.Marshal(fmt.Sprintf("%s[%d]", content, i))
-		fmt.Fprintf(w, "data: {\"id\":\"mock\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":%s}}]}\n\n", model, piece)
+		switch proto {
+		case openai:
+			fmt.Fprintf(w, "data: {\"id\":\"mock\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":%s}}]}\n\n", model, piece)
+		case anthropic:
+			fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%s}}\n\n", piece)
+		case gemini:
+			finish := ""
+			if i == chunks-1 {
+				finish = `,"finishReason":"STOP"`
+			}
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":%s}]}%s}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":%d}}\r\n\r\n", piece, finish, i+1)
+		}
 		_ = rc.Flush()
 	}
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	switch proto {
+	case openai:
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	case anthropic:
+		fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+		fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}
 	_ = rc.Flush()
 }
