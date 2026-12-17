@@ -1,0 +1,6 @@
+# Capabilities are starting points for onboarding; the conformance probe
+# corrects them per channel. Context sizes are in tokens.
+models:
+  - {name: gpt-4o, match: ["gpt-4o", "gpt-4o-20*"], modalities: [text, image], json: true, tools: true, context: 128000}
+  - {name: gpt-4o-mini, match: ["gpt-4o-mini", "gpt-4o-mini-20*"], modalities: [text, image], json: true, tools: true, context: 128000}
+  - {name: gpt-4.1, match: ["gpt-4.1", "gpt-4.1-20*", "gpt-4.1-mini*", "gpt-4.1-nano*"], modalities: [text, image], json: true, tools: true, context: 1047576}

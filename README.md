@@ -62,6 +62,7 @@ docker compose run --rm publish --release r-demo-2 --note "my change"
 | `zrctl rollback [RELEASE]` | 改活动指针；不带参数时回到上一个 Release |
 | `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
 | `zrctl switch set/list/delete` | 运维开关，见下文 |
+| `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
 | `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文 |
 
 ## 开发
@@ -187,6 +188,47 @@ zrctl switch list
 zrctl switch delete <id>
 ```
 
+## 渠道上架（零代码、零重启）
+
+新渠道从接入到承接流量，不改代码、不重启网关：
+
+```bash
+export ZEVROUTE_ETCD=http://127.0.0.1:2379
+# 1) 新建：Key 从 stdin 读入（每行一把），密封进托管密钥库；渠道默认 status: testing，不接流量
+printf '%s\n' "$KEY1" "$KEY2" | zrctl provider add acme --base-url https://api.acme.example/v1 \
+    --models gpt-4o-mini,acme-large --tags discount --weight 50 --keys-stdin
+#    非标准厂商可带自定义方言：--dialect-file vendor.yaml（自定义鉴权头、模型前缀、200 包裹错误等）
+# 2) 一致性探测：由在线网关执行（只有网关能解开密钥），结果存档
+zrctl provider test acme            # auth / chat / stream / json / invalid / latency，--items 可加 tools
+# 3) 晋级：探测未通过的能力（json / tools / stream）会自动从 capabilities 去掉；auth / chat / invalid 未通过时拒绝晋级
+zrctl provider promote acme --to canary
+zrctl provider promote acme --to enabled
+zrctl provider disable acme         # 下架；remove 在仍被场景显式引用时拒绝，并列出引用位置
+```
+
+**每一步都生成新 Release**：
+- 以当前活动 Release 为基础，打印 diff，再走与 `publish` 相同的校验 + CAS + 审计流程；加 `--dry-run` 只看 diff、不发布。
+- 新 target 的能力从内置模型能力库（`catalog/models`）预填；不认识的模型只声明文本能力。
+
+**选择器：新渠道自动入池**。Stage 可以用 `select` 代替（或配合）显式候选，在 Release 编译期展开：
+
+```yaml
+providers:
+  acme: {dialect: openai, base_url: "...", tags: [discount], weight: 50, priority: 0, status: canary}
+scenes:
+  chat:
+    chain:
+      - name: discount
+        select: {model: "gpt-4o-mini", tags: [discount]}   # status 默认 [enabled, canary]
+        weights: {acme-gpt-4o-mini: 20}                      # 可选：覆盖展开后候选的权重
+      - {name: official, candidates: [{target: official}]}
+```
+
+- **排序与权重**：先按 provider 的 `priority` 分组，高优先级组先尝试；同组内按 `weight` 分流。
+- **canary 份额**：canary 渠道在每个优先级组内的份额被 `defaults.canary_max_percent`（默认 5%）封顶。
+- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。影子流量对比尚未实现。
+- **与其他规则一致**：资格、熔断、开关、故障域等规则对展开出来的候选同样生效。
+
 ## 托管密钥（secret://）
 
 上游 Key 可以不放环境变量或文件，而是密封后存进 etcd，配置里写 `credentials: [{ref: "secret://relay-key"}]`。之后增删、换 Key 都不需要重新发布 Release，也不需要重启网关。
@@ -217,7 +259,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成（M1） | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**（进行中）：方言引擎、托管密钥库、运维开关与发布管理（diff / 回滚 / 收敛 / 审计）已完成；接下来是零代码渠道上架、最小 Console。方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件放在后续里程碑 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M2**（进行中）：方言引擎、托管密钥库、运维开关与发布管理（diff / 回滚 / 收敛 / 审计）、零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）已完成；接下来是最小 Console。上架时拉取上游模型列表、影子流量放在后续；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件放在后续里程碑 |
 
 ## 许可
 

@@ -45,6 +45,8 @@ func main() {
 		err = switchCmd(os.Args[2:])
 	case "audit":
 		err = auditCmd(os.Args[2:])
+	case "provider":
+		err = providerCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -70,6 +72,11 @@ func usage() {
   zrctl switch list [--json]
   zrctl switch delete ID [--note TEXT]
   zrctl audit [--limit 50] [--json]
+  zrctl provider add NAME --base-url URL --models m1,m2 [--dialect openai|--dialect-file F] [--keys-stdin|--keys-from-env V1,V2]
+                          [--tags a,b] [--priority N] [--weight N] [--fault-domain D] [--dialect-vars k=v] [--dry-run]
+  zrctl provider test NAME [--targets t1,t2] [--items auth,chat,stream,json,tools,invalid,latency] [--via ADMIN_URL]
+  zrctl provider promote NAME --to canary|enabled [--force] [--dry-run]
+  zrctl provider disable NAME | remove NAME [--delete-secrets] | list
   zrctl dialect list
   zrctl dialect render --config FILE --target NAME [--body FILE|-] [--stream] [--scene S] [--native k=v,...]
   zrctl secrets init --etcd ENDPOINTS --out KEYFILE

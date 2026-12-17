@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"sigs.k8s.io/yaml"
+
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/instance"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
@@ -261,5 +265,23 @@ func TestDiff(t *testing.T) {
 	}
 	if same, _ := Diff(a, a); len(same) != 0 {
 		t.Fatalf("self diff = %v", same)
+	}
+}
+
+func TestRoundTripHasNoDiff(t *testing.T) {
+	for _, path := range []string{"../../examples/config.yaml"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc config.Document
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := yaml.Marshal(doc)
+		changes, err := Diff(data, out)
+		if err != nil || len(changes) != 0 {
+			t.Fatalf("round trip changed %s: %+v %v", path, changes, err)
+		}
 	}
 }

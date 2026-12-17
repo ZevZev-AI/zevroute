@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,11 @@ type Behavior struct {
 	StreamRaw string `json:"stream_raw,omitempty"`
 	// KeyStatus overrides Status for a specific bearer token (key-level faults).
 	KeyStatus map[string]int `json:"key_status,omitempty"`
+	// Keys, when set, are the only accepted tokens; others get 401.
+	Keys []string `json:"keys,omitempty"`
+	// WrapErrors answers errors with HTTP 200 and an error object in the body,
+	// like some relays do.
+	WrapErrors bool `json:"wrap_errors,omitempty"`
 }
 
 // Server is the mock upstream.
@@ -150,8 +156,17 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, pathModel string) {
 	raw, err := io.ReadAll(r.Body)
 	var body struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
+		Model          string   `json:"model"`
+		Stream         bool     `json:"stream"`
+		Temperature    *float64 `json:"temperature"`
+		ResponseFormat *struct {
+			Type string `json:"type"`
+		} `json:"response_format"`
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
 	}
 	if err != nil || json.Unmarshal(raw, &body) != nil {
 		http.Error(w, `{"error":{"message":"bad json"}}`, http.StatusBadRequest)
@@ -202,6 +217,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	if b.FailFirst > 0 && n > b.FailFirst {
 		status = 0
 	}
+	errBody := ""
+	if len(b.Keys) > 0 && !slices.Contains(b.Keys, token) {
+		status, errBody = http.StatusUnauthorized, `{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`
+	} else if proto == openai && body.Temperature != nil && (*body.Temperature < 0 || *body.Temperature > 2) {
+		status, errBody = http.StatusBadRequest, `{"error":{"message":"temperature must be between 0 and 2","type":"invalid_request_error","param":"temperature"}}`
+	}
+	if status != 0 && status != http.StatusOK && b.WrapErrors {
+		w.Header().Set("Content-Type", "application/json")
+		msg := errBody
+		if msg == "" {
+			msg = fmt.Sprintf(`{"error":{"message":"upstream status %d","code":%d}}`, status, status)
+		}
+		_, _ = w.Write([]byte(msg))
+		return
+	}
 	if status != 0 && status != http.StatusOK {
 		if b.RetryAfter != "" {
 			w.Header().Set("Retry-After", b.RetryAfter)
@@ -212,6 +242,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		if b.ErrorBody != "" {
 			msg = b.ErrorBody
 		}
+		if errBody != "" {
+			msg = errBody
+		}
 		if msg == "" {
 			msg = fmt.Sprintf(`{"error":{"message":"mock status %d"}}`, status)
 		}
@@ -221,6 +254,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	content := b.Content
 	if content == "" {
 		content = "ok from " + body.Model
+		if body.ResponseFormat != nil && body.ResponseFormat.Type != "text" {
+			content = `{"ok":true}`
+		}
+	}
+	if proto == openai && len(body.Tools) > 0 && !body.Stream && b.Body == "" {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"mock","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":%q,"arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, body.Model, body.Tools[0].Function.Name)
+		return
 	}
 	if body.Stream {
 		s.stream(w, r, proto, body.Model, content, b)

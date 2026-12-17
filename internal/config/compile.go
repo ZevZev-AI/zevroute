@@ -41,15 +41,18 @@ type Snapshot struct {
 
 // CDefaults are resolved global defaults.
 type CDefaults struct {
-	MinStart        time.Duration
-	MaxReserveRatio float64
-	Breaker         BreakerConfig
+	MinStart         time.Duration
+	MaxReserveRatio  float64
+	Breaker          BreakerConfig
+	CanaryMaxPercent float64
 }
 
 // CProvider is a compiled provider.
 type CProvider struct {
-	Name        string
-	Spec        Provider
+	Name string
+	Spec Provider
+	// Status is the effective lifecycle status (default enabled).
+	Status      string
 	FaultDomain string
 	Semantics   outcome.Semantics
 	Breaker     BreakerConfig
@@ -169,6 +172,11 @@ type CCandidate struct {
 	Fallback  *CandidateFallback
 	Adaptive  bool
 	Spillover *CTarget
+	// Priority orders groups: higher is tried first (selector candidates
+	// take their provider's priority; explicit candidates are 0).
+	Priority int
+	// Selected marks candidates a selector added.
+	Selected bool
 }
 
 var defaultEnterOn = []outcome.Class{
@@ -269,6 +277,13 @@ func Compile(doc *Document) (*Snapshot, error) {
 		snap.Defaults.MinStart = time.Second
 	}
 	snap.Defaults.MaxReserveRatio = d.MaxReserveRatio
+	snap.Defaults.CanaryMaxPercent = d.CanaryMaxPercent
+	if d.CanaryMaxPercent == 0 {
+		snap.Defaults.CanaryMaxPercent = 5
+	}
+	if d.CanaryMaxPercent < 0 || d.CanaryMaxPercent >= 100 {
+		e.add("defaults: canary_max_percent must be in [0, 100)")
+	}
 	if d.MaxReserveRatio == 0 {
 		snap.Defaults.MaxReserveRatio = 0.5
 	}
@@ -335,9 +350,24 @@ func Compile(doc *Document) (*Snapshot, error) {
 		if fd == "" {
 			fd = name
 		}
+		status := p.Status
+		if status == "" {
+			status = StatusEnabled
+		}
+		if !containsStr(Statuses, status) {
+			e.add("provider %q: status must be one of %v", name, Statuses)
+		}
+		for _, tg := range p.Tags {
+			if !tagPattern.MatchString(tg) {
+				e.add("provider %q: invalid tag %q", name, tg)
+			}
+		}
+		if p.Priority < -1000 || p.Priority > 1000 || p.Weight < 0 || p.Weight > 10000 {
+			e.add("provider %q: priority must be in [-1000, 1000] and weight in [0, 10000]", name)
+		}
 		br := mergeBreaker(snap.Defaults.Breaker, p.Breaker)
 		validateBreaker(&e, "provider "+name, br)
-		snap.Providers[name] = &CProvider{Name: name, Spec: p, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
+		snap.Providers[name] = &CProvider{Name: name, Spec: p, Status: status, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
 	}
 
 	for name, t := range doc.Targets {
@@ -546,8 +576,17 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 		if cs.Pick != "weighted" && cs.Pick != "lane" && cs.Pick != "ordered" {
 			e.add("%s: pick must be weighted, lane or ordered", sw)
 		}
-		if len(st.Candidates) == 0 || len(st.Candidates) > 32 {
-			e.add("%s: needs 1-32 candidates", sw)
+		if (len(st.Candidates) == 0 && st.Select == nil) || len(st.Candidates) > 32 {
+			e.add("%s: needs 1-32 candidates or a select", sw)
+		}
+		if st.Select != nil && cs.Pick == "lane" {
+			e.add("%s: select is not supported with pick: lane", sw)
+		}
+		if st.Select != nil && st.Default != "" {
+			e.add("%s: default cannot be combined with select", sw)
+		}
+		if len(st.Weights) > 0 && st.Select == nil {
+			e.add("%s: weights only apply to selected candidates", sw)
 		}
 		seen := map[string]bool{}
 		total := 0
@@ -597,6 +636,12 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 			}
 			cs.Candidates = append(cs.Candidates, cc)
 		}
+		if st.Select != nil && cs.Pick != "lane" {
+			cs.Candidates = append(cs.Candidates, expandSelector(e, sw, snap, st, seen)...)
+			if len(cs.Candidates) > 64 {
+				e.add("%s: selector expands to %d candidates (max 64)", sw, len(cs.Candidates))
+			}
+		}
 		switch st.Default {
 		case "":
 		case "skip":
@@ -644,7 +689,7 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 		}
 		cs.MaxAttempts = st.MaxAttempts
 		if cs.MaxAttempts == 0 {
-			cs.MaxAttempts = min((len(st.Candidates)+boolInt(cs.DefaultTarget != nil))*cs.MaxAttemptsPerTarget, 8)
+			cs.MaxAttempts = max(1, min((len(cs.Candidates)+boolInt(cs.DefaultTarget != nil))*cs.MaxAttemptsPerTarget, 8))
 		}
 		if cs.MaxAttempts < 1 || cs.MaxAttempts > 8 || cs.MaxAttemptsPerTarget < 1 || cs.MaxAttemptsPerTarget > 3 {
 			e.add("%s: max_attempts in [1,8], max_attempts_per_target in [1,3]", sw)
@@ -947,4 +992,145 @@ func (s *Snapshot) SecretIDs() []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+var tagPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9:._/-]{0,63}$`)
+
+func containsStr(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// Tags returns a target's own tags plus its provider's.
+func (t *CTarget) Tags() []string {
+	return append(append([]string(nil), t.Provider.Spec.Tags...), t.Spec.Tags...)
+}
+
+// Matches reports whether t satisfies sel.
+func (sel *Selector) Matches(t *CTarget) bool {
+	status := sel.Status
+	if len(status) == 0 {
+		status = []string{StatusEnabled, StatusCanary}
+	}
+	if !containsStr(status, t.Provider.Status) {
+		return false
+	}
+	if len(sel.Providers) > 0 && !containsStr(sel.Providers, t.Provider.Name) {
+		return false
+	}
+	if len(sel.Model) > 0 {
+		ok := false
+		for _, g := range sel.Model {
+			if m, _ := path.Match(g, t.Spec.Model); m {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	tags := t.Tags()
+	for _, want := range sel.Tags {
+		if !containsStr(tags, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// expandSelector turns a stage selector into candidates, sorted by priority
+// then name, with the canary share capped within each priority group.
+func expandSelector(e *errs, where string, snap *Snapshot, st Stage, explicit map[string]bool) []CCandidate {
+	sel := st.Select
+	for _, g := range sel.Model {
+		if _, err := path.Match(g, ""); err != nil {
+			e.add("%s: select model %q is not a valid glob", where, g)
+		}
+	}
+	for _, s := range sel.Status {
+		if !containsStr(Statuses, s) {
+			e.add("%s: select status %q unknown", where, s)
+		}
+		if s == StatusTesting || s == StatusDisabled || s == StatusShadow {
+			e.add("%s: select status %q does not receive live traffic", where, s)
+		}
+	}
+	for _, p := range sel.Providers {
+		if snap.Providers[p] == nil {
+			e.add("%s: select provider %q unknown", where, p)
+		}
+	}
+	for name, w := range st.Weights {
+		if snap.Targets[name] == nil {
+			e.add("%s: weights: unknown target %q", where, name)
+		}
+		if w < 0 || w > 10000 {
+			e.add("%s: weights: %q out of range", where, name)
+		}
+	}
+	names := make([]string, 0, len(snap.Targets))
+	for name := range snap.Targets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out []CCandidate
+	for _, name := range names {
+		t := snap.Targets[name]
+		if explicit[name] || !sel.Matches(t) {
+			continue
+		}
+		w := t.Provider.Spec.Weight
+		if ov, ok := st.Weights[name]; ok {
+			w = ov
+		}
+		if w == 0 {
+			w = 1
+		}
+		out = append(out, CCandidate{Target: t, Weight: w, Priority: t.Provider.Spec.Priority, Selected: true})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Priority > out[j].Priority })
+	capCanary(out, snap.Defaults.CanaryMaxPercent)
+	return out
+}
+
+// capCanary scales canary weights so that, within each priority group, they
+// hold at most pct percent of the group's weight. Weights are scaled up by
+// 100 first to keep precision.
+func capCanary(cands []CCandidate, pct float64) {
+	for i := 0; i < len(cands); {
+		j := i
+		for j < len(cands) && cands[j].Priority == cands[i].Priority {
+			j++
+		}
+		group := cands[i:j]
+		var normal, canary int
+		for _, c := range group {
+			if c.Target.Provider.Status == StatusCanary {
+				canary += c.Weight
+			} else {
+				normal += c.Weight
+			}
+		}
+		if canary > 0 && normal > 0 && float64(canary)/float64(canary+normal)*100 > pct {
+			// Target canary total C' with C'/(C'+N) = pct/100.
+			budget := pct / (100 - pct) * float64(normal*100)
+			for k := range group {
+				if group[k].Target.Provider.Status == StatusCanary {
+					w := int(budget * float64(group[k].Weight) / float64(canary))
+					if w < 1 {
+						w = 1
+					}
+					group[k].Weight = w
+				} else {
+					group[k].Weight *= 100
+				}
+			}
+		}
+		i = j
+	}
 }

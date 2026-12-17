@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"math"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -281,6 +282,11 @@ func Eligible(t *config.CTarget, f request.Features) string {
 }
 
 func filter(t *config.CTarget, f request.Features, health Health, now time.Time) string {
+	// Only enabled and canary providers take live traffic, even when a
+	// stage lists them explicitly.
+	if st := t.Provider.Status; st != "" && st != config.StatusEnabled && st != config.StatusCanary {
+		return "provider_" + st
+	}
 	if reason := Eligible(t, f); reason != "" {
 		return reason
 	}
@@ -428,10 +434,20 @@ func (e *env) planStage(st *config.CStage, override map[string]int) Stage {
 		}
 		pool = append(pool, config.CCandidate{Target: t, Weight: spill[t]})
 	}
-	switch st.Pick {
-	case "ordered":
-	default:
-		pool = weightedOrder(pool, scene, st, hash, f, key)
+	// Higher-priority groups are tried first; within a group the stage's
+	// pick applies.
+	sort.SliceStable(pool, func(i, j int) bool { return pool[i].Priority > pool[j].Priority })
+	if st.Pick != "ordered" {
+		var ordered []config.CCandidate
+		for i := 0; i < len(pool); {
+			j := i
+			for j < len(pool) && pool[j].Priority == pool[i].Priority {
+				j++
+			}
+			ordered = append(ordered, weightedOrder(pool[i:j], scene, st, hash, f, key)...)
+			i = j
+		}
+		pool = ordered
 	}
 	for _, c := range pool {
 		out.Order = append(out.Order, Attempt{Target: c.Target, Fallback: c.Fallback})

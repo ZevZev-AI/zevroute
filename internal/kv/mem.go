@@ -15,6 +15,7 @@ type Mem struct {
 	expires map[string]time.Time
 	rev     int64
 	subs    map[chan Event]string
+	history []Event // recent events, replayed to watchers like etcd does
 	// Fail makes every call return this error while set.
 	fail error
 }
@@ -53,6 +54,10 @@ func (m *Mem) Expire(now time.Time) {
 }
 
 func (m *Mem) emit(ev Event) {
+	m.history = append(m.history, ev)
+	if len(m.history) > 4096 {
+		m.history = m.history[len(m.history)-4096:]
+	}
 	for c, prefix := range m.subs {
 		if strings.HasPrefix(ev.Key, prefix) {
 			select {
@@ -102,12 +107,21 @@ func (m *Mem) ListPrefix(_ context.Context, prefix string) (map[string][]byte, i
 	return out, m.rev, nil
 }
 
-// WatchPrefix implements Source. Events are delivered from the time of the
-// call; afterRevision is ignored.
-func (m *Mem) WatchPrefix(ctx context.Context, prefix string, _ int64) <-chan Event {
-	in := make(chan Event, 256)
+// WatchPrefix implements Source, replaying recent events after
+// afterRevision first.
+func (m *Mem) WatchPrefix(ctx context.Context, prefix string, afterRevision int64) <-chan Event {
 	out := make(chan Event)
 	m.mu.Lock()
+	var backlog []Event
+	for _, ev := range m.history {
+		if ev.Revision > afterRevision && strings.HasPrefix(ev.Key, prefix) {
+			backlog = append(backlog, ev)
+		}
+	}
+	in := make(chan Event, 256+len(backlog))
+	for _, ev := range backlog {
+		in <- ev
+	}
 	m.subs[in] = prefix
 	m.mu.Unlock()
 	go func() {

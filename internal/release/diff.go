@@ -100,9 +100,7 @@ func listKey(list []any) string {
 func flatten(prefix string, v any, out map[string]string) {
 	switch t := v.(type) {
 	case map[string]any:
-		if len(t) == 0 {
-			out[prefix] = "{}"
-		}
+		// Empty objects are treated as absent: they carry no settings.
 		for k, x := range t {
 			flatten(join(prefix, k), x, out)
 		}
