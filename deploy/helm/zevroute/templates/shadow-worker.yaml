@@ -1,0 +1,80 @@
+{{- if .Values.shadowWorker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "zevroute.fullname" . }}-shadow-worker
+  labels:
+    {{- include "zevroute.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shadow-worker
+spec:
+  replicas: {{ .Values.shadowWorker.replicas }}
+  selector:
+    matchLabels: {{- include "zevroute.selector" (dict "ctx" . "component" "shadow-worker") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "zevroute.selector" (dict "ctx" . "component" "shadow-worker") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "zevroute.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: shadow-worker
+          image: {{ include "zevroute.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - shadow-worker
+            - --admin-listen=:{{ .Values.admin.port }}
+            - --advertise-admin=$(POD_IP):{{ .Values.admin.port }}
+            - --instance-id=$(POD_NAME)
+            - --lkg=/var/cache/zevroute/lkg.json
+            - {{ printf "--shadow-workers=%v" (.Values.shadowWorker.workers) | quote }}
+            {{- if .Values.shadowWorker.sinkSecret.name }}
+            - --shadow-sink=env://ZR_SHADOW_SINK
+            {{- else }}
+            - {{ printf "--shadow-sink=%v" (.Values.shadowWorker.sink) | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapConfig }}
+            - --config=/etc/zevroute/config.yaml
+            {{- end }}
+            {{- with include "zevroute.etcdArgs" . | trim }}{{ . | nindent 12 }}{{ end }}
+            {{- with include "zevroute.redisArg" . | trim }}{{ . | nindent 12 }}{{ end }}
+            {{- if .Values.gateway.secretsKeySecret.name }}
+            - {{ printf "--secrets-key=/etc/zevroute-keys/%s" (.Values.gateway.secretsKeySecret.key | default "secrets.pem") | quote }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            {{- with include "zevroute.dataPlaneEnv" . | trim }}{{ . | nindent 12 }}{{ end }}
+            {{- if .Values.shadowWorker.sinkSecret.name }}
+            - name: ZR_SHADOW_SINK
+              valueFrom: {secretKeyRef: {name: {{ .Values.shadowWorker.sinkSecret.name }}, key: {{ .Values.shadowWorker.sinkSecret.key }}}}
+            {{- end }}
+          {{- with .Values.gateway.envFrom }}
+          envFrom: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - {name: admin, containerPort: {{ .Values.admin.port }}}
+          resources: {{- toYaml .Values.shadowWorker.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/zevroute, readOnly: true}
+            - {name: cache, mountPath: /var/cache/zevroute}
+            {{- if .Values.gateway.secretsKeySecret.name }}
+            - {name: secrets-key, mountPath: /etc/zevroute-keys, readOnly: true}
+            {{- end }}
+            {{- with include "zevroute.etcdMount" . | trim }}{{ . | nindent 12 }}{{ end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "zevroute.fullname" . }}}
+        - name: cache
+          emptyDir: {}
+        {{- if .Values.gateway.secretsKeySecret.name }}
+        - name: secrets-key
+          secret: {secretName: {{ .Values.gateway.secretsKeySecret.name }}, defaultMode: 0400}
+        {{- end }}
+        {{- with include "zevroute.etcdVolume" . | trim }}{{ . | nindent 8 }}{{ end }}
+{{- end }}

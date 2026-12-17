@@ -1,0 +1,30 @@
+{{- include "zevroute.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "zevroute.fullname" . }}
+  labels: {{- include "zevroute.labels" . | nindent 4 }}
+data:
+  callers.yaml: |
+    callers:
+    {{- range $i, $c := .Values.callers }}
+      - name: {{ $c.name | quote }}
+        token: env://ZR_CALLER_{{ $i }}
+    {{- end }}
+  {{- if .Values.bootstrapConfig }}
+  config.yaml: |
+    {{- if kindIs "string" .Values.bootstrapConfig }}
+    {{- .Values.bootstrapConfig | nindent 4 }}
+    {{- else }}
+    {{- toYaml .Values.bootstrapConfig | nindent 4 }}
+    {{- end }}
+  {{- end }}
+  {{- if .Values.console.enabled }}
+  console-users.yaml: |
+    users:
+    {{- range $i, $u := .Values.console.users }}
+      - name: {{ $u.name | quote }}
+        role: {{ $u.role | default "viewer" }}
+        token: env://ZR_CONSOLE_USER_{{ $i }}
+    {{- end }}
+  {{- end }}

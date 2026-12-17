@@ -1,0 +1,156 @@
+# Default values for zevroute.
+
+image:
+  # Build it with `docker build -t <registry>/zevroute:<tag> .` from the repository root.
+  repository: zevroute
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Release storage. With endpoints set, gateways load releases, managed
+# secrets and switches from etcd (cluster mode) and the console can run.
+# Without, gateways run in file mode from bootstrapConfig.
+etcd:
+  endpoints: []          # e.g. ["http://etcd-0.etcd:2379", "http://etcd-1.etcd:2379"]
+  prefix: /zevroute/v1
+  # Secret with ca.crt, tls.crt and tls.key for etcd client TLS (optional).
+  tlsSecret: ""
+
+# Bootstrap / file-mode configuration (the release document). In cluster
+# mode it is only used until etcd has an active release.
+bootstrapConfig: ""
+#  schema_version: 1
+#  providers: ...
+
+# Callers of the gateway API. Each token comes from a Secret key and must be
+# at least 16 characters.
+callers: []
+#  - name: comment-service
+#    tokenSecret: {name: zevroute-callers, key: comment-service}
+
+gateway:
+  replicas: 2
+  # Instance concurrency limit (--max-inflight).
+  maxInflight: 512
+  # Seconds allowed for accepted requests on shutdown (--drain-timeout);
+  # the pod's termination grace period adds 15s.
+  drainTimeoutSeconds: 60
+  # Shared StateStore (quotas, shared breakers, context cache registry):
+  # redis:// URL, or a Secret key holding it.
+  redis:
+    url: ""
+    urlSecret: {}        # {name: ..., key: ...}
+    prefix: "zevroute:"
+  # Secret holding the managed-secrets private key (zrctl secrets init),
+  # mounted for secret:// credentials. Needs etcd.
+  secretsKeySecret: {}   # {name: zevroute-secrets-key, key: secrets.pem}
+  # Provider credentials referenced as env://VAR in the release.
+  env: []
+  #  - name: RELAY_KEY_1
+  #    valueFrom: {secretKeyRef: {name: provider-keys, key: relay-1}}
+  envFrom: []
+  extraArgs: []
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  pdb:
+    enabled: true
+    minAvailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+# OpenTelemetry traces: one span per request and per attempt, over OTLP/HTTP.
+otel:
+  endpoint: ""           # e.g. http://otel-collector.observability:4318
+  sample: 1
+  # Headers for the collector; values may be env://VAR (set the VAR in gateway.env).
+  headers: ""
+
+console:
+  enabled: false         # needs etcd.endpoints
+  replicas: 1
+  # Users and roles (viewer | operator | admin); tokens from Secret keys.
+  users: []
+  #  - name: admin
+  #    role: admin
+  #    tokenSecret: {name: zevroute-console, key: admin}
+  # Prometheus HTTP API for Dashboard time series (optional).
+  prometheusURL: ""
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  service:
+    type: ClusterIP
+    port: 9300
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []            # [{host: zevroute.example.com, paths: [{path: /, pathType: Prefix}]}]
+    tls: []
+
+# Durable shadow worker (consumes the durable shadow queue).
+shadowWorker:
+  enabled: false
+  replicas: 1
+  # redis:// URL or Secret key of the durable shadow queue (--shadow-sink).
+  sink: ""
+  sinkSecret: {}
+  workers: 8
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
+
+# Admin port: metrics, traces, state and probes. It has no authentication;
+# keep it inside the cluster.
+admin:
+  port: 9090
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+
+# Restrict the gateway's admin port to the console and to namespaces
+# matching metricsNamespaceSelector (Prometheus).
+networkPolicy:
+  enabled: false
+  metricsNamespaceSelector: {}
+  # e.g. {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}

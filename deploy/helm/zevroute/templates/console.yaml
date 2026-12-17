@@ -1,0 +1,113 @@
+{{- if .Values.console.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "zevroute.fullname" . }}-console
+  labels:
+    {{- include "zevroute.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  replicas: {{ .Values.console.replicas }}
+  selector:
+    matchLabels: {{- include "zevroute.selector" (dict "ctx" . "component" "console") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "zevroute.selector" (dict "ctx" . "component" "console") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.console.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "zevroute.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: console
+          image: {{ include "zevroute.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - console
+            - --listen=:9300
+            - --users=/etc/zevroute/console-users.yaml
+            {{- with include "zevroute.etcdArgs" . | trim }}{{ . | nindent 12 }}{{ end }}
+            {{- if .Values.console.prometheusURL }}
+            - {{ printf "--prometheus=%v" (.Values.console.prometheusURL) | quote }}
+            {{- end }}
+          env:
+            {{- range $i, $u := .Values.console.users }}
+            - name: ZR_CONSOLE_USER_{{ $i }}
+              valueFrom: {secretKeyRef: {name: {{ required "console.users[].tokenSecret.name" $u.tokenSecret.name }}, key: {{ required "console.users[].tokenSecret.key" $u.tokenSecret.key }}}}
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 9300}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 20
+          resources: {{- toYaml .Values.console.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/zevroute, readOnly: true}
+            {{- with include "zevroute.etcdMount" . | trim }}{{ . | nindent 12 }}{{ end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "zevroute.fullname" . }}}
+        {{- with include "zevroute.etcdVolume" . | trim }}{{ . | nindent 8 }}{{ end }}
+      {{- with .Values.console.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.console.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.console.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zevroute.fullname" . }}-console
+  labels:
+    {{- include "zevroute.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  type: {{ .Values.console.service.type }}
+  selector: {{- include "zevroute.selector" (dict "ctx" . "component" "console") | nindent 4 }}
+  ports:
+    - {name: http, port: {{ .Values.console.service.port }}, targetPort: http}
+{{- if .Values.console.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "zevroute.fullname" . }}-console
+  labels: {{- include "zevroute.labels" . | nindent 4 }}
+  {{- with .Values.console.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.console.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.console.ingress.tls }}
+  tls: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.console.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType | default "Prefix" }}
+            backend:
+              service:
+                name: {{ include "zevroute.fullname" $ }}-console
+                port: {name: http}
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

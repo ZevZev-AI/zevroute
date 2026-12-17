@@ -1,0 +1,16 @@
+# File mode: no etcd, the release comes from bootstrapConfig.
+callers:
+  - name: app
+    tokenSecret: {name: zevroute-callers, key: app}
+gateway:
+  redis: {url: "redis://redis:6379/0"}
+bootstrapConfig: |
+  schema_version: 1
+  providers:
+    official: {dialect: openai, base_url: "https://api.example.com/v1", credentials: [{ref: "env://OFFICIAL_KEY"}]}
+  targets:
+    mini: {provider: official, model: gpt-4o-mini}
+  scenes:
+    default:
+      budget_ms: 10000
+      chain: [{name: s1, candidates: [{target: mini}]}]

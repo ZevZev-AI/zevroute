@@ -42,6 +42,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/instance"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
+	zotel "github.com/ZevZev-AI/zevroute/internal/otel"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/plugin"
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
@@ -150,6 +151,9 @@ func serve(role string, args []string) error {
 	shadowStream := fs.String("shadow-stream", "zevroute:shadow", "stream name in --shadow-sink")
 	shadowGroup := fs.String("shadow-group", "zevroute-shadow", "consumer group (shadow-worker)")
 	modeFlag := fs.String("mode", "normal", "normal; plan-only (record the routing plan, call no upstream); mirror (call upstreams, return only the outcome) — for migration checks")
+	otelEndpoint := fs.String("otel-endpoint", "", "OTLP/HTTP collector URL for OpenTelemetry traces, e.g. http://otel-collector:4318 (empty: off)")
+	otelSample := fs.Float64("otel-sample", 1, "share of root requests traced, (0, 1]; a sampled caller trace context is always followed")
+	otelHeaders := fs.String("otel-headers", "", "comma-separated k=v headers for the collector; a value may be env://VAR")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -378,6 +382,23 @@ func serve(role string, args []string) error {
 	if switches != nil {
 		srv.Executor.Switches = func() planner.Switches { return switches.Current() }
 	}
+	if *otelEndpoint != "" && !worker {
+		headers, err := parseHeaders(*otelHeaders)
+		if err != nil {
+			return fmt.Errorf("--otel-headers: %w", err)
+		}
+		host, _ := os.Hostname()
+		exp, err := zotel.New(context.Background(), zotel.Options{Endpoint: *otelEndpoint, Headers: headers, SampleRatio: *otelSample, Version: Version, Instance: host})
+		if err != nil {
+			return fmt.Errorf("--otel-endpoint: %w", err)
+		}
+		defer func() {
+			fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = exp.Shutdown(fctx)
+		}()
+		srv.Tracing = exp
+	}
 	if kvStore, ok := stateStore.(state.KV); ok {
 		// With --redis the registry is shared: one cache per prompt for the
 		// whole cluster rather than one per instance.
@@ -449,6 +470,28 @@ func serve(role string, args []string) error {
 	case <-time.After(3 * time.Second):
 	}
 	return nil
+}
+
+// parseHeaders reads k=v,k2=v2; a value env://VAR is read from the
+// environment.
+func parseHeaders(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, kv := range strings.Split(s, ",") {
+		if kv = strings.TrimSpace(kv); kv == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("want k=v, got %q", kv)
+		}
+		if name, isEnv := strings.CutPrefix(v, "env://"); isEnv {
+			if v = os.Getenv(name); v == "" {
+				return nil, fmt.Errorf("%s is empty", name)
+			}
+		}
+		out[strings.TrimSpace(k)] = v
+	}
+	return out, nil
 }
 
 func etcdTLS(ca, cert, key string) (*tls.Config, error) {

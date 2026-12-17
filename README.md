@@ -65,11 +65,21 @@ curl -s -X PUT localhost:8000/_mock/behaviors/flash-relay -d '{"delay_ms":1200}'
 
 换成 `{"content":"not json"}`（输出不合规）或 `{"status":503}` 可以看到熔断器自动接管：漏斗转向下一 Stage，Target 页熔断状态变为“熔断”。
 
+## 部署到 Kubernetes
+
+[deploy/helm/zevroute](deploy/helm/zevroute) 是 Helm chart：网关（Deployment + Service + PDB，可选 HPA），可选 Console（含 Ingress）和 durable 影子 worker，可选 ServiceMonitor 与 NetworkPolicy。有 `etcd.endpoints` 时是集群模式（Release 由 `zrctl publish` 发布），否则用 `bootstrapConfig` 文件模式。所有令牌都从已有 Secret 引用，chart 不接收明文令牌。Pod 以非 root、只读根文件系统运行。
+
+```sh
+helm install zr deploy/helm/zevroute -f my-values.yaml
+```
+
+取值说明见 chart 的 [README](deploy/helm/zevroute/README.md)。
+
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
-| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文 |
+| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文；`--otel-endpoint` 导出 OpenTelemetry trace |
 | `zevroute shadow-worker` | 执行 durable 影子任务，见下文 |
 | `zevroute console --etcd URL --users FILE [--prometheus URL]` | Console：Dashboard 与渠道 / 开关 / 发布，见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
@@ -250,6 +260,14 @@ chain:
 - 首个候选在对冲时间点之前就失败了，按普通顺序兜底，不额外并发。
 - trace 里被取消的那一个记为 `cancelled`（reason `hedge_lost`），不计入熔断。对冲发起的尝试标 `hedge: true`，Dashboard 的请求瀑布图会标出“对冲”。
 - 指标 `zevroute_hedge_total{scene,stage,result}` 统计是否需要对冲、是否被占比限制、谁赢。
+
+## OpenTelemetry
+
+`zevroute serve --otel-endpoint http://otel-collector:4318` 用 OTLP/HTTP 导出 trace：每个请求一个 server span（场景、调用方、Release、结果、兜底层级），每个真正发出的尝试一个子 client span（Stage、Target、Key 别名、Outcome、HTTP 状态码、首字时间、是否对冲），发送前被剔除的候选记为请求 span 上的 `skipped` 事件。调用方带 W3C `traceparent` 时挂到调用方的 trace 下。
+
+- `--otel-sample 0.1` 只采样 10% 的根请求；调用方已采样的 trace 总会跟随。
+- `--otel-headers "x-api-key=env://OTEL_KEY"` 给 collector 带请求头，值可以引用环境变量。
+- span 在请求结束后由 attempt trace 生成并批量发送，请求路径上只有提取 trace context 的开销。
 
 ## 发布、回滚与运维开关
 

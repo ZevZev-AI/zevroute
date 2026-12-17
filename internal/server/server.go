@@ -55,6 +55,24 @@ type Server struct {
 	Mode Mode
 	// Shadow dispatches shadow traffic; nil disables it.
 	Shadow *shadow.Dispatcher
+	// Tracing exports request traces (OpenTelemetry); nil disables it.
+	Tracing TraceExporter
+}
+
+// TraceExporter sends finished request traces to a tracing backend.
+type TraceExporter interface {
+	// Extract returns ctx carrying the caller's trace context from h.
+	Extract(ctx context.Context, h http.Header) context.Context
+	// Export records t under the trace context in ctx.
+	Export(ctx context.Context, t telemetry.Trace)
+}
+
+// requestContext is r's context with the caller's trace context, if any.
+func (s *Server) requestContext(r *http.Request) context.Context {
+	if s.Tracing == nil {
+		return r.Context()
+	}
+	return s.Tracing.Extract(r.Context(), r.Header)
 }
 
 // Mode selects how much of a request the gateway performs.
@@ -236,7 +254,7 @@ func (s *Server) serveOpenAI(w http.ResponseWriter, r *http.Request, op string) 
 	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
 		in.routeKey = rk
 	}
-	s.handleChat(r.Context(), w, in)
+	s.handleChat(s.requestContext(r), w, in)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {
@@ -408,6 +426,9 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: res.Attempts,
 	}
 	s.Traces.Add(trace)
+	if s.Tracing != nil {
+		s.Tracing.Export(parent, trace)
+	}
 	s.Metrics.Requests.WithLabelValues(sceneName, plan.Variant, result, layer).Inc()
 	s.Metrics.RequestDur.WithLabelValues(sceneName, result).Observe(end.Sub(start).Seconds())
 	s.Log.Info("request", "trace", trace)

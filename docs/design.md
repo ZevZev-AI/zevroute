@@ -999,6 +999,8 @@ targets:
 
 标签只使用配置内有限集合（scene / stage / target / outcome / reason），request_id 与 caller 原始值不入标签。OpenTelemetry Trace 可选：每个 attempt 一个 span。
 
+OpenTelemetry（M5 已实现）：`--otel-endpoint` 开启 OTLP/HTTP 导出。每个请求一个 server span，每个发出的尝试一个 client 子 span（属性带 stage / target / key 别名 / outcome / 状态码 / 首字时间 / hedge），发送前剔除记为请求 span 的 `skipped` 事件；span 在请求结束后由 attempt trace 生成（时间戳精确到毫秒），请求路径只做 W3C trace context 提取。采样为 `ParentBased(TraceIDRatio)`。
+
 ---
 
 ## 10. Dashboard（zevroute console）
@@ -1052,7 +1054,7 @@ targets:
 | `CredentialProvider` | `env://`、`file://`、`secret://`（内置托管密钥库，无外部依赖） | K8s Secret API、外部凭据池 |
 | `KeyProvider` | 本地私钥文件 | Vault Transit、云厂商 KMS（均为可选插件） |
 | `StateStore` | 进程本地 | Redis（配额、共享熔断、上下文缓存注册表） |
-| `TraceSink` | 环形缓冲 + stdout JSON | Kafka、ClickHouse、OTel |
+| `TraceSink` | 环形缓冲 + stdout JSON + OTel（OTLP/HTTP） | Kafka、ClickHouse |
 | `ShadowSink` | 进程内有界队列 | NATS JetStream / Kafka / SQS |
 | `Comparator` | 长度 / JSON 合法性 | 语义相似度、业务字段一致率 |
 | `Preprocessor` | `media`（下载/转存/签名/内联/压缩） | PII 脱敏、提示词裁剪 |
