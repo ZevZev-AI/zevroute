@@ -29,6 +29,8 @@ type Attempt struct {
 	// AbandonedAfterSubmit marks an attempt that was given up locally after
 	// it may have reached the upstream (cost reconciliation).
 	AbandonedAfterSubmit bool `json:"abandoned_after_submit,omitempty"`
+	// Hedge marks the second, concurrent attempt of a hedged stage.
+	Hedge bool `json:"hedge,omitempty"`
 }
 
 // Trace is the full record of one request.
@@ -116,6 +118,9 @@ type Metrics struct {
 	// PluginCalls counts WebAssembly plugin hook calls.
 	PluginCalls *prometheus.CounterVec
 	PluginDur   *prometheus.HistogramVec
+	// Hedges counts hedged-stage decisions: primary_won, hedge_won,
+	// both_failed, limited (ratio cap reached) or not_needed.
+	Hedges *prometheus.CounterVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -161,10 +166,12 @@ func NewMetrics() *Metrics {
 			Help: "WebAssembly plugin hook calls by result (ok, error)"}, []string{"plugin", "hook", "result"}),
 		PluginDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_plugin_duration_seconds",
 			Buckets: []float64{.0001, .0005, .001, .005, .01, .05, .1, .5, 1}}, []string{"plugin", "hook"}),
+		Hedges: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_hedge_total",
+			Help: "hedged stages: not_needed, limited, primary_won, hedge_won, both_failed"}, []string{"scene", "stage", "result"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges)
 	return m
 }
 

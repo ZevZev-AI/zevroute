@@ -205,6 +205,9 @@ type CStage struct {
 	MaxAttemptsPerTarget int
 	RetryOn              map[outcome.Class]bool
 	EnterOn              map[outcome.Class]bool
+	// HedgeAfter and HedgeMaxRatio apply to pick: hedged.
+	HedgeAfter    time.Duration
+	HedgeMaxRatio float64
 }
 
 // CCandidate is a compiled candidate.
@@ -535,6 +538,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 			e.add("%s: chain or chain_ref is required", where)
 		}
 		checkBudget(&e, where, cs.Budget, cs.Chain)
+		checkHedge(&e, where, cs.Replay, cs.Chain)
 
 		seenRule := map[string]bool{}
 		for i, r := range s.Rules {
@@ -568,6 +572,14 @@ func Compile(doc *Document) (*Snapshot, error) {
 				}
 				validateExhausted(&e, rw, o.OnExhausted)
 			}
+			ruleReplay, ruleChain := cs.Replay, cs.Chain
+			if r.Override != nil && r.Override.Replay != "" {
+				ruleReplay = outcome.Replay(r.Override.Replay)
+			}
+			if cr.Chain != nil {
+				ruleChain = cr.Chain
+			}
+			checkHedge(&e, rw, ruleReplay, ruleChain)
 			if r.ChainRef == "" && r.Override == nil {
 				e.add("%s: needs chain_ref or override", rw)
 			}
@@ -592,6 +604,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("%s: unknown chain_ref %q", vw, v.ChainRef)
 			}
 			checkBudget(&e, vw, cs.Budget, c)
+			checkHedge(&e, vw, cs.Replay, c)
 			cs.Variants = append(cs.Variants, &CVariant{Name: v.Name, BasisPoints: points, Chain: c})
 		}
 		if bp > 10000 {
@@ -753,8 +766,26 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 		if cs.Pick == "" {
 			cs.Pick = "weighted"
 		}
-		if cs.Pick != "weighted" && cs.Pick != "lane" && cs.Pick != "ordered" {
-			e.add("%s: pick must be weighted, lane or ordered", sw)
+		if cs.Pick != "weighted" && cs.Pick != "lane" && cs.Pick != "ordered" && cs.Pick != "hedged" {
+			e.add("%s: pick must be weighted, lane, ordered or hedged", sw)
+		}
+		if cs.Pick == "hedged" {
+			cs.HedgeAfter = ms(st.HedgeAfterMS)
+			cs.HedgeMaxRatio = st.HedgeMaxRatio
+			if cs.HedgeMaxRatio == 0 {
+				cs.HedgeMaxRatio = 0.1
+			}
+			if st.HedgeAfterMS <= 0 {
+				e.add("%s: pick: hedged needs hedge_after_ms > 0", sw)
+			}
+			if cs.HedgeMaxRatio <= 0 || cs.HedgeMaxRatio > 1 {
+				e.add("%s: hedge_max_ratio must be in (0, 1]", sw)
+			}
+			if len(st.Candidates) == 1 && st.Select == nil && st.Default == "" {
+				e.add("%s: pick: hedged needs at least two candidates", sw)
+			}
+		} else if st.HedgeAfterMS != 0 || st.HedgeMaxRatio != 0 {
+			e.add("%s: hedge_after_ms and hedge_max_ratio only apply to pick: hedged", sw)
 		}
 		if (len(st.Candidates) == 0 && st.Select == nil) || len(st.Candidates) > 32 {
 			e.add("%s: needs 1-32 candidates or a select", sw)
@@ -906,6 +937,28 @@ func checkBudget(e *errs, where string, budget time.Duration, chain []*CStage) {
 	}
 	if guarantees > budget {
 		e.add("%s: sum of guarantee_ms exceeds budget_ms", where)
+	}
+}
+
+// checkHedge enforces design §4.5: a hedge sends the same request twice, so
+// only replay: full scenes with stateless candidates may use it.
+func checkHedge(e *errs, where string, replay outcome.Replay, chain []*CStage) {
+	for _, st := range chain {
+		if st.Pick != "hedged" {
+			continue
+		}
+		if replay != outcome.ReplayFull {
+			e.add("%s stage %q: pick: hedged needs replay: full", where, st.Spec.Name)
+		}
+		targets := []*CTarget{st.DefaultTarget}
+		for _, c := range st.Candidates {
+			targets = append(targets, c.Target)
+		}
+		for _, t := range targets {
+			if t != nil && t.Provider != nil && t.Provider.Semantics != outcome.Stateless {
+				e.add("%s stage %q: pick: hedged needs stateless targets (%s is %s)", where, st.Spec.Name, t.Name, t.Provider.Semantics)
+			}
+		}
 	}
 }
 
@@ -1118,7 +1171,7 @@ func compileSchedule(e *errs, where string, s Schedule, stages []*CStage) *CSche
 		if st.Pick == "lane" && st.DefaultTarget == nil && !st.DefaultSkip && total < modulus {
 			e.add("%s: lane weights sum below %d without default in stage %q", where, modulus, s.Stage)
 		}
-		if st.Pick == "weighted" && total == 0 {
+		if (st.Pick == "weighted" || st.Pick == "hedged") && total == 0 {
 			e.add("%s: all weights are zero in stage %q", where, s.Stage)
 		}
 	}

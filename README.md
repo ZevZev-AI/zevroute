@@ -210,6 +210,26 @@ variants:
   - {name: self-hosted-trial, percent: 5, chain_ref: post-analysis-self-hosted}
 ```
 
+## 对冲请求
+
+延迟敏感的场景可以把某一层设为 `pick: hedged`：首个候选在 `hedge_after_ms` 内还没开始返回内容，就同时把同一请求发给下一个候选，谁先写出谁赢，另一个立即取消。
+
+```yaml
+chain:
+  - name: fast
+    pick: hedged
+    hedge_after_ms: 800        # 首个候选 800ms 还没开始返回就对冲
+    hedge_max_ratio: 0.05      # 对冲请求最多占本层请求的 5%（默认 10%）
+    candidates:
+      - {target: flash@relay, weight: 80}
+      - {target: flash@official, weight: 20}
+```
+
+- 只允许 `replay: full` 且候选都是 `submit_semantics: stateless` 的场景，否则发布校验会拒绝。对冲会让上游多收一次费，`hedge_max_ratio` 用来封顶。
+- 首个候选在对冲时间点之前就失败了，按普通顺序兜底，不额外并发。
+- trace 里被取消的那一个记为 `cancelled`（reason `hedge_lost`），不计入熔断。对冲发起的尝试标 `hedge: true`，Dashboard 的请求瀑布图会标出“对冲”。
+- 指标 `zevroute_hedge_total{scene,stage,result}` 统计是否需要对冲、是否被占比限制、谁赢。
+
 ## 发布、回滚与运维开关
 
 **发布与回滚**：

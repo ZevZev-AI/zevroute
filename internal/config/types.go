@@ -465,6 +465,12 @@ type Stage struct {
 	MaxAttemptsPerTarget int            `json:"max_attempts_per_target,omitempty"`
 	RetryOn              []string       `json:"retry_on,omitempty"`
 	EnterOn              []string       `json:"enter_on,omitempty"`
+	// HedgeAfterMS (pick: hedged) starts a second candidate when the first
+	// has not begun answering the caller after this long.
+	HedgeAfterMS int `json:"hedge_after_ms,omitempty"`
+	// HedgeMaxRatio caps hedged requests as a share of the stage's
+	// requests on each instance (default 0.1).
+	HedgeMaxRatio float64 `json:"hedge_max_ratio,omitempty"`
 }
 
 // StringList accepts a single string or a list of strings.

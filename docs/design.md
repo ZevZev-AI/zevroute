@@ -611,6 +611,16 @@ type Budget struct {
 
 `pick: hedged` + `hedge_after_ms`：首个候选在 `hedge_after_ms` 内无首字节，则并发向第二个候选发起请求，先到先得，另一个立即取消。只适用于 `replay=full` 且 `submit_semantics=stateless` 的候选（否则配置校验拒绝）。成本翻倍风险由 `hedge_max_ratio`（对冲请求占比上限，默认 10%）约束。默认关闭。
 
+实现约定（M5）：
+
+- 候选按 `weighted` 的规则排序（权重 + 稳定哈希）；对冲只发生在进入 Stage 后的**第一对**候选之间，"第二个候选"是排序中下一个未尝试、故障域未降级的目标。
+- "无首字节"指尚未开始向调用方写出：非流式是完整响应通过校验之前，流式是首个内容事件之前。首个候选在 `hedge_after_ms` 之前就失败时不对冲，按普通顺序兜底。
+- 两个尝试共用一个写出闸门：先写出的赢得响应，另一个被取消，trace 中记为 `cancelled` / `hedge_lost`（已提交的同时标 `abandoned_after_submit`），不计入熔断失败；对冲发起的尝试标 `hedge: true`。对冲赢得响应算 L4（同层切换）。
+- 两个都失败时，各自的结果照常进入 Key 冷却、故障域与终止判定，然后继续本层剩余候选或进入下一层。对冲对内不做同目标重试。
+- `hedge_max_ratio` 按实例、按（场景, Stage）统计，计数随流量衰减，允许 1 次余量。
+- 校验：`replay: full`（含规则 override 后的值）、所有候选与 default 目标 `stateless`、至少两个候选、`hedge_after_ms > 0`、`hedge_max_ratio ∈ (0, 1]`。
+- 指标 `zevroute_hedge_total{scene,stage,result}`，result 为 `not_needed` / `limited` / `primary_won` / `hedge_won` / `both_failed`。
+
 ### 4.6 流式的兜底边界
 
 - **首字节之前**：与非流式一致，可切换。网关先 `Peek` 到第一个有效 SSE 事件，确认上游真的开始产出，再向客户端写响应头。
@@ -959,6 +969,7 @@ targets:
 | `zevroute_attempt_duration_seconds` (hist) | `target, outcome` |
 | `zevroute_ttft_seconds` (hist) | `scene, target` |
 | `zevroute_fallback_total` | `scene, from_stage, to_stage, reason` |
+| `zevroute_hedge_total` | `scene, stage, result(not_needed\|limited\|primary_won\|hedge_won\|both_failed)`：对冲 Stage 的结果 |
 | `zevroute_stage_total` | `scene, stage, result(served\|next\|ended)`：每个进入的 Stage 记一次去向，Dashboard 的兜底漏斗由它画出 |
 | `zevroute_skips_total` | `scene, target, reason` |
 | `zevroute_breaker_state` (gauge) | `target, state` |
