@@ -37,6 +37,8 @@ providers:
   pc: {dialect: openai, base_url: "{{MOCK}}/v1", fault_domain: dc}
   pq: {dialect: openai, base_url: "{{MOCK}}/v1", submit_semantics: billed_once}
   pd: {dialect: openai, base_url: "{{DEAD}}/v1", breaker: {fast_trip_count: 1, cooldown_ms: 60000}}
+  pan: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_AN"}]}
+  pgm: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_T_GM"}]}
 targets:
   a:  {provider: pa, model: m-a, capabilities: {json: true}}
   a2: {provider: pa, model: m-a2}
@@ -45,6 +47,8 @@ targets:
   q:  {provider: pq, model: m-q}
   d:  {provider: pd, model: m-d}
   v:  {provider: pb, model: m-v, capabilities: {modalities: [image, video]}}
+  an: {provider: pan, model: claude-x, capabilities: {json: true, tools: true, modalities: [image, audio, file]}, native: {thinking_budget: []}}
+  gm: {provider: pgm, model: gem-x, capabilities: {json: true, tools: true, modalities: [image, audio, video, file]}, native: {thinking_budget: [], media_resolution: []}}
 chains:
   only-b: [{name: new, candidates: [{target: b}]}]
 scenes:
@@ -102,6 +106,10 @@ scenes:
     on_content_filter: next
     chain:
       - {name: s1, pick: ordered, candidates: [{target: a}, {target: b}]}
+  xproto:
+    budget_ms: 3000
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: an}, {target: gm}, {target: a}]}
   json:
     budget_ms: 3000
     contract: {json_output: true}
@@ -121,6 +129,8 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	t.Setenv("ZR_T_A1", "secret-key-one")
 	t.Setenv("ZR_T_A2", "secret-key-two")
+	t.Setenv("ZR_T_AN", "anthropic-key")
+	t.Setenv("ZR_T_GM", "gemini-key")
 	mock := mockupstream.New()
 	ms := httptest.NewServer(mock.Handler())
 	t.Cleanup(ms.Close)

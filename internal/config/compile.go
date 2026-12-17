@@ -179,7 +179,7 @@ func (e *errs) err() error {
 
 func ms(v int) time.Duration { return time.Duration(v) * time.Millisecond }
 
-func validDialect(d string) bool { return d == "openai" }
+func validDialect(d string) bool { return d == "openai" || d == "anthropic" || d == "gemini" }
 
 var modalities = map[string]bool{"text": true, "image": true, "audio": true, "video": true, "file": true}
 

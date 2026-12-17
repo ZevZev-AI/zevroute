@@ -4,7 +4,7 @@
 
 - Go 单二进制数据面，etcd 存放不可变 Release，控制面不在请求路径上
 - 统一的预算模型、Outcome 分类、熔断器和重放规则
-- OpenAI Chat Completions 兼容接口
+- 调用方统一使用 OpenAI Chat Completions 接口；上游可以是 OpenAI 兼容、Anthropic Messages 或 Gemini generateContent，同一条兜底链可以跨协议切换
 
 完整设计见 [docs/design.md](docs/design.md)。
 
@@ -68,11 +68,25 @@ go run ./cmd/zrctl validate --config examples/config.yaml
 
 端到端测试（`internal/server/e2e_test.go`）用可编程的模拟上游（`test/mockupstream`）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底。
 
+## 上游协议
+
+Provider 的 `dialect` 决定网关如何与上游通信：
+
+| dialect | 上游接口 | 鉴权 |
+|---|---|---|
+| `openai` | `{base_url}/chat/completions` | `Authorization: Bearer` |
+| `anthropic` | `{base_url}/messages` | `x-api-key` + `anthropic-version` |
+| `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`） | `x-goog-api-key` |
+
+`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。
+
+某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选，不会直接报错。
+
 ## 实现状态
 
 | 已完成（M1a） | 下一步 |
 |---|---|
-| Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；进程内配额与并发；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M1b**：共享状态（Redis：配额、共享熔断）、schedules、variants、自适应份额 ramp。**M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；进程内配额与并发；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose | **M1b**（进行中）：共享状态（Redis：配额、共享熔断）、schedules、variants、自适应份额 ramp。**M2**：方言引擎与零代码渠道上架、托管密钥库、运维开关、最小 Console |
 
 ## 许可
 

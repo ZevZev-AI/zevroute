@@ -1,0 +1,505 @@
+// Package dialect sends one attempt to an upstream and classifies the result.
+//
+// Callers always speak OpenAI Chat Completions to ZevRoute. Each protocol
+// family translates that request for its upstream (OpenAI-compatible,
+// Anthropic Messages, Gemini generateContent) and translates the response and
+// stream back, so a single fallback chain can mix families freely. The
+// declarative dialect engine (design §2.8) layers vendor quirks on top of
+// these families in M2.
+package dialect
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/request"
+)
+
+// MaxResponseBytes bounds a buffered (non-streaming) upstream response.
+const MaxResponseBytes = 16 << 20
+
+// Families lists the protocol families this build implements.
+var Families = []string{"openai", "anthropic", "gemini"}
+
+// Call is one upstream attempt.
+type Call struct {
+	Target       *config.CTarget
+	Key          credential.Key
+	Req          *request.Request
+	JSONRequired bool
+	TTFT         time.Duration
+	// Commit is invoked exactly once, right before the first byte is written
+	// to the client; it sets response headers.
+	Commit func(h http.Header)
+}
+
+// Usage reports tokens when the upstream returns them.
+type Usage struct {
+	Input  int `json:"input,omitempty"`
+	Output int `json:"output,omitempty"`
+}
+
+// Result of one attempt.
+type Result struct {
+	Class      outcome.Class
+	Status     int
+	RetryAfter time.Duration
+	Detail     string
+	Committed  bool
+	TTFT       time.Duration
+	Usage      Usage
+}
+
+// family adapts one upstream protocol.
+type family interface {
+	// build returns the URL path (appended to base_url), body and headers.
+	build(call Call, stream bool) (path string, body []byte, h http.Header, err error)
+	// classify maps a non-2xx response.
+	classify(status int, h http.Header, body []byte) Result
+	// normalize converts a buffered 2xx body into an OpenAI chat.completion.
+	// A non-OK class means the body itself signals a failure.
+	normalize(data []byte, model string) ([]byte, Result)
+	// newStream returns a translator for one streamed response.
+	newStream(model string) translator
+}
+
+// translator converts upstream SSE events into OpenAI SSE frames.
+type translator interface {
+	// event handles one upstream event. fail reports a failure signalled in
+	// the stream; done reports a complete stream.
+	event(ev sseEvent) (frames [][]byte, fail *Result, done bool)
+	// finish is called at EOF; ok is false when EOF is not a valid end.
+	finish() (frames [][]byte, ok bool)
+	// started reports whether content (text or a tool call) has begun.
+	started() bool
+	// filtered reports whether the upstream ended the stream for safety.
+	filtered() bool
+}
+
+func familyFor(name string) family {
+	switch name {
+	case "anthropic":
+		return anthropicFamily{}
+	case "gemini":
+		return geminiFamily{}
+	default:
+		return openaiFamily{}
+	}
+}
+
+// Client is the upstream HTTP client.
+type Client struct {
+	HTTP *http.Client
+}
+
+// NewClient builds a client that never follows redirects or uses proxies.
+func NewClient() *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.MaxIdleConnsPerHost = 256
+	return &Client{HTTP: &http.Client{
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+var contentFilterHints = []string{"content_filter", "content policy", "content_policy", "safety", "blocked", "prohibited", "moderation"}
+var contextLengthHints = []string{"context_length", "context length", "maximum context", "too many tokens", "max_tokens is too large", "prompt is too long"}
+
+func hasAny(s string, hints []string) bool {
+	s = strings.ToLower(s)
+	for _, h := range hints {
+		if strings.Contains(s, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// Do performs the attempt. parent is the caller's context; ctx carries the
+// attempt deadline.
+func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWriter) Result {
+	start := time.Now()
+	fam := familyFor(call.Target.Provider.Spec.Dialect)
+	stream := call.Req.Features.Stream
+	path, body, fh, err := fam.build(call, stream)
+	if err != nil {
+		// A request this family cannot express is skipped, not terminal: another
+		// family in the chain may still serve it.
+		return Result{Class: outcome.Skipped, Detail: "translate: " + err.Error()}
+	}
+	prov := call.Target.Provider
+	url := strings.TrimRight(prov.Spec.BaseURL, "/") + path
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var ttftTimer *time.Timer
+	if call.TTFT > 0 {
+		ttftTimer = time.AfterFunc(call.TTFT, func() { cancel(errors.New("ttft")) })
+		defer ttftTimer.Stop()
+	}
+	firstByte := func() time.Duration {
+		if ttftTimer != nil {
+			ttftTimer.Stop()
+		}
+		return time.Since(start)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return Result{Class: outcome.UpstreamAuth, Detail: "bad_url"}
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/json")
+	for k, vs := range fh {
+		req.Header[k] = vs
+	}
+	for k, v := range prov.Spec.Headers {
+		req.Header.Set(k, v)
+	}
+	for k, v := range call.Target.Spec.Headers {
+		req.Header.Set(k, v)
+	}
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return Result{Class: classifyTransport(parent, err), Detail: "transport"}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		ttft := firstByte()
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		r := fam.classify(resp.StatusCode, resp.Header, snippet)
+		r.TTFT = ttft
+		return r
+	}
+	if stream {
+		// For streams the TTFT clock runs until content begins.
+		return c.stream(parent, resp, fam.newStream(call.Target.Model), call, w, firstByte)
+	}
+	ttft := firstByte()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	if err != nil {
+		return Result{Class: classifyTransport(parent, err), Detail: "read_body", TTFT: ttft}
+	}
+	if len(data) > MaxResponseBytes {
+		return Result{Class: outcome.InvalidOutput, Detail: "too_large", TTFT: ttft}
+	}
+	normalized, nr := fam.normalize(data, call.Target.Model)
+	if nr.Class != "" && nr.Class != outcome.OK {
+		nr.TTFT = ttft
+		return nr
+	}
+	r := validate(normalized, call.JSONRequired)
+	r.TTFT = ttft
+	if r.Class != outcome.OK {
+		return r
+	}
+	call.Commit(w.Header())
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	r.Committed = true
+	if _, err := w.Write(normalized); err != nil {
+		r.Class, r.Detail = outcome.StreamBroken, "client_write"
+	}
+	return r
+}
+
+func classifyTransport(parent context.Context, err error) outcome.Class {
+	if parent.Err() != nil {
+		return outcome.Cancelled
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return outcome.ConnectFailed
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return outcome.ConnectFailed
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return outcome.Timeout
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return outcome.Timeout
+	}
+	return outcome.Broken
+}
+
+// classifyStatus is the shared HTTP status mapping; families refine it.
+func classifyStatus(status int, h http.Header, body string) Result {
+	r := Result{Status: status, Detail: "http_" + strconv.Itoa(status)}
+	retryAfter := parseRetryAfter(h.Get("Retry-After"))
+	switch {
+	case status == http.StatusTooManyRequests:
+		r.Class, r.RetryAfter = outcome.Overloaded, retryAfter
+	case status == http.StatusServiceUnavailable && retryAfter > 0:
+		r.Class, r.RetryAfter = outcome.Overloaded, retryAfter
+	case status == http.StatusRequestTimeout || status == http.StatusGatewayTimeout:
+		r.Class = outcome.Timeout
+	case status >= 500:
+		r.Class = outcome.Unavailable
+	case status == 401 || status == 402 || status == 403 || status == 404:
+		r.Class = outcome.UpstreamAuth
+	case hasAny(body, contentFilterHints):
+		r.Class = outcome.ContentFiltered
+	case hasAny(body, contextLengthHints):
+		r.Class, r.Detail = outcome.RequestInvalid, "context_length"
+	default:
+		r.Class = outcome.RequestInvalid
+	}
+	return r
+}
+
+func parseRetryAfter(v string) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if s, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && s >= 0 {
+		return time.Duration(s) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+type completion struct {
+	Choices []struct {
+		Message struct {
+			Content   json.RawMessage   `json:"content"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error json.RawMessage `json:"error"`
+	Usage *struct {
+		Prompt     int `json:"prompt_tokens"`
+		Completion int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// validate checks a normalized OpenAI chat.completion.
+func validate(data []byte, jsonRequired bool) Result {
+	var c completion
+	if err := json.Unmarshal(data, &c); err != nil {
+		return Result{Class: outcome.InvalidOutput, Detail: "malformed_json"}
+	}
+	if len(c.Choices) == 0 {
+		if len(c.Error) > 0 && string(c.Error) != "null" {
+			// "HTTP 200 wrapping an error": classify from the embedded error.
+			if hasAny(string(c.Error), contentFilterHints) {
+				return Result{Class: outcome.ContentFiltered, Detail: "embedded_error"}
+			}
+			return Result{Class: outcome.Unavailable, Detail: "embedded_error"}
+		}
+		return Result{Class: outcome.InvalidOutput, Detail: "no_choices"}
+	}
+	var usage Usage
+	if c.Usage != nil {
+		usage = Usage{Input: c.Usage.Prompt, Output: c.Usage.Completion}
+	}
+	first := c.Choices[0]
+	var text string
+	_ = json.Unmarshal(first.Message.Content, &text)
+	if first.FinishReason == "content_filter" && strings.TrimSpace(text) == "" {
+		return Result{Class: outcome.ContentFiltered, Detail: "finish_content_filter", Usage: usage}
+	}
+	if jsonRequired && len(first.Message.ToolCalls) == 0 && !json.Valid([]byte(stripFence(text))) {
+		return Result{Class: outcome.InvalidOutput, Detail: "json_contract", Usage: usage}
+	}
+	return Result{Class: outcome.OK, Usage: usage}
+}
+
+// stripFence tolerates a single surrounding ```json fence.
+func stripFence(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") && strings.HasSuffix(s, "```") && len(s) >= 6 {
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "```"), "```")
+		s = strings.TrimPrefix(s, "json")
+	}
+	return strings.TrimSpace(s)
+}
+
+func (c *Client) stream(parent context.Context, resp *http.Response, tr translator, call Call, w http.ResponseWriter, firstByte func() time.Duration) Result {
+	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if media != "text/event-stream" {
+		return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
+	}
+	reader := newSSEReader(bufio.NewReaderSize(resp.Body, 32<<10))
+	var pending [][]byte
+	pendingBytes := 0
+	var ttft time.Duration
+	done := false
+
+	// Read until content begins so a dead or erroring stream can still fall
+	// back before anything reaches the client.
+	for !tr.started() && !done {
+		ev, err := reader.next()
+		if err == io.EOF {
+			frames, ok := tr.finish()
+			pending = append(pending, frames...)
+			if !ok || !tr.started() {
+				return emptyStream(tr)
+			}
+			done = true
+			break
+		}
+		if err != nil {
+			return Result{Class: classifyTransport(parent, err), Detail: "before_first_event"}
+		}
+		frames, fail, d := tr.event(ev)
+		if fail != nil {
+			return *fail
+		}
+		for _, f := range frames {
+			pending = append(pending, f)
+			pendingBytes += len(f)
+		}
+		if pendingBytes > 1<<20 {
+			return Result{Class: outcome.InvalidOutput, Detail: "oversized_preamble"}
+		}
+		if d {
+			done = true
+			if !tr.started() {
+				return emptyStream(tr)
+			}
+		}
+	}
+	ttft = firstByte()
+
+	call.Commit(w.Header())
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	res := Result{Class: outcome.OK, Committed: true, TTFT: ttft}
+	write := func(frames [][]byte) bool {
+		for _, f := range frames {
+			if _, err := w.Write(f); err != nil {
+				res.Class, res.Detail = outcome.StreamBroken, "client_write"
+				return false
+			}
+		}
+		_ = rc.Flush()
+		return true
+	}
+	if !write(pending) || done {
+		return res
+	}
+	broken := func(detail string) Result {
+		res.Class, res.Detail = outcome.StreamBroken, detail
+		if parent.Err() != nil {
+			res.Class = outcome.Cancelled
+			return res
+		}
+		_, _ = io.WriteString(w, "data: {\"error\":{\"code\":\"stream_broken\",\"message\":\"upstream stream interrupted\"}}\n\n")
+		_ = rc.Flush()
+		return res
+	}
+	for {
+		ev, err := reader.next()
+		if err == io.EOF {
+			frames, ok := tr.finish()
+			if !write(frames) {
+				return res
+			}
+			if !ok {
+				return broken("unexpected_eof")
+			}
+			return res
+		}
+		if err != nil {
+			return broken("upstream_read")
+		}
+		frames, fail, d := tr.event(ev)
+		if !write(frames) {
+			return res
+		}
+		if fail != nil {
+			return broken("stream_error_event")
+		}
+		if d {
+			return res
+		}
+	}
+}
+
+func emptyStream(tr translator) Result {
+	if tr.filtered() {
+		return Result{Class: outcome.ContentFiltered, Detail: "stream_filtered"}
+	}
+	return Result{Class: outcome.InvalidOutput, Detail: "empty_stream"}
+}
+
+// sseEvent is one server-sent event.
+type sseEvent struct {
+	name string
+	data []byte
+}
+
+type sseReader struct{ r *bufio.Reader }
+
+func newSSEReader(r *bufio.Reader) *sseReader { return &sseReader{r: r} }
+
+// next returns the next event with a data field; comments are skipped.
+func (s *sseReader) next() (sseEvent, error) {
+	var ev sseEvent
+	var data [][]byte
+	for {
+		line, err := s.r.ReadBytes('\n')
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 {
+			if len(data) > 0 {
+				ev.data = bytes.Join(data, []byte("\n"))
+				return ev, nil
+			}
+			if err != nil {
+				return ev, err
+			}
+			ev = sseEvent{}
+			continue
+		}
+		switch {
+		case trimmed[0] == ':':
+		case bytes.HasPrefix(trimmed, []byte("event:")):
+			ev.name = string(bytes.TrimSpace(trimmed[len("event:"):]))
+		case bytes.HasPrefix(trimmed, []byte("data:")):
+			data = append(data, bytes.TrimPrefix(trimmed[len("data:"):], []byte(" ")))
+		}
+		if err != nil {
+			if len(data) > 0 {
+				ev.data = bytes.Join(data, []byte("\n"))
+				return ev, nil
+			}
+			return ev, err
+		}
+	}
+}
+
+func frame(v any) []byte {
+	b, _ := json.Marshal(v)
+	return append(append([]byte("data: "), b...), '\n', '\n')
+}
+
+var doneFrame = []byte("data: [DONE]\n\n")

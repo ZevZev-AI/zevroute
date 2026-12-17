@@ -12,8 +12,8 @@ providers:
       - {ref: env://RELAY_KEY_1, alias: relay-1}
       - {ref: env://RELAY_KEY_2, alias: relay-2}
   official:
-    dialect: openai
-    base_url: http://mockupstream:8000/v1
+    dialect: gemini            # same chain, different protocol: translated in and out
+    base_url: http://mockupstream:8000/v1beta
     fault_domain: vendor-x-official
     credentials: [{ref: env://OFFICIAL_KEY, alias: official-1}]
   self-hosted:
