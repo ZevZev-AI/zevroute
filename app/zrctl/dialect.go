@@ -1,4 +1,4 @@
-package main
+package zrctl
 
 import (
 	"bytes"
@@ -96,7 +96,11 @@ func dialectRender(args []string) error {
 		return err
 	}
 	req.Features.Scene = *scene
-	rd, err := dialect.Render(dialect.Call{Target: t, Key: credential.Key{Alias: "preview", Value: keyPlaceholder}, Req: req})
+	call := dialect.Call{Target: t, Key: credential.Key{Alias: "preview", Value: keyPlaceholder}, Req: req}
+	if sc := snap.Scenes[*scene]; sc != nil {
+		call.Prompt = sc.Prompts[t.Name]
+	}
+	rd, err := dialect.Render(call)
 	if err != nil {
 		return err
 	}

@@ -7,9 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ZevZev-AI/zevroute/internal/config"
 )
 
 const doc = `
@@ -121,4 +124,37 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not reached")
+}
+
+func TestPrepareFailureRejects(t *testing.T) {
+	withPlugin := doc + "plugins: {x: {sha256: \"" + strings.Repeat("a", 64) + "\"}}\n"
+	kv := &fakeKV{data: map[string][]byte{}, watch: make(chan WatchEvent)}
+	a, _ := json.Marshal(Active{Release: "r1"})
+	kv.data["/zr"+ActiveKey] = a
+	kv.data["/zr"+ReleasesPrefix+"r1"] = []byte(doc)
+	l := newLoader(kv, "")
+	var prepared []string
+	l.Prepare = func(_ context.Context, s *config.Snapshot) error {
+		prepared = append(prepared, s.Release)
+		return errors.New("plugin x: not found")
+	}
+	var rejected []string
+	l.OnReject = func(id string, _ error) { rejected = append(rejected, id) }
+	if err := l.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared) != 0 {
+		t.Fatal("prepare ran for a release without plugins")
+	}
+	kv.mu.Lock()
+	kv.data["/zr"+ReleasesPrefix+"r2"] = []byte(withPlugin)
+	a, _ = json.Marshal(Active{Release: "r2"})
+	kv.data["/zr"+ActiveKey] = a
+	kv.mu.Unlock()
+	if err := l.loadFromKV(context.Background()); err == nil {
+		t.Fatal("release with unloadable plugins activated")
+	}
+	if l.Current().Release != "r1" || len(rejected) != 1 || rejected[0] != "r2" || len(prepared) != 1 {
+		t.Fatalf("current=%s rejected=%v prepared=%v", l.Current().Release, rejected, prepared)
+	}
 }

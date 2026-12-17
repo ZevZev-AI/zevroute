@@ -37,6 +37,11 @@ type Snapshot struct {
 	Scenes    map[string]*CScene
 	Dialects  map[string]*CDialect
 	Defaults  CDefaults
+	// Plugins by name.
+	Plugins map[string]*CPlugin
+	// Preprocessors and ObjectStores by name.
+	Preprocessors map[string]*CPreprocessor
+	ObjectStores  map[string]*CObjectStore
 }
 
 // CDefaults are resolved global defaults.
@@ -68,6 +73,7 @@ type CTarget struct {
 	Model      string
 	Modalities map[string]bool
 	Spec       Target
+	Preprocess *CTargetPreprocess
 	native     map[string]map[string]bool
 }
 
@@ -95,6 +101,42 @@ type CScene struct {
 	OnExhausted *Exhausted
 	Schedules   []*CSchedule
 	Variants    []*CVariant
+	// Prompts are the prompt variants by target name.
+	Prompts map[string]*CPrompt
+	// Shadow rules and their generation.
+	Shadow           []*CShadow
+	ShadowGeneration int
+	// Cache is the context cache policy (nil: none).
+	Cache *CContextCache
+}
+
+// CContextCache is a compiled context cache policy.
+type CContextCache struct {
+	Targets       map[string]bool
+	Prefix        bool // system_and_prefix
+	TTL           time.Duration
+	RefreshBefore time.Duration
+	MinTokens     int
+}
+
+// CShadow is a compiled shadow rule.
+type CShadow struct {
+	Name             string
+	Target           *CTarget
+	BasisPoints      int // out of 10000
+	Timeout          time.Duration
+	Delivery         string
+	Mode             string
+	Enqueue          string
+	ExcludeIfPrimary bool
+	Hash             Hash
+}
+
+// CPrompt is a resolved prompt variant.
+type CPrompt struct {
+	Name string
+	Mode string
+	Text string
 }
 
 // CVariant is a compiled variant: BasisPoints out of 10000 requests.
@@ -261,7 +303,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 		return nil, fmt.Errorf("unsupported schema_version %d (this build supports %d)", doc.SchemaVersion, SchemaVersion)
 	}
 	snap := &Snapshot{Providers: map[string]*CProvider{}, Targets: map[string]*CTarget{}, Scenes: map[string]*CScene{}, Dialects: map[string]*CDialect{}}
-	dr := &dialectResolver{e: &e, release: doc.Dialects, compiled: map[string]*CDialect{}, visiting: map[string]bool{}}
+	snap.Plugins = compilePlugins(&e, doc)
+	dr := &dialectResolver{e: &e, release: doc.Dialects, compiled: map[string]*CDialect{}, visiting: map[string]bool{}, plugins: snap.Plugins}
 	for name := range doc.Dialects {
 		if !namePattern.MatchString(name) {
 			e.add("dialect %q: invalid name", name)
@@ -370,6 +413,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 		snap.Providers[name] = &CProvider{Name: name, Spec: p, Status: status, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
 	}
 
+	snap.ObjectStores = compileObjectStores(&e, doc)
+	snap.Preprocessors = compilePreprocessors(&e, doc, snap.ObjectStores)
 	for name, t := range doc.Targets {
 		if !namePattern.MatchString(name) {
 			e.add("target %q: invalid name", name)
@@ -402,7 +447,17 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("target %q: header %q must come from credentials", name, h)
 			}
 		}
-		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native}
+		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native,
+			Preprocess: compileTargetPreprocess(&e, "target "+name, t.Preprocess, snap.Preprocessors)}
+	}
+
+	for name, text := range doc.Prompts {
+		if !namePattern.MatchString(name) {
+			e.add("prompt %q: invalid name", name)
+		}
+		if strings.TrimSpace(text) == "" || len(text) > maxPromptBytes {
+			e.add("prompt %q: must be non-empty and at most %d bytes", name, maxPromptBytes)
+		}
 	}
 
 	chains := map[string][]*CStage{}
@@ -550,6 +605,121 @@ func Compile(doc *Document) (*Snapshot, error) {
 		}
 		for i, sc := range s.Schedules {
 			cs.Schedules = append(cs.Schedules, compileSchedule(&e, fmt.Sprintf("%s schedule[%d]", where, i), sc, stagesByName[sc.Stage]))
+		}
+		for target, pv := range s.PromptVariants {
+			pw := fmt.Sprintf("%s prompt_variants[%s]", where, target)
+			if snap.Targets[target] == nil {
+				e.add("%s: unknown target", pw)
+			}
+			mode := pv.Mode
+			if mode == "" {
+				mode = PromptReplaceSystem
+			}
+			if mode != PromptReplaceSystem && mode != PromptPrependSystem && mode != PromptAppendSystem {
+				e.add("%s: mode must be replace_system, prepend_system or append_system", pw)
+			}
+			text, ok := doc.Prompts[pv.Prompt]
+			if !ok {
+				e.add("%s: unknown prompt %q", pw, pv.Prompt)
+			}
+			if cs.Prompts == nil {
+				cs.Prompts = map[string]*CPrompt{}
+			}
+			cs.Prompts[target] = &CPrompt{Name: pv.Prompt, Mode: mode, Text: text}
+		}
+		cs.ShadowGeneration = s.ShadowGeneration
+		if s.ShadowGeneration < 0 {
+			e.add("%s: shadow_generation must be >= 0", where)
+		}
+		seenShadow := map[string]bool{}
+		for i, r := range s.Shadow {
+			sw := fmt.Sprintf("%s shadow[%d]", where, i)
+			if !namePattern.MatchString(r.Name) || seenShadow[r.Name] {
+				e.add("%s: name must be unique and valid", sw)
+			}
+			seenShadow[r.Name] = true
+			cr := &CShadow{Name: r.Name, Target: snap.Targets[r.Target], ExcludeIfPrimary: r.ExcludeIfPrimary,
+				Delivery: r.Delivery, Mode: r.Mode, Enqueue: r.Enqueue, Timeout: ms(r.TimeoutMS)}
+			if cr.Target == nil {
+				e.add("%s: unknown target %q", sw, r.Target)
+			} else if cr.Target.Provider.Status == StatusDisabled {
+				e.add("%s: target %q belongs to a disabled provider", sw, r.Target)
+			}
+			cr.BasisPoints = int(math.Round(r.Percent * 100))
+			if r.Percent <= 0 || r.Percent > 100 || math.Abs(float64(cr.BasisPoints)-r.Percent*100) > 1e-6 {
+				e.add("%s: percent must be in (0, 100] with at most two decimals", sw)
+			}
+			if r.TimeoutMS == 0 {
+				cr.Timeout = 30 * time.Second
+			} else if r.TimeoutMS < 100 || r.TimeoutMS > 900000 {
+				e.add("%s: timeout_ms must be within [100, 900000]", sw)
+			}
+			if cr.Delivery == "" {
+				cr.Delivery = ShadowInline
+			}
+			switch cr.Delivery {
+			case ShadowInline:
+				if cr.Mode == "" {
+					cr.Mode = ShadowAfter
+				}
+				if cr.Mode != ShadowAfter && cr.Mode != ShadowConcurrent {
+					e.add("%s: mode must be after or concurrent", sw)
+				}
+				if cr.Enqueue != "" {
+					e.add("%s: enqueue applies to durable delivery only", sw)
+				}
+			case ShadowDurable:
+				if cr.Mode != "" {
+					e.add("%s: mode applies to inline delivery only", sw)
+				}
+				if cr.Enqueue == "" {
+					cr.Enqueue = ShadowAfterPrimary
+				}
+				if cr.Enqueue != ShadowAfterPrimary && cr.Enqueue != ShadowBeforePrimary {
+					e.add("%s: enqueue must be after_primary or before_primary", sw)
+				}
+			default:
+				e.add("%s: delivery must be inline or durable", sw)
+			}
+			cr.Hash = resolveHash(&e, sw, r.Hash, Hash{Mode: "zr_v1"})
+			cs.Shadow = append(cs.Shadow, cr)
+		}
+		if cc := s.ContextCache; cc != nil {
+			cw := where + " context_cache"
+			c := &CContextCache{Targets: map[string]bool{}, TTL: ms(cc.TTLMS), RefreshBefore: ms(cc.RefreshBeforeMS), MinTokens: cc.MinTokens}
+			if len(cc.Targets) == 0 {
+				e.add("%s: targets is required", cw)
+			}
+			for _, t := range cc.Targets {
+				if snap.Targets[t] == nil {
+					e.add("%s: unknown target %q", cw, t)
+				}
+				c.Targets[t] = true
+			}
+			switch cc.Key {
+			case "", CacheKeySystem:
+			case CacheKeySystemAndPrefix:
+				c.Prefix = true
+			default:
+				e.add("%s: key must be system or system_and_prefix", cw)
+			}
+			if cc.TTLMS == 0 {
+				c.TTL = time.Hour
+			} else if cc.TTLMS < 60000 || cc.TTLMS > 7*24*3600000 {
+				e.add("%s: ttl_ms must be within [60000, 604800000]", cw)
+			}
+			if cc.RefreshBeforeMS == 0 {
+				c.RefreshBefore = 5 * time.Minute
+			}
+			if c.RefreshBefore < 0 || c.RefreshBefore >= c.TTL {
+				e.add("%s: refresh_before_ms must be below ttl_ms", cw)
+			}
+			if cc.MinTokens == 0 {
+				c.MinTokens = 1024
+			} else if cc.MinTokens < 0 {
+				e.add("%s: min_tokens must be >= 0", cw)
+			}
+			cs.Cache = c
 		}
 		snap.Scenes[name] = cs
 	}
@@ -982,11 +1152,25 @@ func validCredentialRef(ref string) bool {
 func (s *Snapshot) SecretIDs() []string {
 	seen := map[string]bool{}
 	var ids []string
+	add := func(ref string) {
+		if id, ok := strings.CutPrefix(ref, "secret://"); ok && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
 	for _, p := range s.Providers {
 		for _, c := range p.Spec.Credentials {
-			if id, ok := strings.CutPrefix(c.Ref, "secret://"); ok && !seen[id] {
-				seen[id] = true
-				ids = append(ids, id)
+			add(c.Ref)
+		}
+	}
+	for _, os := range s.ObjectStores {
+		add(os.Spec.AccessKey.Ref)
+		add(os.Spec.SecretKey.Ref)
+	}
+	for _, p := range s.Preprocessors {
+		for _, b := range p.Spec.Backends {
+			if b.Credential != nil {
+				add(b.Credential.Ref)
 			}
 		}
 	}
@@ -1134,3 +1318,6 @@ func capCanary(cands []CCandidate, pct float64) {
 		i = j
 	}
 }
+
+// maxPromptBytes bounds one prompt text; releases live in etcd.
+const maxPromptBytes = 64 << 10

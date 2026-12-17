@@ -56,16 +56,19 @@ Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin
 
 | 命令 | 说明 |
 |---|---|
-| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式 |
+| `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文 |
+| `zevroute shadow-worker` | 执行 durable 影子任务，见下文 |
 | `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
-| `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；在线实例不支持该 `schema_version` |
+| `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；引用了未推送的插件；在线实例不支持该 `schema_version` |
 | `zrctl diff --config FILE` / `--to RELEASE` | 与当前活动 Release（或 `--from`）做结构化 diff；`--old FILE` 时离线比较 |
 | `zrctl rollback [RELEASE]` | 改活动指针；不带参数时回到上一个 Release |
 | `zrctl releases` / `zrctl status` / `zrctl audit` | Release 历史、各实例加载的 Release 与收敛情况、审计日志 |
 | `zrctl switch set/list/delete` | 运维开关，见下文 |
 | `zrctl provider add/test/promote/disable/remove/list` | 零代码渠道上架，见下文 |
+| `zrctl import` / `zrctl replay` | 配置转译与决策回放，见下文 |
+| `zrctl plugin push/inspect/run` | WebAssembly 方言插件，见下文 |
 | `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
 
 ## 开发
@@ -123,6 +126,46 @@ providers:
 - CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
 - 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
 - `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
+
+## 方言插件（WebAssembly）
+
+有些情况方言的声明式字段表达不了，比如非常规的请求签名、厂商自定义的响应信封、HTTP 200 里包着的错误码。这些可以交给 WebAssembly 插件处理，网关不需要重新构建：
+
+```bash
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o envelope.wasm ./examples/plugins/envelope
+zrctl plugin inspect envelope.wasm                 # 本地加载，列出导出的钩子
+echo '{"url":"https://x","headers":{},"body":"{}","credential":"k","time":"2026-01-01T00:00:00Z"}' \
+  | zrctl plugin run envelope.wasm sign            # 按网关的方式调用一个钩子
+zrctl plugin push envelope.wasm                    # 存进 etcd（按内容哈希分块），打印 sha256
+```
+
+```yaml
+plugins:
+  envelope: {sha256: 6372d0…a534, timeout_ms: 200, memory_mib: 32}   # 或加 url: https://… / file://…
+dialects:
+  vendor-x: {extends: openai, auth: {type: none}, plugin: envelope}
+```
+
+- **钩子**：插件可以导出四个钩子，均为可选：
+  - `transform_request`：改写请求的 URL、头和请求体；
+  - `sign`：拿到凭据，给请求签名；
+  - `transform_response`：改写缓冲响应，流式响应逐个事件调用；
+  - `classify_error`：把响应映射为 outcome，HTTP 200 的响应也会经过它。
+  - ABI 见 `internal/plugin` 的包文档，示例见 `examples/plugins/envelope`。
+- **沙箱**：
+  - 运行时是纯 Go 的 wazero，只提供 WASI preview 1。
+  - 不挂载文件系统，也没有环境变量；WASI 本身不提供网络。
+  - 内存按 `memory_mib` 封顶，每次调用受 `timeout_ms` 限制，超时直接终止实例。
+- **失败语义**：
+  - 请求侧钩子出错，或超时，表示请求还没有发出：记为 `skipped`，然后兜底到下一个目标。
+  - `transform_response` 出错记为 `invalid_output`。
+  - `classify_error` 出错时退回方言的错误规则。
+- **加载**：
+  - Release 生效前，必须加载完它引用的所有插件，并通过哈希校验；有一个失败，这个 Release 就会被拒绝，网关继续使用当前配置。
+  - `zrctl publish` 会检查插件是否已经推送。
+  - 拉取过的插件按哈希缓存在 `--plugin-cache`（默认是 `--lkg` 所在目录下的 `plugins/`）。etcd 不可用时，网关仍能从 LKG 冷启动。
+- **指标**：`zevroute_plugin_calls_total{plugin, hook, result}`、`zevroute_plugin_duration_seconds`。
+- **模块选择**：Go 编出的插件约 5 MB，启动也较慢。热路径建议用 TinyGo 或 Rust。
 
 ## 共享状态、自适应份额、时段与灰度
 
@@ -229,7 +272,7 @@ scenes:
 
 - **排序与权重**：先按 provider 的 `priority` 分组，高优先级组先尝试；同组内按 `weight` 分流。
 - **canary 份额**：canary 渠道在每个优先级组内的份额被 `defaults.canary_max_percent`（默认 5%）封顶。
-- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。影子流量对比尚未实现。
+- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。`shadow` 状态的渠道可以作为影子目标，见下文“影子流量”。
 - **与其他规则一致**：资格、熔断、开关、故障域等规则对展开出来的候选同样生效。
 
 ## Console
@@ -259,6 +302,139 @@ zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users us
 | `viewer` | 只读 |
 | `operator` | 新建渠道、探测、下架；开关（不能设 `ttl: none`） |
 | `admin` | 另外可以灰度 / 启用、强制越过探测闸门（审计备注里会标明）、编辑发布、回滚、永久开关 |
+
+## 提示词变体与请求头
+
+某些渠道要换一套提示词才能达到同等效果。提示词放在文档顶层，场景按 target 引用：
+
+```yaml
+prompts:
+  strict-json: "Answer with one JSON object and nothing else."
+scenes:
+  moderation:
+    prompt_variants:
+      flash-relay: {prompt: strict-json, mode: prepend_system}   # replace_system（默认）/ prepend_system / append_system
+```
+
+- 提示词随 Release 一起校验，也会出现在 diff 里。
+- 改写只作用于发给该 target 的那一次尝试；兜底到其他 target 时用的仍是调用方的原始提示词。
+- 非密钥请求头（例如服务档位）写在 provider 或 target 的 `headers` 上。密钥类请求头会被拒绝，只能来自凭据。
+
+## 上下文缓存
+
+长系统提示或长文档反复出现的场景，可以让支持缓存的目标复用已缓存的前缀：
+
+```yaml
+scenes:
+  doc-qa:
+    context_cache:
+      targets: [gemini-pro, claude-sonnet]
+      key: system_and_prefix    # 缓存系统提示 + 请求里 zr_cache_prefix 指定的前 N 条消息；默认 system 只缓存系统提示
+      ttl_ms: 3600000           # 显式缓存的有效期
+      refresh_before_ms: 300000 # 到期前这么久异步重建
+      min_tokens: 1024          # 太短不缓存（按 4 字符 ≈ 1 token 估算）
+```
+
+**两种缓存方式**：
+- **Gemini**（显式缓存）：首次遇到某个前缀时，由一个实例在后台创建 `cachedContents`，这次请求照常发送完整提示。
+  - 注册表放在 StateStore 里，配了 `--redis` 时整个集群共享。
+  - 之后的请求只发送剩余消息和缓存引用。
+- **Anthropic**（标记缓存）：在系统提示和前缀的最后一块打上 `cache_control`，由上游自行缓存，不需要注册表。
+
+**缓存永远不会导致请求失败**：
+- 注册表读写总共只有 250ms 的预算，出错时就发送完整提示。
+- 创建失败的前缀会被记住 24 小时，期间不再重试创建。
+- 上游表示缓存引用已失效时，删除注册表条目，并用完整提示对同一目标重发一次。这是唯一允许对同一目标重发的情况，而且不算兜底。
+
+**观测**：指标 `zevroute_context_cache_total{target, result}`。
+
+## 媒体预处理
+
+多模态请求里的 `image_url` / `video_url` / `audio_url` 可以在发给上游之前先处理：下载后内联成 base64，或转存到 S3 兼容存储，再换成签名 URL 或对象 URI。
+
+```yaml
+object_stores:
+  media: {kind: s3, endpoint: "https://s3.us-east-1.amazonaws.com", region: us-east-1, bucket: zr-media,
+          access_key: {ref: "secret://media-ak"}, secret_key: {ref: "secret://media-sk"}}
+preprocessors:
+  rehost:
+    kind: media
+    store: media
+    backends:
+      - {name: local, max_concurrency: 16}
+      - {name: farm, kind: remote, weight: 0, url: "https://prep.internal/v1/prepare"}
+    overflow: [{from: local, when: [admission_full], to: farm}]
+    limits: {max_asset_bytes: 50MiB, allowed_hosts: ["*.cdn.example.com"]}
+targets:
+  vision: {provider: p, model: m, preprocess: {pipeline: rehost, output: signed_https, timeout_ms: 5000}}
+```
+
+- 预处理在发出请求之前完成。失败时跳过该目标（`skipped:preprocess_failed`），然后兜底到下一个目标；配置 `on_failure: original_refs` 时，改为把原始引用直接发出。
+- 同一请求内，预处理结果按 (pipeline, output) 复用，兜底时不会重复下载。
+- 默认拒绝私网和回环地址（按连接时的实际 IP 判断）；重定向最多 3 跳，每跳都重新校验。
+- 远端后端的协议见 `docs/design.md` §8.3。HTTP 429 和不可用可以触发溢出，溢出只发生一次。
+- 指标：`zevroute_preprocess_total{pipeline, backend, result}` 和 `zevroute_preprocess_duration_seconds`。
+
+## 影子流量
+
+把一部分请求复制给另一个 target 做对比，调用方无感知：
+
+```yaml
+scenes:
+  chat:
+    shadow_generation: 1          # 对比口径变化时递增，队列里旧代次的任务直接丢弃
+    shadow:
+      - {name: eval-new, target: new-flash, percent: 5}                           # inline，主请求结束后执行
+      - {name: eval-long, target: big-model, percent: 1, mode: concurrent}        # 与主请求同时开始
+      - {name: batch-eval, target: new-flash, percent: 20, delivery: durable}     # 进外部队列，由 worker 执行
+```
+
+**执行方式**：
+- 影子请求只发一次，不兜底，始终非流式；不进主请求的指标，也不进目标的熔断样本。
+- 运维开关、渠道并发上限和窗口配额对影子请求同样生效。
+- `status: shadow` 的渠道可以作为影子目标，但不接真实流量。
+
+**对比内容**：两侧是否成功（`zevroute_shadow_agreement_total{kind}`）、输出长度比、JSON 合法性、延迟。每次影子调用在 `/admin/traces?shadow=1` 留一条 trace。
+
+**inline 模式**：进程内有界队列（`--shadow-queue`，默认 1000；`--shadow-workers`，默认 8），队列满了直接丢弃并计数。
+
+**durable 模式**：网关用 `--shadow-sink redis://...` 写入 Redis Stream，独立的 `zevroute shadow-worker` 消费执行：
+
+```sh
+zevroute shadow-worker --etcd http://127.0.0.1:2379 --secrets-key key.pem --shadow-sink redis://redis:6379/0 --shadow-workers 16
+```
+
+worker 与网关加载同一份 Release、密钥和开关，并注册到实例列表（`role: shadow-worker`）。
+
+## 迁移：转译、回放与对齐
+
+从既有网关迁移时，不要求旧配置字段兼容，而是转译成等价的 Release，再逐步验证。
+
+1. **转译**：`zrctl import --from <format> --input legacy.json --out release.yaml --report report.md`
+   - 报告里每个源字段标为 `mapped` / `defaulted` / `unsupported`；原来写死在代码里的行为也会写成显式配置，并标注出来。
+   - 有任何 `unsupported` 时，命令以非零退出。
+2. **决策回放**：`zrctl replay --config release.yaml --log requests.jsonl [--min-rate 1.0]`
+   - 用旧系统的请求日志驱动新 planner，比较首选渠道。日志格式是 `pkg/importer.Record` 的 JSON Lines；转译器实现了 `LogConverter` 的，可以用 `--from` 直接读原始日志。
+   - 不一致的请求会打印出来，或用 `--report` 写成 JSON Lines。
+3. **镜像运行**：旧网关把一部分流量镜像过来。
+   - `zevroute serve --mode plan-only`：只计算并记录选路计划，响应体就是计划，不调用上游。
+   - `--mode mirror`：真实调用上游，但只返回结果摘要（命中的目标、兜底层级、attempt 序列），不返回内容。
+
+**扩展点**：
+- 具体格式的转译器（`pkg/importer`）和私有请求格式的接入编解码器（`pkg/ingress`）是代码插件，开源仓只提供接口。
+- 编解码器挂在 `POST /v1/ingress/<name>`，与 `/v1/chat/completions` 走同一套鉴权和路由，响应始终是非流式的。
+- 私有构建注册自己的实现，再链接 `app/gateway` 或 `app/zrctl` 即可：
+
+```go
+package main
+
+import (
+	"github.com/ZevZev-AI/zevroute/app/gateway"
+	_ "example.com/internal/zevroute-plugins" // init() 中调用 ingress.Register / importer.Register
+)
+
+func main() { gateway.Main() }
+```
 
 ## 托管密钥（secret://）
 
@@ -290,7 +466,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色） | 上架时拉取上游模型列表；影子流量对比；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的 SigV4 / 服务账号鉴权、`generic_json` 协议族与 WASM 插件 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式 | 上架时拉取上游模型列表；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的服务账号鉴权与 `generic_json` 协议族；大媒体流式上传 |
 
 ## 许可
 

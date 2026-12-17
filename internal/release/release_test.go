@@ -15,6 +15,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/instance"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
+	"github.com/ZevZev-AI/zevroute/internal/plugin"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 )
@@ -283,5 +284,27 @@ func TestRoundTripHasNoDiff(t *testing.T) {
 		if err != nil || len(changes) != 0 {
 			t.Fatalf("round trip changed %s: %+v %v", path, changes, err)
 		}
+	}
+}
+
+func TestPublishNeedsPushedPlugins(t *testing.T) {
+	ctx := context.Background()
+	m, mem := manager()
+	module := []byte("\x00asm\x01\x00\x00\x00")
+	sha := plugin.Sum(module)
+	doc := docA + "plugins: {p: {sha256: \"" + sha + "\"}}\n"
+	if _, err := m.Publish(ctx, PublishInput{Release: "r1", Document: []byte(doc)}); err == nil || !strings.Contains(err.Error(), "zrctl plugin push") {
+		t.Fatalf("missing plugin: %v", err)
+	}
+	if _, err := plugin.Push(ctx, mem.Get, mem.Put, prefix, module); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Publish(ctx, PublishInput{Release: "r1", Document: []byte(doc)}); err != nil {
+		t.Fatal(err)
+	}
+	// url plugins are not looked up in the store.
+	doc2 := docA + "plugins: {p: {sha256: \"" + strings.Repeat("0", 64) + "\", url: \"https://plugins.example.com/p.wasm\"}}\n"
+	if _, err := m.Publish(ctx, PublishInput{Release: "r2", Document: []byte(doc2)}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -5,6 +5,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
 )
@@ -23,6 +25,129 @@ type Document struct {
 	Scenes        map[string]Scene    `json:"scenes"`
 	// Dialects add to or override the built-in dialect catalog by name.
 	Dialects map[string]Dialect `json:"dialects,omitempty"`
+	// Prompts are named prompt texts that scenes use in prompt_variants.
+	// They travel with the release, so they are validated and diffed.
+	Prompts map[string]string `json:"prompts,omitempty"`
+	// Preprocessors prepare requests before they are sent (design §8.3).
+	Preprocessors map[string]Preprocessor `json:"preprocessors,omitempty"`
+	// ObjectStores are where preprocessors put media for upstreams to read.
+	ObjectStores map[string]ObjectStore `json:"object_stores,omitempty"`
+	// Plugins are sandboxed WebAssembly modules dialects can use (§2.8).
+	Plugins map[string]Plugin `json:"plugins,omitempty"`
+}
+
+// Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
+// or inlines the media a request references.
+type Preprocessor struct {
+	Kind     string        `json:"kind"`
+	Backends []PreBackend  `json:"backends"`
+	Overflow []PreOverflow `json:"overflow,omitempty"`
+	// Store names the object store for signed_https and object_uri output.
+	Store string `json:"store,omitempty"`
+	// SignedTTLMS is the lifetime of signed URLs (default 3600000).
+	SignedTTLMS int         `json:"signed_ttl_ms,omitempty"`
+	Limits      MediaLimits `json:"limits,omitempty"`
+}
+
+// PreBackend runs a pipeline: local (in process) or remote (an HTTP
+// preparation service, see docs).
+type PreBackend struct {
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"` // local (default) or remote
+	// Weight defaults to 1; 0 makes the backend an overflow target only.
+	Weight         *int           `json:"weight,omitempty"`
+	MaxConcurrency int            `json:"max_concurrency,omitempty"`
+	URL            string         `json:"url,omitempty"`
+	Credential     *CredentialRef `json:"credential,omitempty"`
+}
+
+// PreOverflow moves a request to another backend, once, when From refuses
+// it: admission_full (local backend at max_concurrency), http_429 or
+// unavailable (remote backend).
+type PreOverflow struct {
+	From string   `json:"from"`
+	When []string `json:"when"`
+	To   string   `json:"to"`
+}
+
+// MediaLimits bound what the media preprocessor fetches.
+type MediaLimits struct {
+	MaxAssetBytes ByteSize `json:"max_asset_bytes,omitempty"` // default 50MiB
+	MaxBatchBytes ByteSize `json:"max_batch_bytes,omitempty"` // default 200MiB
+	// AllowedHosts restricts downloads to these hosts (globs); empty allows
+	// any public host.
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	// AllowPrivate permits private, loopback and link-local addresses.
+	// Off by default: callers must not reach internal services this way.
+	AllowPrivate bool `json:"allow_private,omitempty"`
+}
+
+// ObjectStore is an S3-compatible bucket (S3, MinIO, R2, GCS
+// interoperability, OSS and others).
+type ObjectStore struct {
+	Kind      string        `json:"kind"` // s3
+	Endpoint  string        `json:"endpoint"`
+	Region    string        `json:"region,omitempty"`
+	Bucket    string        `json:"bucket"`
+	Prefix    string        `json:"prefix,omitempty"`
+	PathStyle bool          `json:"path_style,omitempty"`
+	AccessKey CredentialRef `json:"access_key"`
+	SecretKey CredentialRef `json:"secret_key"`
+	// URIPrefix forms object_uri output (default s3://<bucket>/), e.g.
+	// gs://<bucket>/ when the bucket is GCS used through interoperability.
+	URIPrefix string `json:"uri_prefix,omitempty"`
+}
+
+// TargetPreprocess runs a pipeline for one target.
+type TargetPreprocess struct {
+	Pipeline string `json:"pipeline"`
+	// Output: inline_base64, signed_https or object_uri.
+	Output    string `json:"output"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	// OnFailure: skip_target (default) or original_refs (send the caller's
+	// references unchanged).
+	OnFailure string `json:"on_failure,omitempty"`
+}
+
+// Preprocess outputs and failure modes.
+const (
+	OutputInline      = "inline_base64"
+	OutputSigned      = "signed_https"
+	OutputObjectURI   = "object_uri"
+	OnFailureSkip     = "skip_target"
+	OnFailureOriginal = "original_refs"
+)
+
+// ByteSize is a size in bytes, written as a number or with a unit
+// (KiB, MiB, GiB, KB, MB, GB).
+type ByteSize int64
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (b *ByteSize) UnmarshalJSON(data []byte) error {
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*b = ByteSize(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("want a byte size")
+	}
+	units := []struct {
+		suffix string
+		mult   int64
+	}{{"KiB", 1 << 10}, {"MiB", 1 << 20}, {"GiB", 1 << 30}, {"KB", 1000}, {"MB", 1000 * 1000}, {"GB", 1000 * 1000 * 1000}, {"B", 1}}
+	for _, u := range units {
+		if num, ok := strings.CutSuffix(strings.TrimSpace(s), u.suffix); ok {
+			v, err := strconv.ParseInt(strings.TrimSpace(num), 10, 64)
+			if err != nil || v < 0 {
+				return fmt.Errorf("invalid byte size %q", s)
+			}
+			*b = ByteSize(v * u.mult)
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid byte size %q", s)
 }
 
 // Defaults apply wherever a scene, stage or provider leaves a field unset.
@@ -124,6 +249,8 @@ type Target struct {
 	Headers      map[string]string   `json:"headers,omitempty"`
 	// Tags add to the provider's tags for selectors.
 	Tags []string `json:"tags,omitempty"`
+	// Preprocess runs a preprocessor before requests are sent here.
+	Preprocess *TargetPreprocess `json:"preprocess,omitempty"`
 }
 
 // Capabilities describe what a target can serve; used for eligibility.
@@ -152,7 +279,97 @@ type Scene struct {
 	ChainRef        string     `json:"chain_ref,omitempty"`
 	Schedules       []Schedule `json:"schedules,omitempty"`
 	Variants        []Variant  `json:"variants,omitempty"`
+	// PromptVariants rewrite the system prompt for specific targets, keyed
+	// by target name: some channels need a different prompt to perform the
+	// same task. Other targets get the caller's messages unchanged.
+	PromptVariants map[string]PromptVariant `json:"prompt_variants,omitempty"`
+	// Shadow samples requests and replays them against other targets for
+	// comparison, without affecting the caller (design §7).
+	Shadow []ShadowRule `json:"shadow,omitempty"`
+	// ShadowGeneration changes when the comparison's meaning changes;
+	// queued shadow jobs of another generation are dropped.
+	ShadowGeneration int `json:"shadow_generation,omitempty"`
+	// ContextCache caches the static part of prompts upstream (design §8.2).
+	ContextCache *ContextCache `json:"context_cache,omitempty"`
 }
+
+// ContextCache lets targets that support it reuse a cached prompt prefix.
+// A failure anywhere falls back to sending the full prompt: the cache is
+// never the reason a request fails.
+type ContextCache struct {
+	// Targets that use the cache; others always get the full prompt.
+	Targets []string `json:"targets"`
+	// Key: system (default) caches the system prompt; system_and_prefix also
+	// caches the first N other messages, N from the request's
+	// zr_cache_prefix field.
+	Key string `json:"key,omitempty"`
+	// TTLMS is the lifetime of explicit caches (default 3600000).
+	TTLMS int `json:"ttl_ms,omitempty"`
+	// RefreshBeforeMS recreates an explicit cache this long before it
+	// expires (default 300000).
+	RefreshBeforeMS int `json:"refresh_before_ms,omitempty"`
+	// MinTokens skips prompts too short to be worth caching (estimated at
+	// four characters per token; default 1024).
+	MinTokens int `json:"min_tokens,omitempty"`
+}
+
+// Context cache keys.
+const (
+	CacheKeySystem          = "system"
+	CacheKeySystemAndPrefix = "system_and_prefix"
+)
+
+// ShadowRule sends a sample of a scene's requests to one more target.
+type ShadowRule struct {
+	Name    string  `json:"name"`
+	Target  string  `json:"target"`
+	Percent float64 `json:"percent"`
+	// TimeoutMS bounds the shadow call (default 30000).
+	TimeoutMS int `json:"timeout_ms,omitempty"`
+	// Delivery: inline (default; in-process bounded queue) or durable
+	// (an external queue consumed by zevroute shadow-worker).
+	Delivery string `json:"delivery,omitempty"`
+	// Mode (inline only): after (default) starts the shadow call when the
+	// primary request has finished; concurrent starts both together, for
+	// long requests where waiting would exhaust the window.
+	Mode string `json:"mode,omitempty"`
+	// Enqueue (durable only): after_primary (default) or before_primary,
+	// for primaries that may use up the whole budget.
+	Enqueue string `json:"enqueue,omitempty"`
+	// ExcludeIfPrimary skips the sample when the primary was served by the
+	// shadow target itself.
+	ExcludeIfPrimary bool `json:"exclude_if_primary,omitempty"`
+	// Hash overrides the sampling hash (compat for a source system's
+	// sampling); the default is an independent shadow bucket.
+	Hash *Hash `json:"hash,omitempty"`
+}
+
+// Shadow delivery, mode and enqueue values.
+const (
+	ShadowInline        = "inline"
+	ShadowDurable       = "durable"
+	ShadowAfter         = "after"
+	ShadowConcurrent    = "concurrent"
+	ShadowAfterPrimary  = "after_primary"
+	ShadowBeforePrimary = "before_primary"
+)
+
+// PromptVariant names a prompt from the document's prompts and how to apply
+// it to the caller's system messages.
+type PromptVariant struct {
+	// Mode: replace_system (default) drops the caller's system messages and
+	// puts the prompt first; prepend_system and append_system add the prompt
+	// before or after them.
+	Mode   string `json:"mode,omitempty"`
+	Prompt string `json:"prompt"`
+}
+
+// Prompt variant modes.
+const (
+	PromptReplaceSystem = "replace_system"
+	PromptPrependSystem = "prepend_system"
+	PromptAppendSystem  = "append_system"
+)
 
 // Schedule overrides candidate weights of a stage during busy hours.
 // Outside the windows the declared weights apply.
@@ -315,6 +532,21 @@ type Dialect struct {
 	Response       *DialectResponse   `json:"response,omitempty"`
 	Errors         []DialectErrorRule `json:"errors,omitempty"`
 	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
+	// Plugin names a WebAssembly plugin for what the declarative fields
+	// cannot express (signing, unusual envelopes, error classification).
+	Plugin string `json:"plugin,omitempty"`
+}
+
+// Plugin is a WebAssembly module, identified by the SHA-256 of its bytes.
+// The bytes come from the release store (zrctl plugin push) unless URL
+// names a file:// or https:// location; either way they must match SHA256.
+type Plugin struct {
+	SHA256 string `json:"sha256"`
+	URL    string `json:"url,omitempty"`
+	// MemoryMiB caps the module's linear memory (default 32, max 1024).
+	MemoryMiB int `json:"memory_mib,omitempty"`
+	// TimeoutMS bounds each hook call (default 200, max 10000).
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 // DialectEndpoint overrides the family's request paths. Templates may use

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -148,5 +149,42 @@ func TestSharedBreakerFailsOpen(t *testing.T) {
 	}
 	if errs.Load() == 0 {
 		t.Fatal("store errors must be reported")
+	}
+}
+
+func TestKVBothStores(t *testing.T) {
+	mr := miniredis.RunT(t)
+	r, err := OpenRedis("redis://"+mr.Addr(), RedisOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for name, kv := range map[string]KV{"local": NewLocal(), "redis": r} {
+		if ok, _ := kv.SetValueNX(ctx, "k", []byte("lease"), time.Minute); !ok {
+			t.Fatalf("%s: first NX failed", name)
+		}
+		if ok, _ := kv.SetValueNX(ctx, "k", []byte("other"), time.Minute); ok {
+			t.Fatalf("%s: second NX succeeded", name)
+		}
+		if ok, _ := kv.DeleteValueIf(ctx, "k", []byte("other")); ok {
+			t.Fatalf("%s: delete with wrong value succeeded", name)
+		}
+		_ = kv.SetValue(ctx, "k", []byte("ready"), time.Minute)
+		if v, ok, _ := kv.GetValue(ctx, "k"); !ok || string(v) != "ready" {
+			t.Fatalf("%s: get = %q %v", name, v, ok)
+		}
+		if ok, _ := kv.DeleteValueIf(ctx, "k", []byte("ready")); !ok {
+			t.Fatalf("%s: delete failed", name)
+		}
+		if _, ok, _ := kv.GetValue(ctx, "k"); ok {
+			t.Fatalf("%s: value survived delete", name)
+		}
+	}
+	// Expiry.
+	l := NewLocal()
+	_ = l.SetValue(ctx, "e", []byte("x"), time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+	if _, ok, _ := l.GetValue(ctx, "e"); ok {
+		t.Fatal("local value did not expire")
 	}
 }

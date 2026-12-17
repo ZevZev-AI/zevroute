@@ -30,29 +30,36 @@ func TestValidDocument(t *testing.T) {
 
 func TestRejections(t *testing.T) {
 	cases := map[string]struct{ from, to, want string }{
-		"unknown field":            {"budget_ms: 1000", "budget_ms: 1000\n    surprise: 1", "unknown field"},
-		"schema version":           {"schema_version: 1", "schema_version: 2", "unsupported schema_version"},
-		"unknown target":           {"{target: t}", "{target: nope}", "unknown target"},
-		"secret header":            {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", headers: {Authorization: x}}`, "must come from credentials"},
-		"userinfo url":             {"https://up.example.com", "https://u:p@up.example.com", "base_url"},
-		"inline credential":        {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "sk-plain"}]}`, "env:// or file://"},
-		"bad secret id":            {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "secret://Bad/ID"}]}`, "secret://<id>"},
-		"guarantee > budget":       {"candidates: [{target: t}]}", "candidates: [{target: t}], guarantee_ms: 5000}", "guarantee_ms exceeds"},
-		"bad replay":               {"budget_ms: 1000", "budget_ms: 1000\n    replay: sometimes", "unknown replay"},
-		"terminal enter_on":        {"candidates: [{target: t}]}", "candidates: [{target: t}], enter_on: [cancelled]}", "invalid outcome"},
-		"lane without total":       {"{name: s1, candidates: [{target: t}]}", "{name: s1, pick: lane, candidates: [{target: t, weight: 30}]}", "lane weights"},
-		"spillover needs adaptive": {"candidates: [{target: t}]}", "candidates: [{target: t, spillover: t}]}", "spillover"},
-		"unknown spillover":        {"candidates: [{target: t}]}", "candidates: [{target: t, adaptive: true, spillover: nope}]}", "unknown spillover"},
-		"bad breaker state":        {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", breaker: {state: global}}`, "local or shared"},
-		"decreasing ramp":          {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", breaker: {ramp_steps: [50, 10]}}`, "ramp_steps"},
-		"quota scope":              {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", limits: {window_quota: {requests: 1, window_ms: 60000, scope: global}}}`, "scope"},
-		"schedule unknown stage":   {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"09:00-18:00\", stage: nope, weights: {t: 1}}]", "no stage named"},
-		"schedule bad busy":        {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"9am-6pm\", stage: s1, weights: {t: 1}}]", "busy must be"},
-		"schedule bad tz":          {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, tz: Mars/Base, busy: \"09:00-18:00\", stage: s1, weights: {t: 1}}]", "unknown tz"},
-		"schedule foreign target":  {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"09:00-18:00\", stage: s1, weights: {x: 1}}]", "not a candidate"},
-		"variant unknown chain":    {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 5, chain_ref: nope}]", "unknown chain_ref"},
-		"variant over 100":         {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 100.5, chain_ref: nope}]", "percent"},
-		"variant precision":        {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 0.125, chain_ref: nope}]", "two decimals"},
+		"unknown field":             {"budget_ms: 1000", "budget_ms: 1000\n    surprise: 1", "unknown field"},
+		"schema version":            {"schema_version: 1", "schema_version: 2", "unsupported schema_version"},
+		"unknown target":            {"{target: t}", "{target: nope}", "unknown target"},
+		"secret header":             {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", headers: {Authorization: x}}`, "must come from credentials"},
+		"userinfo url":              {"https://up.example.com", "https://u:p@up.example.com", "base_url"},
+		"inline credential":         {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "sk-plain"}]}`, "env:// or file://"},
+		"bad secret id":             {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", credentials: [{ref: "secret://Bad/ID"}]}`, "secret://<id>"},
+		"guarantee > budget":        {"candidates: [{target: t}]}", "candidates: [{target: t}], guarantee_ms: 5000}", "guarantee_ms exceeds"},
+		"bad replay":                {"budget_ms: 1000", "budget_ms: 1000\n    replay: sometimes", "unknown replay"},
+		"terminal enter_on":         {"candidates: [{target: t}]}", "candidates: [{target: t}], enter_on: [cancelled]}", "invalid outcome"},
+		"lane without total":        {"{name: s1, candidates: [{target: t}]}", "{name: s1, pick: lane, candidates: [{target: t, weight: 30}]}", "lane weights"},
+		"spillover needs adaptive":  {"candidates: [{target: t}]}", "candidates: [{target: t, spillover: t}]}", "spillover"},
+		"unknown prompt":            {"budget_ms: 1000", "budget_ms: 1000\n    prompt_variants: {t: {prompt: nope}}", "unknown prompt"},
+		"prompt for unknown target": {"budget_ms: 1000", "budget_ms: 1000\n    prompt_variants: {nope: {prompt: nope}}", "unknown target"},
+		"shadow unknown target":     {"budget_ms: 1000", "budget_ms: 1000\n    shadow: [{name: s, target: nope, percent: 5}]", "unknown target"},
+		"shadow percent":            {"budget_ms: 1000", "budget_ms: 1000\n    shadow: [{name: s, target: t, percent: 0.001}]", "two decimals"},
+		"shadow durable mode":       {"budget_ms: 1000", "budget_ms: 1000\n    shadow: [{name: s, target: t, percent: 5, delivery: durable, mode: concurrent}]", "inline delivery only"},
+		"shadow delivery":           {"budget_ms: 1000", "budget_ms: 1000\n    shadow: [{name: s, target: t, percent: 5, delivery: kafka}]", "inline or durable"},
+		"bad prompt mode":           {"budget_ms: 1000", "budget_ms: 1000\n    prompt_variants: {t: {prompt: p, mode: rewrite}}", "mode must be"},
+		"unknown spillover":         {"candidates: [{target: t}]}", "candidates: [{target: t, adaptive: true, spillover: nope}]}", "unknown spillover"},
+		"bad breaker state":         {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", breaker: {state: global}}`, "local or shared"},
+		"decreasing ramp":           {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", breaker: {ramp_steps: [50, 10]}}`, "ramp_steps"},
+		"quota scope":               {`base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", limits: {window_quota: {requests: 1, window_ms: 60000, scope: global}}}`, "scope"},
+		"schedule unknown stage":    {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"09:00-18:00\", stage: nope, weights: {t: 1}}]", "no stage named"},
+		"schedule bad busy":         {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"9am-6pm\", stage: s1, weights: {t: 1}}]", "busy must be"},
+		"schedule bad tz":           {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, tz: Mars/Base, busy: \"09:00-18:00\", stage: s1, weights: {t: 1}}]", "unknown tz"},
+		"schedule foreign target":   {"budget_ms: 1000", "budget_ms: 1000\n    schedules: [{name: b, busy: \"09:00-18:00\", stage: s1, weights: {x: 1}}]", "not a candidate"},
+		"variant unknown chain":     {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 5, chain_ref: nope}]", "unknown chain_ref"},
+		"variant over 100":          {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 100.5, chain_ref: nope}]", "percent"},
+		"variant precision":         {"budget_ms: 1000", "budget_ms: 1000\n    variants: [{name: v, percent: 0.125, chain_ref: nope}]", "two decimals"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -128,5 +135,96 @@ func TestDialectRejections(t *testing.T) {
 	doc := strings.Replace(valid, "dialect: openai", "dialect: nope", 1)
 	if _, err := Load([]byte(doc), "r", 1, "test"); err == nil || !strings.Contains(err.Error(), "unknown dialect") {
 		t.Fatalf("unknown provider dialect: %v", err)
+	}
+}
+
+func TestPreprocessRejections(t *testing.T) {
+	const pre = `
+object_stores:
+  st: {kind: s3, endpoint: "https://s3.example.com", bucket: b, access_key: {ref: "env://A"}, secret_key: {ref: "env://S"}}
+preprocessors:
+  m:
+    kind: media
+    store: st
+    backends: [{name: local}, {name: svc, kind: remote, url: "https://prep.example.com/v1", weight: 0}]
+    overflow: [{from: local, when: [admission_full], to: svc}]
+  r:
+    kind: media
+    backends: [{name: svc, kind: remote, url: "https://prep.example.com/v1"}]
+`
+	base := strings.Replace(valid, "t: {provider: p, model: m}", "t: {provider: p, model: m, preprocess: {pipeline: m, output: signed_https}}\n  u: {provider: p, model: m, preprocess: {pipeline: r, output: object_uri}}", 1) + pre
+	snap, err := Load([]byte(base), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := snap.Targets["t"].Preprocess
+	if tp.Timeout != 10*1e9 || tp.OnFailure != OnFailureSkip || tp.Pipeline.MaxAsset != 50<<20 || len(tp.Pipeline.Weights) != 2 || tp.Pipeline.Weights[1] != 0 {
+		t.Fatalf("defaults not applied: %+v %+v", tp, tp.Pipeline)
+	}
+	cases := map[string]struct{ from, to, want string }{
+		"unknown pipeline":   {"pipeline: m, output: signed", "pipeline: nope, output: signed", "unknown pipeline"},
+		"bad output":         {"output: signed_https", "output: gcs", "output must be"},
+		"needs store":        {"    store: st\n", "", "needs a store"},
+		"unknown store":      {"store: st", "store: nope", "unknown store"},
+		"bad condition":      {"when: [admission_full]", "when: [http_418]", "when must be"},
+		"remote admission":   {"{from: local, when: [admission_full], to: svc}", "{from: svc, when: [admission_full], to: local}", "applies to local"},
+		"local 429":          {"when: [admission_full]", "when: [http_429]", "applies to remote"},
+		"overflow to self":   {"to: svc}]", "to: local}]", "two different backends"},
+		"all zero weights":   {"[{name: local}, {name: svc", "[{name: local, weight: 0}, {name: svc", "must not all be zero"},
+		"remote without url": {`[{name: svc, kind: remote, url: "https://prep.example.com/v1"}]`, `[{name: svc, kind: remote}]`, "need an http(s) url"},
+		"local with url":     {"[{name: local}", `[{name: local, url: "https://x.example.com"}`, "apply to remote"},
+		"store endpoint":     {`endpoint: "https://s3.example.com"`, `endpoint: "https://s3.example.com/path"`, "endpoint must be"},
+		"bad on_failure":     {"output: signed_https}", "output: signed_https, on_failure: retry}", "on_failure must be"},
+		"bad timeout":        {"output: signed_https}", "output: signed_https, timeout_ms: 5}", "timeout_ms"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(base, c.from, c.to, 1)
+			if doc == base {
+				t.Fatalf("replacement did not apply")
+			}
+			_, err := Load([]byte(doc), "r", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestPluginConfig(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	base := strings.Replace(valid, "providers:\n  p: {dialect: openai,", "providers:\n  p: {dialect: signed,", 1) + `
+plugins:
+  sig: {sha256: "` + sha + `"}
+dialects:
+  base-signed: {extends: openai, plugin: sig}
+  signed: {extends: base-signed, auth: {type: none}}
+`
+	snap, err := Load([]byte(base), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := snap.Providers["p"].Dialect.Plugin
+	if p == nil || p.SHA256 != sha || p.Memory != 32 || p.Timeout.Milliseconds() != 200 {
+		t.Fatalf("plugin not inherited through extends or defaults missing: %+v", p)
+	}
+	cases := map[string]struct{ from, to, want string }{
+		"unknown plugin": {"plugin: sig}", "plugin: nope}", "unknown plugin"},
+		"bad sha":        {`sha256: "` + sha + `"`, `sha256: "abc"`, "64 hex"},
+		"http url":       {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", url: "http://x.example.com/p.wasm"}`, "https:// or file://"},
+		"memory":         {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", memory_mib: 4096}`, "memory_mib"},
+		"timeout":        {`sha256: "` + sha + `"}`, `sha256: "` + sha + `", timeout_ms: 60000}`, "timeout_ms"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(base, c.from, c.to, 1)
+			if doc == base {
+				t.Fatalf("replacement did not apply")
+			}
+			_, err := Load([]byte(doc), "r", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
 	}
 }

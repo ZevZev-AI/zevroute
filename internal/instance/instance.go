@@ -30,6 +30,7 @@ type Rejection struct {
 type Info struct {
 	ID             string     `json:"id"`
 	Version        string     `json:"version"`
+	Role           string     `json:"role,omitempty"` // serve (default) or shadow-worker
 	Admin          string     `json:"admin,omitempty"`
 	Started        time.Time  `json:"started"`
 	Updated        time.Time  `json:"updated"`

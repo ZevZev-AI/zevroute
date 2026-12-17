@@ -132,8 +132,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `rename_model` | 逻辑模型 → 上游模型 ID |
 | `drop_params` / `clamp_params` | 删除不支持的参数；截断上限（如 `max_tokens`） |
 | `map_reasoning` | 统一推理参数 → 上游推理参数（档位 / token 预算互转） |
-| `set_headers` | 注入**非密钥**请求头（如服务档位 `X-Traffic-Type: flex`）；密钥类头只能来自凭据池 |
-| `prompt_variant` | 使用场景为该目标声明的提示词变体，见 §2.3 `prompt_variants` |
+| `headers`（即 `set_headers`） | 注入**非密钥**请求头（如服务档位 `X-Traffic-Type: flex`）；Provider 与 Target 均可声明，Target 覆盖 Provider；密钥类头只能来自凭据池，校验时拒绝 |
 
 ### 2.3 Scene（业务场景）
 
@@ -149,7 +148,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `hash` | 分桶算法，`zr_v1`（默认）或 `compat`（兼容既有系统的分桶结果），见 §3.4 |
 | `rules` | 场景内匹配规则：按请求模型、调用方、请求特征选择不同的 chain 或覆盖参数，见 §2.7 |
 | `chain` | 默认兜底链（有序 stages），没有规则命中时使用 |
-| `prompt_variants` | 可选：`{<target>: {mode: replace_system \| prepend_system \| replace_messages_template, ref: prompts/x.md}}`。某些渠道需要不同提示词才能达到同等效果时使用；变体由配置包携带并参与 Release 校验与 diff |
+| `prompt_variants` | 可选：`{<target>: {prompt: <名称>, mode: replace_system \| prepend_system \| append_system}}`，提示词正文放在文档顶层 `prompts: {<名称>: <文本>}`。某些渠道需要不同提示词才能达到同等效果时使用。提示词随 Release 携带，参与校验与 diff；每次尝试只改写发给该目标的请求，兜底到其他目标时仍是原始提示词 |
 | `variants` | 可选：按百分比切流到不同 chain（灰度新渠道、A/B），见 §3.4 |
 | `schedules` | 可选：按时间窗（时区 + busy/idle）覆盖候选权重 |
 | `on_content_filter` | 上游安全拦截时 `terminal`（默认）或 `next` |
@@ -289,6 +288,12 @@ dialects:
 **内置统一的内容安全关键词表与错误码表**，方言只写差异，避免各渠道各维护一份、互相漂移。
 
 **沙箱插件兜底**：方言描述不了的情况（非常规签名算法、异步任务轮询、多步握手），用 WebAssembly 插件（纯 Go 运行时 wazero 加载）实现 `transform_request` / `transform_response` / `classify_error` / `sign`。插件文件随 Release 引用（存对象存储或 etcd，按内容哈希校验），运行在无网络、限内存、限时间的沙箱里。**新增插件也不需要重新构建或重新部署网关**。
+
+实现约定（M3）：
+- 插件以 sha256 标识。字节默认分块存放在 etcd 的 `/config/plugins/<sha256>` 下，由 `zrctl plugin push` 写入；也可以用 `url` 指向 https:// 或 file:// 地址。
+- Release 生效前，必须加载完它引用的所有插件并通过哈希校验，否则拒绝这个 Release。拉取过的插件按哈希缓存在本地，供 LKG 冷启动使用。
+- ABI：模块导出 `memory`、`zr_alloc` 和 `zr_<hook>(ptr, len) -> i64`，输入和输出都是 JSON，详见 `internal/plugin`。
+- 失败语义：请求侧钩子失败记为 `skipped`，可以安全兜底；`transform_response` 失败记为 `invalid_output`；`classify_error` 失败时退回声明式错误规则。
 
 **方言不允许**：任意网络访问、读取环境变量、读取其他渠道的凭据、修改 Outcome 表以外的执行器行为。
 
@@ -799,10 +804,10 @@ scenes:
 
 ## 7. 影子流量
 
-- 场景级 `shadow: [{target, percent, timeout_ms}]`，独立 `purpose=shadow` 分桶。
+- 场景级 `shadow: [{name, target, percent, timeout_ms, delivery, mode, enqueue, exclude_if_primary, hash}]`；每条规则用独立的 `shadow:<rule>` 分桶，也可用 `hash: {mode: compat, ...}` 复现既有系统的采样。
 - **v1 进程内异步**：主请求完成后（或与主请求并发，场景可选 `mode: concurrent`，用于主请求会耗尽预算的长任务），投递到有界队列（默认 1000），满了直接丢弃并计数 `shadow_dropped`。
-- 影子请求：单次尝试、不兜底、不影响主响应、不计入主指标、**计入目标渠道的熔断样本但带 `shadow=true` 标签，默认不触发熔断**。
-- 对比：延迟、成功率、输出长度、JSON 合法性、可选 `Comparator` 扩展（语义相似度、业务字段一致率）。
+- 影子请求：单次尝试、不兜底、始终非流式，不影响主响应，也不计入主指标（有单独的 `zevroute_shadow_*` 指标）。**不进入目标的熔断样本**：评估中的渠道失败再多，也不会影响真实流量的选路。会遵守运维开关、渠道并发上限和窗口配额。`status: shadow` 的渠道可以作为影子目标，但不接真实流量。
+- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。`Comparator` 扩展（语义相似度、业务字段一致率）尚未实现。
 - 场景配置 `shadow_generation`：变更对比语义时递增，旧代次结果不再参与统计，队列中旧代次的任务直接丢弃。
 - 影子规则可指定**不同模型**（`target` 指向另一模型的目标），用于跨模型评估。
 - 影子请求带确定性 `shadow_id = sha256(generation, rule, request_id)`，下游可据此去重。
@@ -813,9 +818,11 @@ scenes:
 | 模式 | 执行位置 | 适用 |
 |---|---|---|
 | `inline` | 本进程有界队列 + 协程池 | 短请求、低采样率 |
-| `durable` | 通过 `ShadowSink` 投递到外部队列（参考实现：NATS JetStream / Kafka / SQS），`zevroute shadow-worker` 子命令消费执行 | 长任务、大批量评测、主请求会耗尽进程资源的场景 |
+| `durable` | 通过 `ShadowSink` 投递到外部队列，由 `zevroute shadow-worker` 子命令消费执行。参考实现是 Redis Streams + 消费组（Redis 已经是 StateStore 依赖）：执行后 ack，worker 崩溃时由其他 worker 认领；其他队列（NATS JetStream / Kafka / SQS）可以实现同一接口 | 长任务、大批量评测、主请求会耗尽进程资源的场景 |
 
-`durable` 消息包含：请求体（超过 `max_message_bytes` 时拒绝采样并计数 `size_skip`）、规则、代次、主请求结果摘要（用于对比，按大小逐级截断）、过期时间（默认 120s，过期不执行）。入队有独立的小预算（默认 ≤ 750ms，且主请求剩余预算不足 1.5s 时不入队）；对于主请求几乎耗尽预算的场景可设 `enqueue: before_primary`。worker 单次调用、不兜底，结果写指标与 `TraceSink`。
+`durable` 消息包含：请求体（超过 `max_message_bytes` 时拒绝采样并计数 `size_skip`）、规则、代次、主请求结果摘要（用于对比，按大小逐级截断）、过期时间（默认 120s，过期不执行）。入队有独立的小预算（默认 ≤ 750ms，且主请求剩余预算不足 1.5s 时不入队）；对于主请求几乎耗尽预算的场景可设 `enqueue: before_primary`（此时消息里没有主请求摘要，只统计影子侧结果）。worker 单次调用、不兜底，结果写入指标和影子 trace（`/admin/traces?shadow=1`）。
+
+`mode: concurrent` 与 `enqueue: before_primary` 在主请求开始前就已派发，所以 `exclude_if_primary` 只能在事后丢弃对比结果（计为 `excluded`），省不下这次调用。
 
 ---
 
@@ -856,13 +863,15 @@ scenes:
 scenes:
   image-style:
     context_cache:
-      enabled: true
       targets: [flash@official]          # 只有支持的目标使用
-      key: system_and_static_prefix      # 缓存键：系统消息 + 标记为 static 的前缀消息的内容哈希
-      ttl: 1h
-      refresh_before: 5m
-      min_tokens: 4096                   # 太短不值得缓存
+      key: system_and_prefix             # 系统消息 + 请求体 zr_cache_prefix 指定的前 N 条非系统消息；默认 system
+      ttl_ms: 3600000
+      refresh_before_ms: 300000
+      min_tokens: 4096                   # 太短不值得缓存（按 4 字符 ≈ 1 token 估算）
 ```
+
+- 驱动按协议族区分：Gemini 是显式缓存（`cachedContents`），需要走注册表；Anthropic 是标记缓存（`cache_control`），无状态；OpenAI 兼容上游自动做前缀缓存，不需要处理。
+- 显式缓存要求工具定义也放进缓存，所以带 tools 的请求不使用显式缓存。
 
 - **注册表**存在 `StateStore`：`内容哈希 × 目标 → 缓存引用、过期时间、状态`。
 - **创建防惊群**：未命中时用条件写抢占 `pending_until` 租约，只有抢到的一个实例异步创建；其他请求本次直接发完整提示，不等待。
@@ -876,16 +885,30 @@ scenes:
 多模态请求经常需要在调用模型前处理媒体：下载外部 URL、转存到上游可访问的对象存储、生成签名 URL、压缩/降采样、转 base64。这部分作为**正式的预处理阶段**进入执行器，而不是散落在各渠道的适配逻辑里：
 
 ```yaml
+object_stores:
+  media-bucket:                 # 任意 S3 兼容存储（S3 / MinIO / R2 / OSS / GCS 互操作）
+    kind: s3
+    endpoint: https://s3.us-east-1.amazonaws.com
+    region: us-east-1
+    bucket: zr-media
+    prefix: gateway/
+    access_key: {ref: secret://media-ak}
+    secret_key: {ref: secret://media-sk}
+    uri_prefix: gs://zr-media/  # object_uri 输出的前缀，默认 s3://<bucket>/
+
 preprocessors:
   media-rehost:
     kind: media                 # 内置：media（下载/转存/签名/内联）
+    store: media-bucket         # local 后端输出 signed_https / object_uri 时使用
+    signed_ttl_ms: 3600000
     backends:
       - {name: local, weight: 80, max_concurrency: 16}
-      - {name: remote-service, weight: 20, url: https://media-prep.internal, credentials: [...], max_concurrency: 64}
-    overflow: {from: remote-service, on: [http_429], to: serverless-prep}   # 某后端准入拒绝时溢出到另一后端；只溢出一次，不重置预算
-    # 也可 {from: local, on: [admission_full], to: remote-service}
-    output: {mode: signed_https | object_uri | inline_base64, bucket_ref: ..., ttl: 1h}
-    limits: {max_asset_bytes: 50MiB, max_batch_bytes: 200MiB, allowed_hosts: [...]}
+      - {name: remote-service, kind: remote, weight: 20, url: https://media-prep.internal/v1/prepare, credential: {ref: secret://prep-token}}
+      - {name: serverless-prep, kind: remote, weight: 0, url: https://prep.example.com/v1/prepare}   # weight 0：只作溢出目标
+    overflow:                   # 某后端拒绝时溢出到另一后端；只溢出一次，不重置预算
+      - {from: remote-service, when: [http_429, unavailable], to: serverless-prep}
+      - {from: local, when: [admission_full], to: remote-service}
+    limits: {max_asset_bytes: 50MiB, max_batch_bytes: 200MiB, allowed_hosts: ["*.cdn.example.com"], allow_private: false}
 
 targets:
   flash@official:
@@ -894,11 +917,15 @@ targets:
     preprocess: {pipeline: media-rehost, output: inline_base64, timeout_ms: 3000, on_failure: original_refs}
 ```
 
+- **远端后端协议**：`POST url`，请求体 `{"output", "ttl_ms", "max_asset_bytes", "assets": [{"url"}]}`，返回 `{"assets": [{"url"}]}`（按顺序一一对应）；带 credential 时发 `Authorization: Bearer`。HTTP 429 记为 `http_429`，5xx 与连接错误记为 `unavailable`，其余非 200 直接失败。
+- **SSRF 防护**：local 后端下载时只允许 http(s)、不带账号密码的 URL；`allowed_hosts` 非空时按 glob 限制主机；默认拒绝私网、回环、链路本地、CGNAT 等地址（在连接建立时按实际 IP 判断，DNS 重绑定无效）；重定向最多 3 次且每一跳重新校验。
+- **对象键**：local 后端转存时以内容哈希为键（`media/<sha256 前 40 位>.<ext>`），同一媒体只存一份。
 - **预算**：预处理从同一个绝对截止时间里切片，`timeout_ms` 与 Stage 窗口取小；预处理不重置预算。
 - **失败语义**：预处理发生在提交之前，失败一律是 `skipped:preprocess_failed`，可安全兜底；`on_failure` 可选 `skip_target`（默认，剔除该目标）或 `original_refs`（用原始媒体引用直接发给该目标）。
 - **复用**：同一请求内，预处理产物按 `(pipeline, output)` 缓存；兜底到另一个输出格式兼容的目标时直接复用，不重复下载。
 - **并发隔离**：每个预处理后端独立信号量 + 排队（排队等待受截止时间约束），与请求准入分开计量。
-- **流式上传**：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。
+- **流式上传**（未实现）：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。当前实现在内存中组装请求体，受 `max_batch_bytes` 约束。
+- **影子请求**：影子调用不经过预处理，发送调用方的原始引用。
 - **可扩展**：`Preprocessor` 接口允许接入其他预处理（如 PII 脱敏、提示词裁剪），统一享有预算、并发、失败语义与指标。
 
 ---
@@ -1010,8 +1037,8 @@ targets:
 | `Preprocessor` | `media`（下载/转存/签名/内联/压缩） | PII 脱敏、提示词裁剪 |
 | `ObjectStore` | 无 | S3 兼容存储、GCS（媒体转存目标） |
 | `ContextCacheDriver` | 无 | 各上游的显式缓存创建/删除 API |
-| `IngressCodec` | 无 | 既有系统的私有请求/响应格式 |
-| `ConfigImporter` | 无 | 既有路由配置 → Release 的转译器（§16） |
+| `IngressCodec`（`pkg/ingress`） | 无 | 既有系统的私有请求/响应格式；`POST /v1/ingress/<name>`，始终非流式 |
+| `ConfigImporter`（`pkg/importer`） | 无 | 既有路由配置 → Release 的转译器（§16）；可选实现 `LogConverter` 供决策回放 |
 
 ---
 
@@ -1019,9 +1046,13 @@ targets:
 
 ```
 zevroute/
-├── cmd/
-│   ├── zevroute/             serve / console / shadow-worker 子命令
-│   └── zrctl/                运维 CLI
+├── cmd/                      两个二进制的 main，只调用 app/*
+├── app/
+│   ├── gateway/              zevroute：serve / console / shadow-worker 子命令（公开包，私有构建可复用）
+│   └── zrctl/                运维 CLI（同上）
+├── pkg/                      公开扩展接口：私有构建注册实现后链接 app/*
+│   ├── ingress/              IngressCodec 接口与注册表
+│   └── importer/             ConfigImporter / LogConverter 接口与注册表
 ├── internal/
 │   ├── config/               schema、解码、语义校验、编译为路由表
 │   ├── release/              Release 发布/回滚/CAS/审计（zrctl 与 console 共用）
@@ -1042,8 +1073,6 @@ zevroute/
 │   ├── state/                StateStore：local / redis（配额、共享熔断、缓存注册表）
 │   ├── preprocess/           预处理管线与 media 预处理器
 │   ├── ctxcache/             显式上下文缓存
-│   ├── ingress/              接入编解码（openai_chat、IngressCodec 插件）
-│   ├── importer/             配置转译器与对齐报告（§16）
 │   ├── telemetry/            指标、attempt trace、环形缓冲
 │   └── console/              Console API
 ├── web/console/              React + Vite（构建产物 go:embed）
@@ -1160,7 +1189,7 @@ zrctl import --from <format> --input legacy-routing.json --out release.yaml --re
 
 ### 16.3 对齐验证与切流
 
-1. **决策回放**：用既有系统的请求日志（场景、模型、调用方、请求 ID、特征、时间）驱动新 planner，对比"首选渠道"与既有系统的实际选择。兼容分桶下，首选渠道一致率应为 100%；不一致的样本逐条进入报告。
+1. **决策回放**：用既有系统的请求日志（场景、模型、调用方、请求 ID、特征、时间）驱动新 planner，对比"首选渠道"与既有系统的实际选择。兼容分桶下，首选渠道一致率应为 100%；不一致的样本逐条进入报告。命令：`zrctl replay --config release.yaml --log requests.jsonl [--from <format>] [--min-rate 1.0]`。日志可以是 `importer.Record` 的 JSON Lines；也可以是既有系统的原始格式，由转译器实现 `LogConverter` 来读取。回放时所有目标都按健康、无开关处理，只比较路由策略本身。
 2. **兜底行为对照**：在 mockupstream 中复现既有系统的典型故障（渠道超时、429、5xx、连接拒绝、配额满、断路器打开），对比两侧 attempt 序列。
 3. **镜像运行**：旧网关把一小部分真实请求镜像给新网关。新网关以 `--mode plan-only` 运行时只计算并记录选路计划、不调用上游（零成本）；以 `--mode mirror` 运行时真实调用但结果只用于对比、不返回调用方（有成本，需限比例）。
 4. **按场景切流**：调用方侧按场景 1% → 10% → 50% → 100% 切到新网关；回退 = 把该场景切回旧网关。切流期间两侧使用同一份转译后的策略，变更冻结或双写。

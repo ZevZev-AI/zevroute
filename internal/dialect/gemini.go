@@ -26,73 +26,32 @@ func (geminiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 	if err != nil {
 		return "", nil, nil, err
 	}
-	// functionResponse needs the function name; OpenAI only carries the id.
-	toolNames := map[string]string{}
-	for _, m := range req.Messages {
-		for _, tc := range m.ToolCalls {
-			toolNames[tc.ID] = tc.Function.Name
+	msgs := req.Messages
+	ref := ""
+	if c := call.Cache; c != nil && c.Mode == CacheExplicit && c.Ref != "" {
+		// The cached part lives upstream; send only the rest.
+		ref = c.Ref
+		cached := isCached(msgs, c.Prefix)
+		var rest []oaMessage
+		for i, m := range msgs {
+			if !cached[i] {
+				rest = append(rest, m)
+			}
 		}
+		msgs = rest
 	}
-	var system []string
-	var contents []gmContent
-	add := func(role string, ps ...gmPart) {
-		if len(ps) == 0 {
-			return
-		}
-		if n := len(contents); n > 0 && contents[n-1].Role == role {
-			contents[n-1].Parts = append(contents[n-1].Parts, ps...)
-			return
-		}
-		contents = append(contents, gmContent{Role: role, Parts: ps})
-	}
-	for i, m := range req.Messages {
-		switch m.Role {
-		case "system", "developer":
-			if t := text(m.Content); t != "" {
-				system = append(system, t)
-			}
-		case "user":
-			ps, err := geminiParts(m.Content)
-			if err != nil {
-				return "", nil, nil, fmt.Errorf("messages[%d]: %w", i, err)
-			}
-			add("user", ps...)
-		case "assistant":
-			var ps []gmPart
-			if t := text(m.Content); t != "" {
-				ps = append(ps, gmPart{"text": t})
-			}
-			for _, tc := range m.ToolCalls {
-				args := json.RawMessage(tc.Function.Arguments)
-				if !json.Valid(args) {
-					args = json.RawMessage("{}")
-				}
-				ps = append(ps, gmPart{"functionCall": map[string]any{"name": tc.Function.Name, "args": args}})
-			}
-			add("model", ps...)
-		case "tool":
-			name := toolNames[m.ToolCallID]
-			if name == "" {
-				return "", nil, nil, fmt.Errorf("messages[%d]: tool_call_id %q has no matching tool call", i, m.ToolCallID)
-			}
-			t := text(m.Content)
-			var resp any
-			var obj map[string]any
-			if json.Unmarshal([]byte(t), &obj) == nil {
-				resp = obj
-			} else {
-				resp = map[string]any{"content": t}
-			}
-			add("user", gmPart{"functionResponse": map[string]any{"name": name, "response": resp}})
-		default:
-			return "", nil, nil, fmt.Errorf("messages[%d]: unsupported role %q", i, m.Role)
-		}
+	system, contents, err := geminiContents(msgs)
+	if err != nil {
+		return "", nil, nil, err
 	}
 	if len(contents) == 0 {
 		return "", nil, nil, fmt.Errorf("no user or assistant messages")
 	}
 
 	body := map[string]any{"contents": contents}
+	if ref != "" {
+		body["cachedContent"] = ref
+	}
 	if len(system) > 0 {
 		body["systemInstruction"] = map[string]any{"parts": []gmPart{{"text": strings.Join(system, "\n\n")}}}
 	}
@@ -401,3 +360,71 @@ func (s *geminiStream) finish() ([][]byte, bool) {
 }
 func (s *geminiStream) started() bool  { return s.begun }
 func (s *geminiStream) filtered() bool { return s.refused }
+
+// geminiContents translates OpenAI messages into a system instruction and
+// Gemini contents.
+func geminiContents(msgs []oaMessage) ([]string, []gmContent, error) {
+	// functionResponse needs the function name; OpenAI only carries the id.
+	toolNames := map[string]string{}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			toolNames[tc.ID] = tc.Function.Name
+		}
+	}
+	var system []string
+	var contents []gmContent
+	add := func(role string, ps ...gmPart) {
+		if len(ps) == 0 {
+			return
+		}
+		if n := len(contents); n > 0 && contents[n-1].Role == role {
+			contents[n-1].Parts = append(contents[n-1].Parts, ps...)
+			return
+		}
+		contents = append(contents, gmContent{Role: role, Parts: ps})
+	}
+	for i, m := range msgs {
+		switch m.Role {
+		case "system", "developer":
+			if t := text(m.Content); t != "" {
+				system = append(system, t)
+			}
+		case "user":
+			ps, err := geminiParts(m.Content)
+			if err != nil {
+				return nil, nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			add("user", ps...)
+		case "assistant":
+			var ps []gmPart
+			if t := text(m.Content); t != "" {
+				ps = append(ps, gmPart{"text": t})
+			}
+			for _, tc := range m.ToolCalls {
+				args := json.RawMessage(tc.Function.Arguments)
+				if !json.Valid(args) {
+					args = json.RawMessage("{}")
+				}
+				ps = append(ps, gmPart{"functionCall": map[string]any{"name": tc.Function.Name, "args": args}})
+			}
+			add("model", ps...)
+		case "tool":
+			name := toolNames[m.ToolCallID]
+			if name == "" {
+				return nil, nil, fmt.Errorf("messages[%d]: tool_call_id %q has no matching tool call", i, m.ToolCallID)
+			}
+			t := text(m.Content)
+			var resp any
+			var obj map[string]any
+			if json.Unmarshal([]byte(t), &obj) == nil {
+				resp = obj
+			} else {
+				resp = map[string]any{"content": t}
+			}
+			add("user", gmPart{"functionResponse": map[string]any{"name": name, "response": resp}})
+		default:
+			return nil, nil, fmt.Errorf("messages[%d]: unsupported role %q", i, m.Role)
+		}
+	}
+	return system, contents, nil
+}

@@ -30,23 +30,50 @@ type Attempt struct {
 
 // Trace is the full record of one request.
 type Trace struct {
-	RequestID     string    `json:"request_id"`
-	Time          time.Time `json:"time"`
-	Scene         string    `json:"scene"`
-	Rule          string    `json:"rule,omitempty"`
-	Variant       string    `json:"variant,omitempty"`
-	Schedules     []string  `json:"schedules,omitempty"`
-	Switches      []string  `json:"switches,omitempty"`
-	Caller        string    `json:"caller,omitempty"`
-	Release       string    `json:"release"`
-	Model         string    `json:"model,omitempty"`
-	Modalities    []string  `json:"modalities"`
-	Stream        bool      `json:"stream"`
+	RequestID  string    `json:"request_id"`
+	Time       time.Time `json:"time"`
+	Scene      string    `json:"scene"`
+	Rule       string    `json:"rule,omitempty"`
+	Variant    string    `json:"variant,omitempty"`
+	Schedules  []string  `json:"schedules,omitempty"`
+	Switches   []string  `json:"switches,omitempty"`
+	Caller     string    `json:"caller,omitempty"`
+	Release    string    `json:"release"`
+	Model      string    `json:"model,omitempty"`
+	Modalities []string  `json:"modalities"`
+	Stream     bool      `json:"stream"`
+	// Mode is set when the gateway runs in plan-only or mirror mode.
+	Mode          string    `json:"mode,omitempty"`
 	DeadlineMS    int64     `json:"deadline_ms"`
 	Result        string    `json:"result"`
 	FallbackLayer string    `json:"fallback_layer"`
 	TotalMS       int64     `json:"total_ms"`
 	Attempts      []Attempt `json:"attempts"`
+	// Shadow is set on traces of shadow calls (Mode "shadow").
+	Shadow *ShadowInfo `json:"shadow,omitempty"`
+}
+
+// ShadowInfo describes one shadow call and its comparison.
+type ShadowInfo struct {
+	Rule       string         `json:"rule"`
+	ID         string         `json:"id"`
+	Generation int            `json:"generation"`
+	Delivery   string         `json:"delivery"`
+	Primary    *ShadowSummary `json:"primary,omitempty"`
+	Result     ShadowSummary  `json:"result"`
+	Agreement  string         `json:"agreement,omitempty"`
+}
+
+// ShadowSummary is what a comparison looks at for one side.
+type ShadowSummary struct {
+	Target      string `json:"target,omitempty"`
+	OK          bool   `json:"ok"`
+	Class       string `json:"class"`
+	Status      int    `json:"status,omitempty"`
+	MS          int64  `json:"ms"`
+	OutputChars int    `json:"output_chars"`
+	// JSONValid is set when the request asked for JSON output.
+	JSONValid *bool `json:"json_valid,omitempty"`
 }
 
 // Metrics is the metric set.
@@ -68,6 +95,21 @@ type Metrics struct {
 	Secrets       *prometheus.GaugeVec
 	Switches      prometheus.Gauge
 	SwitchesStale prometheus.Gauge
+	// Shadow traffic (design §7).
+	ShadowJobs      *prometheus.CounterVec
+	ShadowDur       *prometheus.HistogramVec
+	ShadowAgreement *prometheus.CounterVec
+	ShadowLenRatio  *prometheus.HistogramVec
+	ShadowJSON      *prometheus.CounterVec
+	ShadowQueue     prometheus.Gauge
+	// ContextCache counts context cache decisions per target.
+	ContextCache *prometheus.CounterVec
+	// Preprocess counts preprocessing runs by backend and result.
+	Preprocess    *prometheus.CounterVec
+	PreprocessDur *prometheus.HistogramVec
+	// PluginCalls counts WebAssembly plugin hook calls.
+	PluginCalls *prometheus.CounterVec
+	PluginDur   *prometheus.HistogramVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -93,9 +135,28 @@ func NewMetrics() *Metrics {
 		Secrets:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "zevroute_secrets"}, []string{"state"}),
 		Switches:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches", Help: "operational switches held by this instance"}),
 		SwitchesStale: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches_stale", Help: "1 when the switch store has not been reached within --switch-stale-after"}),
+		ShadowJobs: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_total",
+			Help: "shadow samples by result: an outcome class, or dropped, size_skip, expired, stale_generation, enqueue_failed, or a skip reason"}, []string{"scene", "rule", "target", "result"}),
+		ShadowDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_shadow_duration_seconds", Buckets: durBuckets}, []string{"scene", "rule", "target"}),
+		ShadowAgreement: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_agreement_total",
+			Help: "primary vs shadow success: both_ok, primary_only, shadow_only, both_failed"}, []string{"scene", "rule", "target", "kind"}),
+		ShadowLenRatio: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_shadow_output_ratio",
+			Help: "shadow output length / primary output length when both succeeded", Buckets: []float64{0.25, 0.5, 0.75, 0.9, 1.1, 1.25, 1.5, 2, 4}}, []string{"scene", "rule", "target"}),
+		ShadowJSON:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_json_valid_total"}, []string{"scene", "rule", "target", "side", "valid"}),
+		ShadowQueue: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_shadow_queue", Help: "inline shadow jobs waiting"}),
+		ContextCache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_context_cache_total",
+			Help: "hit, miss, pending, negative, marker, too_small, created, create_failed, invalidated, registry_error"}, []string{"target", "result"}),
+		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
+			Help: "preprocessing runs: ok, failed, or the overflow condition that ended them"}, []string{"pipeline", "backend", "result"}),
+		PreprocessDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_preprocess_duration_seconds", Buckets: durBuckets}, []string{"pipeline", "backend"}),
+		PluginCalls: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_plugin_calls_total",
+			Help: "WebAssembly plugin hook calls by result (ok, error)"}, []string{"plugin", "hook", "result"}),
+		PluginDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_plugin_duration_seconds",
+			Buckets: []float64{.0001, .0005, .001, .005, .01, .05, .1, .5, 1}}, []string{"plugin", "hook"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
-		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale)
+		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur)
 	return m
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/instance"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
+	"github.com/ZevZev-AI/zevroute/internal/plugin"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 )
@@ -103,6 +104,17 @@ func (m *Manager) Publish(ctx context.Context, in PublishInput) (store.Active, e
 				return store.Active{}, fmt.Errorf("release references secrets that do not exist: %s", strings.Join(missing, ", "))
 			}
 		}
+	}
+	var shas []string
+	for _, p := range snap.Plugins {
+		if p.Spec.URL == "" {
+			shas = append(shas, p.SHA256)
+		}
+	}
+	if missing, err := plugin.Missing(ctx, m.Store.Get, m.Prefix, shas); err != nil {
+		return store.Active{}, err
+	} else if len(missing) > 0 {
+		return store.Active{}, fmt.Errorf("release references plugins that were not pushed (zrctl plugin push): %s", strings.Join(missing, ", "))
 	}
 	if !in.SkipInstanceCheck {
 		if err := m.checkInstances(ctx, in.Document); err != nil {

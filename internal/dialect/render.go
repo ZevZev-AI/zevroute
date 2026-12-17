@@ -95,6 +95,9 @@ func Render(call Call) (Rendered, error) {
 		return Rendered{}, err
 	}
 	call.Model = model
+	if call.Req, err = withPrompt(call.Req, call.Prompt); err != nil {
+		return Rendered{}, err
+	}
 	stream := call.Req.Features.Stream
 	path, body, fh, err := fam.build(call, stream)
 	if err != nil {
@@ -171,6 +174,9 @@ func Render(call Call) (Rendered, error) {
 	}
 	for k, v := range call.Target.Spec.Headers {
 		h.Set(k, v)
+	}
+	for k, vs := range call.Headers {
+		h[k] = vs
 	}
 	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d}, nil
 }

@@ -18,15 +18,21 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/breaker"
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/plugin"
+	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/server"
+	"github.com/ZevZev-AI/zevroute/internal/shadow"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 	"github.com/ZevZev-AI/zevroute/test/mockupstream"
 )
 
 const token = "test-caller-token-0123456789"
+
+var sharedPlugins = &plugin.Host{}
 
 const configTmpl = `
 schema_version: 1
@@ -85,7 +91,37 @@ dialects:
     auth: {type: query, name: key}
 chains:
   only-b: [{name: new, candidates: [{target: b}]}]
+prompts:
+  strict-json: "Answer with one JSON object and nothing else."
+  terse: "Be terse."
 scenes:
+  cached:
+    budget_ms: 3000
+    context_cache: {targets: [gm, an], key: system_and_prefix, min_tokens: 20}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: gm}, {target: an}]}
+  shadowed:
+    budget_ms: 3000
+    shadow_generation: 2
+    shadow:
+      - {name: eval-c, target: c, percent: 100, exclude_if_primary: true}
+      - {name: eval-b, target: b, percent: 100, delivery: durable}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: a}, {target: c}]}
+  shadow-concurrent:
+    budget_ms: 3000
+    contract: {json_output: true}
+    shadow:
+      - {name: conc, target: c, percent: 100, mode: concurrent}
+    chain:
+      - {name: s1, candidates: [{target: a}]}
+  prompted:
+    budget_ms: 3000
+    prompt_variants:
+      b:  {prompt: strict-json, mode: prepend_system}
+      an: {prompt: terse}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: a}, {target: b}, {target: an}]}
   basic:
     budget_ms: 3000
     chain:
@@ -195,6 +231,9 @@ type harness struct {
 	url  string
 	exec *executor.Executor
 	ring *telemetry.Ring
+	srv  *server.Server
+	// shadowRing holds shadow call traces.
+	shadowRing *telemetry.Ring
 }
 
 func newHarness(t *testing.T) *harness {
@@ -205,6 +244,13 @@ func newHarness(t *testing.T) *harness {
 // newHarnessWith builds a gateway; mock and dead are shared when given so
 // several gateways can front the same upstreams.
 func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store) *harness {
+	t.Helper()
+	return buildHarness(t, mock, ms, st, configTmpl)
+}
+
+// buildHarness builds a gateway from a configuration template; repl are
+// extra placeholder/value pairs besides {{MOCK}} and {{DEAD}}.
+func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store, tmpl string, repl ...string) *harness {
 	t.Helper()
 	t.Setenv("ZR_T_A1", "secret-key-one")
 	t.Setenv("ZR_T_A2", "secret-key-two")
@@ -219,19 +265,34 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 	deadURL := "http://" + dead.Addr().String()
 	dead.Close()
 
-	doc := strings.NewReplacer("{{MOCK}}", ms.URL, "{{DEAD}}", deadURL).Replace(configTmpl)
+	doc := strings.NewReplacer(append([]string{"{{MOCK}}", ms.URL, "{{DEAD}}", deadURL}, repl...)...).Replace(tmpl)
 	snap, err := config.Load([]byte(doc), "r-test", 1, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	keys := credential.NewPools()
 	keys.SetRand(func(int) int { return 0 }) // always the first available key
+	client := dialect.NewClient()
+	if len(snap.Plugins) > 0 {
+		// One host for all tests: compiling a module is the slow part.
+		host := sharedPlugins
+		if err := host.Prepare(t.Context(), snap); err != nil {
+			t.Fatal(err)
+		}
+		client.Plugins = host
+	}
 	exec := &executor.Executor{
-		Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: keys,
+		Client: client, Breakers: breaker.NewRegistry(), Keys: keys,
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
+	exec.Cache = &ctxcache.Manager{KV: st.(state.KV), Client: exec.Client, Metrics: exec.Metrics}
+	exec.Preprocess = &preprocess.Registry{Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) }, Metrics: exec.Metrics}
 	ring := telemetry.NewRing(100)
+	shadowRing := telemetry.NewRing(100)
+	runner := &shadow.Runner{Client: exec.Client, Keys: keys, State: st, Snapshot: func() *config.Snapshot { return snap },
+		Metrics: exec.Metrics, Traces: shadowRing, Now: time.Now}
 	srv := &server.Server{
+		Shadow:    &shadow.Dispatcher{Runner: runner, Inline: shadow.StartInline(t.Context(), runner, 16, 2)},
 		Callers:   []server.Caller{{Name: "svc-test", Token: token}},
 		Snapshot:  func() *config.Snapshot { return snap },
 		Admission: admission.New(64),
@@ -243,7 +304,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 	}
 	gw := httptest.NewServer(srv.Handler())
 	t.Cleanup(gw.Close)
-	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring}
+	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv, shadowRing: shadowRing}
 }
 
 type reply struct {

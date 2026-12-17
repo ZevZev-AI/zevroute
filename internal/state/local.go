@@ -22,6 +22,8 @@ type Local struct {
 	mu      sync.Mutex
 	windows map[string]*windowCount
 	active  map[string]int
+	kvOnce  sync.Once
+	kvs     *localKV
 }
 
 type windowCount struct {

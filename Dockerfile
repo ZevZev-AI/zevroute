@@ -5,7 +5,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/zevroute ./cmd/zevroute \
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/ZevZev-AI/zevroute/app/gateway.Version=${VERSION}" -o /out/zevroute ./cmd/zevroute \
  && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/zrctl ./cmd/zrctl \
  && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/mockupstream ./cmd/mockupstream \
  && mkdir -p /state
