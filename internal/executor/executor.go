@@ -80,8 +80,33 @@ type run struct {
 	// cacheResends counts attempt records that were context cache misses
 	// resent to the same target (not fallbacks).
 	cacheResends int
+	// stage is the stage the request is in (for zevroute_stage_total).
+	stage string
+	// start is when execution began (attempt offsets are relative to it).
+	start time.Time
 	// prep holds this request's preprocessing results.
 	prep preprocess.Cache
+}
+
+// enterStage records that the request left its current stage for name.
+func (r *run) enterStage(name string) {
+	if r.stage != "" && r.e.Metrics != nil {
+		r.e.Metrics.Stages.WithLabelValues(r.scene, r.stage, "next").Inc()
+	}
+	r.stage = name
+}
+
+// leaveStage records how the request ended in its last stage: served by
+// it, or ended there (failed, terminal, budget, static answer).
+func (r *run) leaveStage() {
+	if r.stage == "" || r.e.Metrics == nil {
+		return
+	}
+	res := "ended"
+	if r.out.Committed && r.out.Class == outcome.OK {
+		res = "served"
+	}
+	r.e.Metrics.Stages.WithLabelValues(r.scene, r.stage, res).Inc()
 }
 
 func (r *run) layer(l int) {
@@ -91,7 +116,8 @@ func (r *run) layer(l int) {
 }
 
 func (r *run) skip(stage, target, reason string) {
-	r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: target, Outcome: string(outcome.Skipped), Reason: reason})
+	r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: target, Outcome: string(outcome.Skipped), Reason: reason,
+		StartMS: r.e.Now().Sub(r.start).Milliseconds()})
 	if r.e.Metrics != nil {
 		r.e.Metrics.Skips.WithLabelValues(r.scene, target, reason).Inc()
 	}
@@ -114,7 +140,7 @@ func (h HealthView) Factor(t *config.CTarget, now time.Time) float64 {
 // Execute runs the plan. On success the response has already been written
 // and Output.Committed is true.
 func (e *Executor) Execute(ctx context.Context, in Input, w http.ResponseWriter) Output {
-	r := &run{e: e, in: in, w: w, scene: in.Plan.Scene.Name}
+	r := &run{e: e, in: in, w: w, scene: in.Plan.Scene.Name, start: e.Now()}
 	r.out.Class = outcome.Skipped
 	r.execute(ctx)
 	return r.out
@@ -129,6 +155,7 @@ func (r *run) execute(ctx context.Context) {
 	prevStage := ""
 	escalated := false
 	budgetOut := false
+	defer r.leaveStage()
 
 	for si, ps := range plan.Stages {
 		st := ps.Stage
@@ -145,6 +172,7 @@ func (r *run) execute(ctx context.Context) {
 		if ps.SkipAll {
 			continue
 		}
+		r.enterStage(st.Spec.Name)
 		var reserve time.Duration
 		for _, later := range plan.Stages[si+1:] {
 			if !later.SkipAll && len(later.Order) > 0 {
@@ -433,7 +461,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		// the one case where the same target gets the request again
 		// (design §8.2), with the full prompt.
 		r.e.Cache.Invalidate(ctx, t.Name, cacheHandle)
-		r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: t.Name, Key: key.Alias,
+		r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: t.Name, Key: key.Alias, StartMS: now.Sub(r.start).Milliseconds(),
 			Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: r.e.Now().Sub(now).Milliseconds()})
 		r.cacheResends++
 		call.Cache = nil
@@ -446,7 +474,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	permit.Done(end, res.Class)
 
 	att := telemetry.Attempt{
-		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail,
+		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, StartMS: now.Sub(r.start).Milliseconds(),
 		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
 	}
 	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {

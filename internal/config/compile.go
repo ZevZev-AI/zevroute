@@ -447,6 +447,16 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("target %q: header %q must come from credentials", name, h)
 			}
 		}
+		if pr := t.Pricing; pr != nil {
+			if pr.InputPerMTok < 0 || pr.OutputPerMTok < 0 || pr.InputPerMTok > 1e6 || pr.OutputPerMTok > 1e6 {
+				e.add("target %q: pricing must be within [0, 1000000] per million tokens", name)
+			}
+			if pr.Currency == "" {
+				t.Pricing = &Pricing{InputPerMTok: pr.InputPerMTok, OutputPerMTok: pr.OutputPerMTok, Currency: "USD"}
+			} else if len(pr.Currency) != 3 || strings.ToUpper(pr.Currency) != pr.Currency {
+				e.add("target %q: pricing currency must be a 3-letter code such as USD", name)
+			}
+		}
 		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native,
 			Preprocess: compileTargetPreprocess(&e, "target "+name, t.Preprocess, snap.Preprocessors)}
 	}

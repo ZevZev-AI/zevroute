@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -126,6 +127,28 @@ func (p *Pools) Available(prov *config.CProvider, exclude map[string]bool, now t
 		return true
 	}
 	return false
+}
+
+// Cooling is one key on cooldown.
+type Cooling struct {
+	Provider string    `json:"provider"`
+	Key      string    `json:"key"`
+	Until    time.Time `json:"until"`
+}
+
+// Cooldowns lists keys still cooling down at now.
+func (p *Pools) Cooldowns(now time.Time) []Cooling {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []Cooling
+	for k, until := range p.cooldown {
+		if until.After(now) {
+			prov, key, _ := strings.Cut(k, "|")
+			out = append(out, Cooling{Provider: prov, Key: key, Until: until})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Provider+out[i].Key < out[j].Provider+out[j].Key })
+	return out
 }
 
 // Cool puts one key on cooldown.

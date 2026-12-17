@@ -31,6 +31,7 @@ func consoleCmd(args []string) error {
 	usersPath := fs.String("users", "", "users file: users: [{name, role: viewer|operator|admin, token: env://VAR}] (required)")
 	tlsCert := fs.String("tls-cert", "", "serve HTTPS with this certificate")
 	tlsKey := fs.String("tls-key", "", "key for --tls-cert")
+	promURL := fs.String("prometheus", "", "Prometheus HTTP API base URL for Dashboard time series (optional), e.g. http://prometheus:9090")
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -67,6 +68,9 @@ func consoleCmd(args []string) error {
 	defer cli.Close()
 
 	srv := &console.Server{Store: kv.Etcd{Client: cli}, Prefix: *etcdPrefix, Users: users, Log: log}
+	if *promURL != "" {
+		srv.Prom = &console.Prometheus{URL: *promURL}
+	}
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -78,7 +82,7 @@ func consoleCmd(args []string) error {
 			errs <- hs.ListenAndServe()
 		}
 	}()
-	log.Info("zevroute console started", "version", Version, "listen", *listen, "users", len(users))
+	log.Info("zevroute console started", "version", Version, "listen", *listen, "users", len(users), "prometheus", *promURL != "")
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
