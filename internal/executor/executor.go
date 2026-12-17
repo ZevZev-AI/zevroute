@@ -18,6 +18,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
@@ -35,6 +36,9 @@ type Executor struct {
 	Switches func() planner.Switches
 	// Cache is the context cache (nil: off).
 	Cache *ctxcache.Manager
+	// Preprocess runs target preprocessors (nil: targets that need one
+	// are skipped).
+	Preprocess *preprocess.Registry
 }
 
 // Input is one request to execute.
@@ -76,6 +80,8 @@ type run struct {
 	// cacheResends counts attempt records that were context cache misses
 	// resent to the same target (not fallbacks).
 	cacheResends int
+	// prep holds this request's preprocessing results.
+	prep preprocess.Cache
 }
 
 func (r *run) layer(l int) {
@@ -298,6 +304,33 @@ func (r *run) execute(ctx context.Context) {
 	r.finish(last, "")
 }
 
+// preprocess prepares the request for t. ok is false when the target must
+// be skipped; with on_failure: original_refs a failure sends the request
+// unchanged.
+func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time) (*request.Request, bool) {
+	if r.e.Preprocess == nil {
+		return nil, false
+	}
+	if r.prep == nil {
+		r.prep = preprocess.Cache{}
+	}
+	pctx, cancel := context.WithTimeout(ctx, t.Preprocess.Timeout)
+	defer cancel()
+	if !limit.IsZero() {
+		var c2 context.CancelFunc
+		pctx, c2 = context.WithDeadline(pctx, limit)
+		defer c2()
+	}
+	req, err := r.e.Preprocess.Run(pctx, t, r.in.Req, r.prep)
+	if err == nil {
+		return req, true
+	}
+	if t.Preprocess.OnFailure == config.OnFailureOriginal && ctx.Err() == nil {
+		return r.in.Req, true
+	}
+	return nil, false
+}
+
 // attempt sends one request. sent is false when the target was skipped
 // before anything reached the network (the skip is recorded).
 func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt, now, limit time.Time, excludeKeys map[string]bool) (dialect.Result, credential.Key, bool) {
@@ -345,6 +378,18 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		}
 		releaseQuota = rel
 	}
+	req := r.in.Req
+	if t.Preprocess != nil {
+		var ok bool
+		if req, ok = r.preprocess(ctx, t, limit); !ok {
+			releaseQuota()
+			permit.Done(now, outcome.Skipped)
+			r.skip(stage, t.Name, "preprocess_failed")
+			return dialect.Result{}, credential.Key{}, false
+		}
+		// The attempt timeout starts once the request is ready to send.
+		now = r.e.Now()
+	}
 	key, err := r.e.Keys.Pick(t.Provider, excludeKeys, now)
 	if err != nil {
 		releaseQuota()
@@ -359,7 +404,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	call := dialect.Call{
 		Target:       t,
 		Key:          key,
-		Req:          r.in.Req,
+		Req:          req,
 		JSONRequired: r.in.Plan.Scene.Spec.Contract.JSONOutput,
 		Prompt:       r.in.Plan.Scene.Prompts[t.Name],
 		TTFT:         st.TTFTTimeout,

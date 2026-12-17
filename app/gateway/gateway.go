@@ -42,6 +42,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 	"github.com/ZevZev-AI/zevroute/internal/ops"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/shadow"
@@ -370,6 +371,10 @@ func serve(role string, args []string) error {
 		// With --redis the registry is shared: one cache per prompt for the
 		// whole cluster rather than one per instance.
 		srv.Executor.Cache = &ctxcache.Manager{KV: kvStore, Client: srv.Executor.Client, Metrics: metrics, Log: log}
+	}
+	srv.Executor.Preprocess = &preprocess.Registry{
+		Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) },
+		Metrics: metrics,
 	}
 	runner := &shadow.Runner{
 		Client: srv.Executor.Client, Keys: keys, State: stateStore, Snapshot: loader.Current, Switches: srv.Executor.Switches,

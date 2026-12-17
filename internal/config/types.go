@@ -5,6 +5,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
 )
@@ -26,6 +28,124 @@ type Document struct {
 	// Prompts are named prompt texts that scenes use in prompt_variants.
 	// They travel with the release, so they are validated and diffed.
 	Prompts map[string]string `json:"prompts,omitempty"`
+	// Preprocessors prepare requests before they are sent (design §8.3).
+	Preprocessors map[string]Preprocessor `json:"preprocessors,omitempty"`
+	// ObjectStores are where preprocessors put media for upstreams to read.
+	ObjectStores map[string]ObjectStore `json:"object_stores,omitempty"`
+}
+
+// Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
+// or inlines the media a request references.
+type Preprocessor struct {
+	Kind     string        `json:"kind"`
+	Backends []PreBackend  `json:"backends"`
+	Overflow []PreOverflow `json:"overflow,omitempty"`
+	// Store names the object store for signed_https and object_uri output.
+	Store string `json:"store,omitempty"`
+	// SignedTTLMS is the lifetime of signed URLs (default 3600000).
+	SignedTTLMS int         `json:"signed_ttl_ms,omitempty"`
+	Limits      MediaLimits `json:"limits,omitempty"`
+}
+
+// PreBackend runs a pipeline: local (in process) or remote (an HTTP
+// preparation service, see docs).
+type PreBackend struct {
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"` // local (default) or remote
+	// Weight defaults to 1; 0 makes the backend an overflow target only.
+	Weight         *int           `json:"weight,omitempty"`
+	MaxConcurrency int            `json:"max_concurrency,omitempty"`
+	URL            string         `json:"url,omitempty"`
+	Credential     *CredentialRef `json:"credential,omitempty"`
+}
+
+// PreOverflow moves a request to another backend, once, when From refuses
+// it: admission_full (local backend at max_concurrency), http_429 or
+// unavailable (remote backend).
+type PreOverflow struct {
+	From string   `json:"from"`
+	When []string `json:"when"`
+	To   string   `json:"to"`
+}
+
+// MediaLimits bound what the media preprocessor fetches.
+type MediaLimits struct {
+	MaxAssetBytes ByteSize `json:"max_asset_bytes,omitempty"` // default 50MiB
+	MaxBatchBytes ByteSize `json:"max_batch_bytes,omitempty"` // default 200MiB
+	// AllowedHosts restricts downloads to these hosts (globs); empty allows
+	// any public host.
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	// AllowPrivate permits private, loopback and link-local addresses.
+	// Off by default: callers must not reach internal services this way.
+	AllowPrivate bool `json:"allow_private,omitempty"`
+}
+
+// ObjectStore is an S3-compatible bucket (S3, MinIO, R2, GCS
+// interoperability, OSS and others).
+type ObjectStore struct {
+	Kind      string        `json:"kind"` // s3
+	Endpoint  string        `json:"endpoint"`
+	Region    string        `json:"region,omitempty"`
+	Bucket    string        `json:"bucket"`
+	Prefix    string        `json:"prefix,omitempty"`
+	PathStyle bool          `json:"path_style,omitempty"`
+	AccessKey CredentialRef `json:"access_key"`
+	SecretKey CredentialRef `json:"secret_key"`
+	// URIPrefix forms object_uri output (default s3://<bucket>/), e.g.
+	// gs://<bucket>/ when the bucket is GCS used through interoperability.
+	URIPrefix string `json:"uri_prefix,omitempty"`
+}
+
+// TargetPreprocess runs a pipeline for one target.
+type TargetPreprocess struct {
+	Pipeline string `json:"pipeline"`
+	// Output: inline_base64, signed_https or object_uri.
+	Output    string `json:"output"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	// OnFailure: skip_target (default) or original_refs (send the caller's
+	// references unchanged).
+	OnFailure string `json:"on_failure,omitempty"`
+}
+
+// Preprocess outputs and failure modes.
+const (
+	OutputInline      = "inline_base64"
+	OutputSigned      = "signed_https"
+	OutputObjectURI   = "object_uri"
+	OnFailureSkip     = "skip_target"
+	OnFailureOriginal = "original_refs"
+)
+
+// ByteSize is a size in bytes, written as a number or with a unit
+// (KiB, MiB, GiB, KB, MB, GB).
+type ByteSize int64
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (b *ByteSize) UnmarshalJSON(data []byte) error {
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*b = ByteSize(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("want a byte size")
+	}
+	units := []struct {
+		suffix string
+		mult   int64
+	}{{"KiB", 1 << 10}, {"MiB", 1 << 20}, {"GiB", 1 << 30}, {"KB", 1000}, {"MB", 1000 * 1000}, {"GB", 1000 * 1000 * 1000}, {"B", 1}}
+	for _, u := range units {
+		if num, ok := strings.CutSuffix(strings.TrimSpace(s), u.suffix); ok {
+			v, err := strconv.ParseInt(strings.TrimSpace(num), 10, 64)
+			if err != nil || v < 0 {
+				return fmt.Errorf("invalid byte size %q", s)
+			}
+			*b = ByteSize(v * u.mult)
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid byte size %q", s)
 }
 
 // Defaults apply wherever a scene, stage or provider leaves a field unset.
@@ -127,6 +247,8 @@ type Target struct {
 	Headers      map[string]string   `json:"headers,omitempty"`
 	// Tags add to the provider's tags for selectors.
 	Tags []string `json:"tags,omitempty"`
+	// Preprocess runs a preprocessor before requests are sent here.
+	Preprocess *TargetPreprocess `json:"preprocess,omitempty"`
 }
 
 // Capabilities describe what a target can serve; used for eligibility.

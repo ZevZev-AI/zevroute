@@ -137,3 +137,56 @@ func TestDialectRejections(t *testing.T) {
 		t.Fatalf("unknown provider dialect: %v", err)
 	}
 }
+
+func TestPreprocessRejections(t *testing.T) {
+	const pre = `
+object_stores:
+  st: {kind: s3, endpoint: "https://s3.example.com", bucket: b, access_key: {ref: "env://A"}, secret_key: {ref: "env://S"}}
+preprocessors:
+  m:
+    kind: media
+    store: st
+    backends: [{name: local}, {name: svc, kind: remote, url: "https://prep.example.com/v1", weight: 0}]
+    overflow: [{from: local, when: [admission_full], to: svc}]
+  r:
+    kind: media
+    backends: [{name: svc, kind: remote, url: "https://prep.example.com/v1"}]
+`
+	base := strings.Replace(valid, "t: {provider: p, model: m}", "t: {provider: p, model: m, preprocess: {pipeline: m, output: signed_https}}\n  u: {provider: p, model: m, preprocess: {pipeline: r, output: object_uri}}", 1) + pre
+	snap, err := Load([]byte(base), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := snap.Targets["t"].Preprocess
+	if tp.Timeout != 10*1e9 || tp.OnFailure != OnFailureSkip || tp.Pipeline.MaxAsset != 50<<20 || len(tp.Pipeline.Weights) != 2 || tp.Pipeline.Weights[1] != 0 {
+		t.Fatalf("defaults not applied: %+v %+v", tp, tp.Pipeline)
+	}
+	cases := map[string]struct{ from, to, want string }{
+		"unknown pipeline":   {"pipeline: m, output: signed", "pipeline: nope, output: signed", "unknown pipeline"},
+		"bad output":         {"output: signed_https", "output: gcs", "output must be"},
+		"needs store":        {"    store: st\n", "", "needs a store"},
+		"unknown store":      {"store: st", "store: nope", "unknown store"},
+		"bad condition":      {"when: [admission_full]", "when: [http_418]", "when must be"},
+		"remote admission":   {"{from: local, when: [admission_full], to: svc}", "{from: svc, when: [admission_full], to: local}", "applies to local"},
+		"local 429":          {"when: [admission_full]", "when: [http_429]", "applies to remote"},
+		"overflow to self":   {"to: svc}]", "to: local}]", "two different backends"},
+		"all zero weights":   {"[{name: local}, {name: svc", "[{name: local, weight: 0}, {name: svc", "must not all be zero"},
+		"remote without url": {`[{name: svc, kind: remote, url: "https://prep.example.com/v1"}]`, `[{name: svc, kind: remote}]`, "need an http(s) url"},
+		"local with url":     {"[{name: local}", `[{name: local, url: "https://x.example.com"}`, "apply to remote"},
+		"store endpoint":     {`endpoint: "https://s3.example.com"`, `endpoint: "https://s3.example.com/path"`, "endpoint must be"},
+		"bad on_failure":     {"output: signed_https}", "output: signed_https, on_failure: retry}", "on_failure must be"},
+		"bad timeout":        {"output: signed_https}", "output: signed_https, timeout_ms: 5}", "timeout_ms"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			doc := strings.Replace(base, c.from, c.to, 1)
+			if doc == base {
+				t.Fatalf("replacement did not apply")
+			}
+			_, err := Load([]byte(doc), "r", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}

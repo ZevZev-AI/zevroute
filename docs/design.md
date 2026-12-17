@@ -879,16 +879,30 @@ scenes:
 多模态请求经常需要在调用模型前处理媒体：下载外部 URL、转存到上游可访问的对象存储、生成签名 URL、压缩/降采样、转 base64。这部分作为**正式的预处理阶段**进入执行器，而不是散落在各渠道的适配逻辑里：
 
 ```yaml
+object_stores:
+  media-bucket:                 # 任意 S3 兼容存储（S3 / MinIO / R2 / OSS / GCS 互操作）
+    kind: s3
+    endpoint: https://s3.us-east-1.amazonaws.com
+    region: us-east-1
+    bucket: zr-media
+    prefix: gateway/
+    access_key: {ref: secret://media-ak}
+    secret_key: {ref: secret://media-sk}
+    uri_prefix: gs://zr-media/  # object_uri 输出的前缀，默认 s3://<bucket>/
+
 preprocessors:
   media-rehost:
     kind: media                 # 内置：media（下载/转存/签名/内联）
+    store: media-bucket         # local 后端输出 signed_https / object_uri 时使用
+    signed_ttl_ms: 3600000
     backends:
       - {name: local, weight: 80, max_concurrency: 16}
-      - {name: remote-service, weight: 20, url: https://media-prep.internal, credentials: [...], max_concurrency: 64}
-    overflow: {from: remote-service, on: [http_429], to: serverless-prep}   # 某后端准入拒绝时溢出到另一后端；只溢出一次，不重置预算
-    # 也可 {from: local, on: [admission_full], to: remote-service}
-    output: {mode: signed_https | object_uri | inline_base64, bucket_ref: ..., ttl: 1h}
-    limits: {max_asset_bytes: 50MiB, max_batch_bytes: 200MiB, allowed_hosts: [...]}
+      - {name: remote-service, kind: remote, weight: 20, url: https://media-prep.internal/v1/prepare, credential: {ref: secret://prep-token}}
+      - {name: serverless-prep, kind: remote, weight: 0, url: https://prep.example.com/v1/prepare}   # weight 0：只作溢出目标
+    overflow:                   # 某后端拒绝时溢出到另一后端；只溢出一次，不重置预算
+      - {from: remote-service, when: [http_429, unavailable], to: serverless-prep}
+      - {from: local, when: [admission_full], to: remote-service}
+    limits: {max_asset_bytes: 50MiB, max_batch_bytes: 200MiB, allowed_hosts: ["*.cdn.example.com"], allow_private: false}
 
 targets:
   flash@official:
@@ -897,11 +911,15 @@ targets:
     preprocess: {pipeline: media-rehost, output: inline_base64, timeout_ms: 3000, on_failure: original_refs}
 ```
 
+- **远端后端协议**：`POST url`，请求体 `{"output", "ttl_ms", "max_asset_bytes", "assets": [{"url"}]}`，返回 `{"assets": [{"url"}]}`（按顺序一一对应）；带 credential 时发 `Authorization: Bearer`。HTTP 429 记为 `http_429`，5xx 与连接错误记为 `unavailable`，其余非 200 直接失败。
+- **SSRF 防护**：local 后端下载时只允许 http(s)、不带账号密码的 URL；`allowed_hosts` 非空时按 glob 限制主机；默认拒绝私网、回环、链路本地、CGNAT 等地址（在连接建立时按实际 IP 判断，DNS 重绑定无效）；重定向最多 3 次且每一跳重新校验。
+- **对象键**：local 后端转存时以内容哈希为键（`media/<sha256 前 40 位>.<ext>`），同一媒体只存一份。
 - **预算**：预处理从同一个绝对截止时间里切片，`timeout_ms` 与 Stage 窗口取小；预处理不重置预算。
 - **失败语义**：预处理发生在提交之前，失败一律是 `skipped:preprocess_failed`，可安全兜底；`on_failure` 可选 `skip_target`（默认，剔除该目标）或 `original_refs`（用原始媒体引用直接发给该目标）。
 - **复用**：同一请求内，预处理产物按 `(pipeline, output)` 缓存；兜底到另一个输出格式兼容的目标时直接复用，不重复下载。
 - **并发隔离**：每个预处理后端独立信号量 + 排队（排队等待受截止时间约束），与请求准入分开计量。
-- **流式上传**：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。
+- **流式上传**（未实现）：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。当前实现在内存中组装请求体，受 `max_batch_bytes` 约束。
+- **影子请求**：影子调用不经过预处理，发送调用方的原始引用。
 - **可扩展**：`Preprocessor` 接口允许接入其他预处理（如 PII 脱敏、提示词裁剪），统一享有预算、并发、失败语义与指标。
 
 ---

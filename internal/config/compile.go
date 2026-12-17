@@ -37,6 +37,9 @@ type Snapshot struct {
 	Scenes    map[string]*CScene
 	Dialects  map[string]*CDialect
 	Defaults  CDefaults
+	// Preprocessors and ObjectStores by name.
+	Preprocessors map[string]*CPreprocessor
+	ObjectStores  map[string]*CObjectStore
 }
 
 // CDefaults are resolved global defaults.
@@ -68,6 +71,7 @@ type CTarget struct {
 	Model      string
 	Modalities map[string]bool
 	Spec       Target
+	Preprocess *CTargetPreprocess
 	native     map[string]map[string]bool
 }
 
@@ -406,6 +410,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 		snap.Providers[name] = &CProvider{Name: name, Spec: p, Status: status, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
 	}
 
+	snap.ObjectStores = compileObjectStores(&e, doc)
+	snap.Preprocessors = compilePreprocessors(&e, doc, snap.ObjectStores)
 	for name, t := range doc.Targets {
 		if !namePattern.MatchString(name) {
 			e.add("target %q: invalid name", name)
@@ -438,7 +444,8 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("target %q: header %q must come from credentials", name, h)
 			}
 		}
-		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native}
+		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native,
+			Preprocess: compileTargetPreprocess(&e, "target "+name, t.Preprocess, snap.Preprocessors)}
 	}
 
 	for name, text := range doc.Prompts {
@@ -1142,11 +1149,25 @@ func validCredentialRef(ref string) bool {
 func (s *Snapshot) SecretIDs() []string {
 	seen := map[string]bool{}
 	var ids []string
+	add := func(ref string) {
+		if id, ok := strings.CutPrefix(ref, "secret://"); ok && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
 	for _, p := range s.Providers {
 		for _, c := range p.Spec.Credentials {
-			if id, ok := strings.CutPrefix(c.Ref, "secret://"); ok && !seen[id] {
-				seen[id] = true
-				ids = append(ids, id)
+			add(c.Ref)
+		}
+	}
+	for _, os := range s.ObjectStores {
+		add(os.Spec.AccessKey.Ref)
+		add(os.Spec.SecretKey.Ref)
+	}
+	for _, p := range s.Preprocessors {
+		for _, b := range p.Spec.Backends {
+			if b.Credential != nil {
+				add(b.Credential.Ref)
 			}
 		}
 	}

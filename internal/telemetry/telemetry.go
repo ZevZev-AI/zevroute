@@ -104,6 +104,9 @@ type Metrics struct {
 	ShadowQueue     prometheus.Gauge
 	// ContextCache counts context cache decisions per target.
 	ContextCache *prometheus.CounterVec
+	// Preprocess counts preprocessing runs by backend and result.
+	Preprocess    *prometheus.CounterVec
+	PreprocessDur *prometheus.HistogramVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -140,10 +143,13 @@ func NewMetrics() *Metrics {
 		ShadowQueue: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_shadow_queue", Help: "inline shadow jobs waiting"}),
 		ContextCache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_context_cache_total",
 			Help: "hit, miss, pending, negative, marker, too_small, created, create_failed, invalidated, registry_error"}, []string{"target", "result"}),
+		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
+			Help: "preprocessing runs: ok, failed, or the overflow condition that ended them"}, []string{"pipeline", "backend", "result"}),
+		PreprocessDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_preprocess_duration_seconds", Buckets: durBuckets}, []string{"pipeline", "backend"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur)
 	return m
 }
 

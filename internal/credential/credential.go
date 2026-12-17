@@ -178,6 +178,10 @@ func (p *Pools) resolve(ref string, now time.Time) (string, error) {
 	return "", ErrNoCredential
 }
 
+// Resolve resolves one reference (env://, file://, secret://) outside a
+// provider's key pool, e.g. object store and preprocessor credentials.
+func (p *Pools) Resolve(ref string, now time.Time) (string, error) { return p.resolve(ref, now) }
+
 // ResolveRef resolves a single reference (used for caller tokens).
 func ResolveRef(ref string) (string, error) {
 	return NewPools().resolve(ref, time.Now())

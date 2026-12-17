@@ -21,6 +21,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
+	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/shadow"
 	"github.com/ZevZev-AI/zevroute/internal/state"
@@ -241,6 +242,13 @@ func newHarness(t *testing.T) *harness {
 // several gateways can front the same upstreams.
 func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store) *harness {
 	t.Helper()
+	return buildHarness(t, mock, ms, st, configTmpl)
+}
+
+// buildHarness builds a gateway from a configuration template; repl are
+// extra placeholder/value pairs besides {{MOCK}} and {{DEAD}}.
+func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store, tmpl string, repl ...string) *harness {
+	t.Helper()
 	t.Setenv("ZR_T_A1", "secret-key-one")
 	t.Setenv("ZR_T_A2", "secret-key-two")
 	t.Setenv("ZR_T_AN", "anthropic-key")
@@ -254,7 +262,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 	deadURL := "http://" + dead.Addr().String()
 	dead.Close()
 
-	doc := strings.NewReplacer("{{MOCK}}", ms.URL, "{{DEAD}}", deadURL).Replace(configTmpl)
+	doc := strings.NewReplacer(append([]string{"{{MOCK}}", ms.URL, "{{DEAD}}", deadURL}, repl...)...).Replace(tmpl)
 	snap, err := config.Load([]byte(doc), "r-test", 1, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -266,6 +274,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
 	exec.Cache = &ctxcache.Manager{KV: st.(state.KV), Client: exec.Client, Metrics: exec.Metrics}
+	exec.Preprocess = &preprocess.Registry{Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) }, Metrics: exec.Metrics}
 	ring := telemetry.NewRing(100)
 	shadowRing := telemetry.NewRing(100)
 	runner := &shadow.Runner{Client: exec.Client, Keys: keys, State: st, Snapshot: func() *config.Snapshot { return snap },

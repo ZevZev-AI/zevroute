@@ -1,0 +1,360 @@
+// Package preprocess runs request preprocessors before an attempt is sent
+// (design §8.3). The built-in media preprocessor downloads, re-hosts, signs
+// or inlines the media a request references, on a local or a remote backend.
+//
+// Preprocessing happens before anything is submitted upstream: a failure
+// skips the target (preprocess_failed), or sends the original references
+// when the target says on_failure: original_refs. Results are reused within
+// one request by (pipeline, output), so a fallback to another target with
+// the same output does not fetch the media again.
+package preprocess
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/objectstore"
+	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+)
+
+// Resolver resolves credential references (env://, file://, secret://).
+type Resolver func(ref string) (string, error)
+
+// Registry keeps pipeline runtimes (concurrency slots, clients) across
+// releases; a pipeline is rebuilt only when its spec changes.
+type Registry struct {
+	Resolve Resolver
+	Metrics *telemetry.Metrics
+	// NewStore builds object stores (tests replace it).
+	NewStore func(*config.CObjectStore, objectstore.Resolver) objectstore.Store
+
+	mu    sync.Mutex
+	pipes map[string]*pipeline
+}
+
+type pipeline struct {
+	spec     *config.CPreprocessor
+	backends []*backend
+	byName   map[string]*backend
+	store    objectstore.Store
+	fetch    *fetcher
+	resolver Resolver
+}
+
+type backend struct {
+	spec  config.PreBackend
+	slots chan struct{} // nil: unlimited
+	http  *http.Client
+}
+
+func (r *Registry) pipeline(p *config.CPreprocessor) *pipeline {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pipes == nil {
+		r.pipes = map[string]*pipeline{}
+	}
+	key := p.Name + "@" + p.Fingerprint
+	if pl, ok := r.pipes[key]; ok {
+		return pl
+	}
+	pl := &pipeline{spec: p, byName: map[string]*backend{}, fetch: newFetcher(p.Spec.Limits.AllowedHosts, p.Spec.Limits.AllowPrivate), resolver: r.Resolve}
+	for _, b := range p.Spec.Backends {
+		be := &backend{spec: b, http: &http.Client{Timeout: 5 * time.Minute}}
+		if b.MaxConcurrency > 0 {
+			be.slots = make(chan struct{}, b.MaxConcurrency)
+		}
+		pl.backends = append(pl.backends, be)
+		pl.byName[b.Name] = be
+	}
+	if p.Store != nil {
+		newStore := r.NewStore
+		if newStore == nil {
+			newStore = func(c *config.CObjectStore, res objectstore.Resolver) objectstore.Store {
+				return objectstore.NewS3(c, res)
+			}
+		}
+		pl.store = newStore(p.Store, objectstore.Resolver(r.Resolve))
+	}
+	// Drop runtimes of older versions of this pipeline.
+	for k, old := range r.pipes {
+		if old.spec.Name == p.Name {
+			delete(r.pipes, k)
+		}
+	}
+	r.pipes[key] = pl
+	return pl
+}
+
+// Cache holds one request's results by (pipeline, output).
+type Cache map[string]result
+
+type result struct {
+	req *request.Request
+	err error
+}
+
+// Run prepares req for target t. It returns req itself when there is nothing
+// to do.
+func (r *Registry) Run(ctx context.Context, t *config.CTarget, req *request.Request, cache Cache) (*request.Request, error) {
+	tp := t.Preprocess
+	assets, err := findAssets(req)
+	if err != nil || len(assets) == 0 {
+		return req, err
+	}
+	key := tp.Pipeline.Name + "|" + tp.Output
+	if res, ok := cache[key]; ok {
+		return res.req, res.err
+	}
+	pl := r.pipeline(tp.Pipeline)
+	start := time.Now()
+	be := pl.pick(req.Features)
+	urls, used, err := pl.runOn(ctx, be, assets, tp.Output, true)
+	r.observe(tp.Pipeline.Name, used, err, start)
+	var out *request.Request
+	if err == nil {
+		out, err = rewrite(req, assets, urls)
+	}
+	cache[key] = result{out, err}
+	return out, err
+}
+
+func (r *Registry) observe(pipe, be string, err error, start time.Time) {
+	if r.Metrics == nil {
+		return
+	}
+	res := "ok"
+	if err != nil {
+		res = "failed"
+		var ov *overflowErr
+		if errors.As(err, &ov) {
+			res = ov.cond
+		}
+	}
+	r.Metrics.Preprocess.WithLabelValues(pipe, be, res).Inc()
+	r.Metrics.PreprocessDur.WithLabelValues(pipe, be).Observe(time.Since(start).Seconds())
+}
+
+// pick chooses a backend by weight, stably per request.
+func (pl *pipeline) pick(f request.Features) *backend {
+	total := 0
+	for _, w := range pl.spec.Weights {
+		total += w
+	}
+	n := planner.Bucket(config.Hash{Mode: "zr_v1"}, "", "preprocess:"+pl.spec.Name, f, f.RequestID, total)
+	for i, b := range pl.backends {
+		if n < pl.spec.Weights[i] {
+			return b
+		}
+		n -= pl.spec.Weights[i]
+	}
+	return pl.backends[0]
+}
+
+// overflowErr is a backend refusing work for a reason overflow rules name.
+type overflowErr struct {
+	cond string
+	err  error
+}
+
+func (e *overflowErr) Error() string { return e.cond + ": " + e.err.Error() }
+func (e *overflowErr) Unwrap() error { return e.err }
+
+// runOn runs on be and, once, on the overflow target when be refuses.
+func (pl *pipeline) runOn(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool) ([]string, string, error) {
+	urls, err := pl.runBackend(ctx, be, assets, output, mayOverflow)
+	var ov *overflowErr
+	if err != nil && mayOverflow && errors.As(err, &ov) {
+		for _, o := range pl.spec.Spec.Overflow {
+			if o.From != be.spec.Name {
+				continue
+			}
+			for _, c := range o.When {
+				if c == ov.cond {
+					return pl.runOn(ctx, pl.byName[o.To], assets, output, false)
+				}
+			}
+		}
+	}
+	return urls, be.spec.Name, err
+}
+
+func (pl *pipeline) runBackend(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool) ([]string, error) {
+	if be.slots != nil {
+		select {
+		case be.slots <- struct{}{}:
+		default:
+			if mayOverflow && pl.overflows(be.spec.Name, "admission_full") {
+				return nil, &overflowErr{"admission_full", errors.New("backend at max_concurrency")}
+			}
+			// Wait for a slot, bounded by the attempt's deadline.
+			select {
+			case be.slots <- struct{}{}:
+			case <-ctx.Done():
+				return nil, fmt.Errorf("waiting for a %s slot: %w", be.spec.Name, ctx.Err())
+			}
+		}
+		defer func() { <-be.slots }()
+	}
+	if be.spec.Kind == "remote" {
+		return pl.remote(ctx, be, assets, output)
+	}
+	return pl.local(ctx, assets, output)
+}
+
+func (pl *pipeline) overflows(from, cond string) bool {
+	for _, o := range pl.spec.Spec.Overflow {
+		if o.From == from {
+			for _, c := range o.When {
+				if c == cond {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// local prepares every asset in process, a few at a time.
+func (pl *pipeline) local(ctx context.Context, assets []asset, output string) ([]string, error) {
+	urls := make([]string, len(assets))
+	errs := make([]error, len(assets))
+	sizes := make([]int64, len(assets))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, a := range assets {
+		if output == config.OutputInline && isData(a.url) {
+			urls[i] = a.url // already inline
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			data, mt, err := pl.fetch.load(ctx, a.url, pl.spec.MaxAsset)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			sizes[i] = int64(len(data))
+			urls[i], errs[i] = pl.publish(ctx, data, mt, output)
+		}()
+	}
+	wg.Wait()
+	var total int64
+	for i := range assets {
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		total += sizes[i]
+	}
+	if total > pl.spec.MaxBatch {
+		return nil, fmt.Errorf("%w: batch of %d bytes", errTooLarge, total)
+	}
+	return urls, nil
+}
+
+func (pl *pipeline) publish(ctx context.Context, data []byte, mt, output string) (string, error) {
+	if output == config.OutputInline {
+		return "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+	}
+	sum := sha256.Sum256(data)
+	ext := ""
+	if exts, _ := mime.ExtensionsByType(mt); len(exts) > 0 {
+		ext = exts[0]
+	}
+	// Content-addressed: the same media is stored once.
+	key := "media/" + hex.EncodeToString(sum[:20]) + ext
+	if err := pl.store.Put(ctx, key, mt, data); err != nil {
+		return "", err
+	}
+	if output == config.OutputObjectURI {
+		return pl.store.URI(key), nil
+	}
+	return pl.store.SignedURL(key, pl.spec.SignedTTL)
+}
+
+// remoteRequest is the remote backend protocol (POST to the backend url).
+type remoteRequest struct {
+	Output   string        `json:"output"`
+	TTLMS    int64         `json:"ttl_ms"`
+	MaxBytes int64         `json:"max_asset_bytes"`
+	Assets   []remoteAsset `json:"assets"`
+}
+
+type remoteAsset struct {
+	URL string `json:"url"`
+}
+
+func (pl *pipeline) remote(ctx context.Context, be *backend, assets []asset, output string) ([]string, error) {
+	in := remoteRequest{Output: output, TTLMS: pl.spec.SignedTTL.Milliseconds(), MaxBytes: pl.spec.MaxAsset}
+	for _, a := range assets {
+		in.Assets = append(in.Assets, remoteAsset{URL: a.url})
+	}
+	body, _ := json.Marshal(in)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, be.spec.URL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if be.spec.Credential != nil {
+		tok, err := pl.resolve(be.spec.Credential.Ref)
+		if err != nil {
+			return nil, fmt.Errorf("remote backend %s credential: %w", be.spec.Name, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := be.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		return nil, &overflowErr{"unavailable", err}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return nil, &overflowErr{"http_429", fmt.Errorf("remote backend %s: HTTP 429", be.spec.Name)}
+	case resp.StatusCode >= 500:
+		return nil, &overflowErr{"unavailable", fmt.Errorf("remote backend %s: HTTP %d", be.spec.Name, resp.StatusCode)}
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("remote backend %s: HTTP %d: %.200s", be.spec.Name, resp.StatusCode, raw)
+	}
+	var out struct {
+		Assets []remoteAsset `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || len(out.Assets) != len(assets) {
+		return nil, fmt.Errorf("remote backend %s: malformed response", be.spec.Name)
+	}
+	urls := make([]string, len(assets))
+	for i, a := range out.Assets {
+		if a.URL == "" {
+			return nil, fmt.Errorf("remote backend %s: asset %d has no url", be.spec.Name, i)
+		}
+		urls[i] = a.URL
+	}
+	return urls, nil
+}
+
+// resolve is set from the registry when the pipeline is built.
+func (pl *pipeline) resolve(ref string) (string, error) {
+	if pl.resolver == nil {
+		return "", errors.New("no credential resolver")
+	}
+	return pl.resolver(ref)
+}

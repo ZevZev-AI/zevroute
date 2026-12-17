@@ -231,7 +231,7 @@ scenes:
 
 - **排序与权重**：先按 provider 的 `priority` 分组，高优先级组先尝试；同组内按 `weight` 分流。
 - **canary 份额**：canary 渠道在每个优先级组内的份额被 `defaults.canary_max_percent`（默认 5%）封顶。
-- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。影子流量对比尚未实现。
+- **不接流量的状态**：`testing` / `shadow` / `disabled` 的渠道即使被显式列出也不接流量（planner 剔除原因为 `provider_<status>`）。`shadow` 状态的渠道可以作为影子目标，见下文“影子流量”。
 - **与其他规则一致**：资格、熔断、开关、故障域等规则对展开出来的候选同样生效。
 
 ## Console
@@ -306,6 +306,33 @@ scenes:
 - 上游表示缓存引用已失效时，删除注册表条目，并用完整提示对同一目标重发一次。这是唯一允许对同一目标重发的情况，而且不算兜底。
 
 **观测**：指标 `zevroute_context_cache_total{target, result}`。
+
+## 媒体预处理
+
+多模态请求里的 `image_url` / `video_url` / `audio_url` 可以在发给上游之前先处理：下载后内联成 base64，或转存到 S3 兼容存储，再换成签名 URL 或对象 URI。
+
+```yaml
+object_stores:
+  media: {kind: s3, endpoint: "https://s3.us-east-1.amazonaws.com", region: us-east-1, bucket: zr-media,
+          access_key: {ref: "secret://media-ak"}, secret_key: {ref: "secret://media-sk"}}
+preprocessors:
+  rehost:
+    kind: media
+    store: media
+    backends:
+      - {name: local, max_concurrency: 16}
+      - {name: farm, kind: remote, weight: 0, url: "https://prep.internal/v1/prepare"}
+    overflow: [{from: local, when: [admission_full], to: farm}]
+    limits: {max_asset_bytes: 50MiB, allowed_hosts: ["*.cdn.example.com"]}
+targets:
+  vision: {provider: p, model: m, preprocess: {pipeline: rehost, output: signed_https, timeout_ms: 5000}}
+```
+
+- 预处理在发出请求之前完成。失败时跳过该目标（`skipped:preprocess_failed`），然后兜底到下一个目标；配置 `on_failure: original_refs` 时，改为把原始引用直接发出。
+- 同一请求内，预处理结果按 (pipeline, output) 复用，兜底时不会重复下载。
+- 默认拒绝私网和回环地址（按连接时的实际 IP 判断）；重定向最多 3 跳，每跳都重新校验。
+- 远端后端的协议见 `docs/design.md` §8.3。HTTP 429 和不可用可以触发溢出，溢出只发生一次。
+- 指标：`zevroute_preprocess_total{pipeline, backend, result}` 和 `zevroute_preprocess_duration_seconds`。
 
 ## 影子流量
 
