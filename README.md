@@ -279,6 +279,34 @@ scenes:
 - 改写只作用于发给该 target 的那一次尝试；兜底到其他 target 时用的仍是调用方的原始提示词。
 - 非密钥请求头（例如服务档位）写在 provider 或 target 的 `headers` 上。密钥类请求头会被拒绝，只能来自凭据。
 
+## 上下文缓存
+
+长系统提示或长文档反复出现的场景，可以让支持缓存的目标复用已缓存的前缀：
+
+```yaml
+scenes:
+  doc-qa:
+    context_cache:
+      targets: [gemini-pro, claude-sonnet]
+      key: system_and_prefix    # 缓存系统提示 + 请求里 zr_cache_prefix 指定的前 N 条消息；默认 system 只缓存系统提示
+      ttl_ms: 3600000           # 显式缓存的有效期
+      refresh_before_ms: 300000 # 到期前这么久异步重建
+      min_tokens: 1024          # 太短不缓存（按 4 字符 ≈ 1 token 估算）
+```
+
+**两种缓存方式**：
+- **Gemini**（显式缓存）：首次遇到某个前缀时，由一个实例在后台创建 `cachedContents`，这次请求照常发送完整提示。
+  - 注册表放在 StateStore 里，配了 `--redis` 时整个集群共享。
+  - 之后的请求只发送剩余消息和缓存引用。
+- **Anthropic**（标记缓存）：在系统提示和前缀的最后一块打上 `cache_control`，由上游自行缓存，不需要注册表。
+
+**缓存永远不会导致请求失败**：
+- 注册表读写总共只有 250ms 的预算，出错时就发送完整提示。
+- 创建失败的前缀会被记住 24 小时，期间不再重试创建。
+- 上游表示缓存引用已失效时，删除注册表条目，并用完整提示对同一目标重发一次。这是唯一允许对同一目标重发的情况，而且不算兜底。
+
+**观测**：指标 `zevroute_context_cache_total{target, result}`。
+
 ## 影子流量
 
 把一部分请求复制给另一个 target 做对比，调用方无感知：

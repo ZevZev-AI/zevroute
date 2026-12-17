@@ -14,6 +14,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/budget"
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
@@ -32,6 +33,8 @@ type Executor struct {
 	Now      func() time.Time
 	// Switches returns the operational switches in force (nil: none).
 	Switches func() planner.Switches
+	// Cache is the context cache (nil: off).
+	Cache *ctxcache.Manager
 }
 
 // Input is one request to execute.
@@ -70,6 +73,9 @@ type run struct {
 	out       Output
 	scene     string
 	submitted bool
+	// cacheResends counts attempt records that were context cache misses
+	// resent to the same target (not fallbacks).
+	cacheResends int
 }
 
 func (r *run) layer(l int) {
@@ -350,8 +356,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	deadline := budget.AttemptDeadline(now, limit, st.AttemptTimeout)
 	actx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	attemptNo := len(r.out.Attempts) + 1
-	res := r.e.Client.Do(ctx, actx, dialect.Call{
+	call := dialect.Call{
 		Target:       t,
 		Key:          key,
 		Req:          r.in.Req,
@@ -361,9 +366,9 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		Commit: func(h http.Header) {
 			h.Set("X-ZR-Target", t.Name)
 			h.Set("X-ZR-Stage", stage)
-			h.Set("X-ZR-Attempts", strconv.Itoa(attemptNo))
+			h.Set("X-ZR-Attempts", strconv.Itoa(len(r.out.Attempts)+1))
 			fallback := "0"
-			if attemptNo > 1 {
+			if len(r.out.Attempts)-r.cacheResends > 0 {
 				fallback = "1"
 			}
 			h.Set("X-ZR-Fallback", fallback)
@@ -372,7 +377,23 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 				h.Set("X-ZR-Variant", v)
 			}
 		},
-	}, r.w)
+	}
+	var cacheHandle ctxcache.Handle
+	if r.e.Cache != nil {
+		call.Cache, cacheHandle = r.e.Cache.Use(ctx, r.in.Plan.Scene, call)
+	}
+	res := r.e.Client.Do(ctx, actx, call, r.w)
+	if res.Detail == dialect.DetailCacheMiss {
+		// The upstream rejected the cache reference without generating:
+		// the one case where the same target gets the request again
+		// (design §8.2), with the full prompt.
+		r.e.Cache.Invalidate(ctx, t.Name, cacheHandle)
+		r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: t.Name, Key: key.Alias,
+			Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: r.e.Now().Sub(now).Milliseconds()})
+		r.cacheResends++
+		call.Cache = nil
+		res = r.e.Client.Do(ctx, actx, call, r.w)
+	}
 	end := r.e.Now()
 	if outcome.SubmissionOf(res.Class) == outcome.NotSubmitted {
 		releaseQuota()

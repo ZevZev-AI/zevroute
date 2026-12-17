@@ -165,7 +165,35 @@ type Scene struct {
 	// ShadowGeneration changes when the comparison's meaning changes;
 	// queued shadow jobs of another generation are dropped.
 	ShadowGeneration int `json:"shadow_generation,omitempty"`
+	// ContextCache caches the static part of prompts upstream (design §8.2).
+	ContextCache *ContextCache `json:"context_cache,omitempty"`
 }
+
+// ContextCache lets targets that support it reuse a cached prompt prefix.
+// A failure anywhere falls back to sending the full prompt: the cache is
+// never the reason a request fails.
+type ContextCache struct {
+	// Targets that use the cache; others always get the full prompt.
+	Targets []string `json:"targets"`
+	// Key: system (default) caches the system prompt; system_and_prefix also
+	// caches the first N other messages, N from the request's
+	// zr_cache_prefix field.
+	Key string `json:"key,omitempty"`
+	// TTLMS is the lifetime of explicit caches (default 3600000).
+	TTLMS int `json:"ttl_ms,omitempty"`
+	// RefreshBeforeMS recreates an explicit cache this long before it
+	// expires (default 300000).
+	RefreshBeforeMS int `json:"refresh_before_ms,omitempty"`
+	// MinTokens skips prompts too short to be worth caching (estimated at
+	// four characters per token; default 1024).
+	MinTokens int `json:"min_tokens,omitempty"`
+}
+
+// Context cache keys.
+const (
+	CacheKeySystem          = "system"
+	CacheKeySystemAndPrefix = "system_and_prefix"
+)
 
 // ShadowRule sends a sample of a scene's requests to one more target.
 type ShadowRule struct {

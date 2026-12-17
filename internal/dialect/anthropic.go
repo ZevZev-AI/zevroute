@@ -42,6 +42,9 @@ func (anthropicFamily) build(call Call, stream bool) (string, []byte, http.Heade
 		}
 		msgs = append(msgs, anMessage{Role: role, Content: blocks})
 	}
+	marker := call.Cache != nil && call.Cache.Mode == CacheMarker
+	// markMsg/markBlock locate the last block of the cached prefix.
+	markMsg, markBlock, seen := -1, -1, 0
 	for i, m := range req.Messages {
 		switch m.Role {
 		case "system", "developer":
@@ -72,6 +75,13 @@ func (anthropicFamily) build(call Call, stream bool) (string, []byte, http.Heade
 		default:
 			return "", nil, nil, fmt.Errorf("messages[%d]: unsupported role %q", i, m.Role)
 		}
+		if m.Role != "system" && m.Role != "developer" {
+			seen++
+			if marker && seen == call.Cache.Prefix && len(msgs) > 0 {
+				markMsg = len(msgs) - 1
+				markBlock = len(msgs[markMsg].Content) - 1
+			}
+		}
 	}
 	if len(msgs) == 0 {
 		return "", nil, nil, fmt.Errorf("no user or assistant messages")
@@ -97,6 +107,12 @@ func (anthropicFamily) build(call Call, stream bool) (string, []byte, http.Heade
 	}
 	if len(system) > 0 {
 		body["system"] = strings.Join(system, "\n\n")
+		if marker {
+			body["system"] = []anBlock{{"type": "text", "text": strings.Join(system, "\n\n"), "cache_control": map[string]string{"type": "ephemeral"}}}
+		}
+	}
+	if marker && markMsg >= 0 && markBlock >= 0 {
+		msgs[markMsg].Content[markBlock]["cache_control"] = map[string]string{"type": "ephemeral"}
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))

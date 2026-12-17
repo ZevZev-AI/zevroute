@@ -102,6 +102,8 @@ type Metrics struct {
 	ShadowLenRatio  *prometheus.HistogramVec
 	ShadowJSON      *prometheus.CounterVec
 	ShadowQueue     prometheus.Gauge
+	// ContextCache counts context cache decisions per target.
+	ContextCache *prometheus.CounterVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -136,10 +138,12 @@ func NewMetrics() *Metrics {
 			Help: "shadow output length / primary output length when both succeeded", Buckets: []float64{0.25, 0.5, 0.75, 0.9, 1.1, 1.25, 1.5, 2, 4}}, []string{"scene", "rule", "target"}),
 		ShadowJSON:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_json_valid_total"}, []string{"scene", "rule", "target", "side", "valid"}),
 		ShadowQueue: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_shadow_queue", Help: "inline shadow jobs waiting"}),
+		ContextCache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_context_cache_total",
+			Help: "hit, miss, pending, negative, marker, too_small, created, create_failed, invalidated, registry_error"}, []string{"target", "result"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache)
 	return m
 }
 

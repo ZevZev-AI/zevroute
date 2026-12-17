@@ -18,6 +18,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/breaker"
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/server"
@@ -90,6 +91,11 @@ prompts:
   strict-json: "Answer with one JSON object and nothing else."
   terse: "Be terse."
 scenes:
+  cached:
+    budget_ms: 3000
+    context_cache: {targets: [gm, an], key: system_and_prefix, min_tokens: 20}
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: gm}, {target: an}]}
   shadowed:
     budget_ms: 3000
     shadow_generation: 2
@@ -259,6 +265,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 		Client: dialect.NewClient(), Breakers: breaker.NewRegistry(), Keys: keys,
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
+	exec.Cache = &ctxcache.Manager{KV: st.(state.KV), Client: exec.Client, Metrics: exec.Metrics}
 	ring := telemetry.NewRing(100)
 	shadowRing := telemetry.NewRing(100)
 	runner := &shadow.Runner{Client: exec.Client, Keys: keys, State: st, Snapshot: func() *config.Snapshot { return snap },

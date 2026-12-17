@@ -35,6 +35,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/breaker"
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/ctxcache"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/instance"
@@ -364,6 +365,11 @@ func serve(role string, args []string) error {
 	}
 	if switches != nil {
 		srv.Executor.Switches = func() planner.Switches { return switches.Current() }
+	}
+	if kvStore, ok := stateStore.(state.KV); ok {
+		// With --redis the registry is shared: one cache per prompt for the
+		// whole cluster rather than one per instance.
+		srv.Executor.Cache = &ctxcache.Manager{KV: kvStore, Client: srv.Executor.Client, Metrics: metrics, Log: log}
 	}
 	runner := &shadow.Runner{
 		Client: srv.Executor.Client, Keys: keys, State: stateStore, Snapshot: loader.Current, Switches: srv.Executor.Switches,

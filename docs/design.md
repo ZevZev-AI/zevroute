@@ -857,13 +857,15 @@ scenes:
 scenes:
   image-style:
     context_cache:
-      enabled: true
       targets: [flash@official]          # 只有支持的目标使用
-      key: system_and_static_prefix      # 缓存键：系统消息 + 标记为 static 的前缀消息的内容哈希
-      ttl: 1h
-      refresh_before: 5m
-      min_tokens: 4096                   # 太短不值得缓存
+      key: system_and_prefix             # 系统消息 + 请求体 zr_cache_prefix 指定的前 N 条非系统消息；默认 system
+      ttl_ms: 3600000
+      refresh_before_ms: 300000
+      min_tokens: 4096                   # 太短不值得缓存（按 4 字符 ≈ 1 token 估算）
 ```
+
+- 驱动按协议族区分：Gemini 是显式缓存（`cachedContents`），需要走注册表；Anthropic 是标记缓存（`cache_control`），无状态；OpenAI 兼容上游自动做前缀缓存，不需要处理。
+- 显式缓存要求工具定义也放进缓存，所以带 tools 的请求不使用显式缓存。
 
 - **注册表**存在 `StateStore`：`内容哈希 × 目标 → 缓存引用、过期时间、状态`。
 - **创建防惊群**：未命中时用条件写抢占 `pending_until` 租约，只有抢到的一个实例异步创建；其他请求本次直接发完整提示，不等待。

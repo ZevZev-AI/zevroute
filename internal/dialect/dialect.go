@@ -50,6 +50,8 @@ type Call struct {
 	Prompt *config.CPrompt
 	// Headers are set on the upstream request last (e.g. X-ZR-Shadow-Id).
 	Headers http.Header
+	// Cache, when set, uses the context cache for this attempt.
+	Cache *CacheUse
 }
 
 // Usage reports tokens when the upstream returns them.
@@ -181,6 +183,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		r, ok := applyRules(d, resp.StatusCode, resp.Header, snippet, stream, false)
 		if !ok {
 			r = fam.classify(resp.StatusCode, resp.Header, snippet)
+		}
+		if cacheMiss(call, resp.StatusCode, snippet) {
+			r = Result{Class: outcome.RequestInvalid, Status: resp.StatusCode, Detail: DetailCacheMiss}
 		}
 		r.TTFT, r.UpstreamID = ttft, upstreamID
 		return r

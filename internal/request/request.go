@@ -16,6 +16,11 @@ import (
 // and forwarded only to targets that declare support for each parameter.
 const NativeField = "zr_native"
 
+// CachePrefixField tells the context cache how many leading non-system
+// messages are static (scene context_cache key system_and_prefix). It is
+// removed from the body.
+const CachePrefixField = "zr_cache_prefix"
+
 // Features are extracted once per request.
 type Features struct {
 	Model      string
@@ -28,6 +33,8 @@ type Features struct {
 	JSON       bool
 	Tools      bool
 	Native     map[string]string
+	// CachePrefix is the request's zr_cache_prefix.
+	CachePrefix int
 }
 
 // ModalityList returns modalities sorted, for traces.
@@ -117,6 +124,12 @@ func Parse(data []byte) (*Request, error) {
 		var tools []json.RawMessage
 		if json.Unmarshal(raw, &tools) == nil && len(tools) > 0 {
 			f.Tools = true
+		}
+	}
+	if raw, ok := body[CachePrefixField]; ok {
+		delete(body, CachePrefixField)
+		if err := json.Unmarshal(raw, &f.CachePrefix); err != nil || f.CachePrefix < 0 {
+			return nil, invalid("%s must be a non-negative integer", CachePrefixField)
 		}
 	}
 	if raw, ok := body[NativeField]; ok {

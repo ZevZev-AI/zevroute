@@ -52,6 +52,10 @@ type Server struct {
 	bodies    map[string][]byte
 	headers   map[string]http.Header
 	urls      map[string]string
+	// caches are Gemini cachedContents by name.
+	caches     map[string]json.RawMessage
+	cacheSeq   int
+	cacheFails bool
 }
 
 type protocol int
@@ -64,7 +68,7 @@ const (
 
 // New creates a mock with no behaviors (every model answers 200 "ok").
 func New() *Server {
-	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}, urls: map[string]string{}}
+	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}, urls: map[string]string{}, caches: map[string]json.RawMessage{}}
 }
 
 // Set programs the behavior for model.
@@ -136,6 +140,29 @@ func (s *Server) Handler() http.Handler {
 		r.Header.Set("X-Mock-Stream", strconv.FormatBool(method == "streamGenerateContent"))
 		s.serve(w, r, gemini, model)
 	})
+	// Gemini explicit context caches.
+	mux.HandleFunc("POST /v1beta/cachedContents", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Model string `json:"model"`
+			TTL   string `json:"ttl"`
+		}
+		if json.Unmarshal(raw, &body) != nil || body.Model == "" {
+			http.Error(w, `{"error":{"message":"model is required"}}`, http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.cacheFails {
+			http.Error(w, `{"error":{"message":"cache too small"}}`, http.StatusBadRequest)
+			return
+		}
+		s.cacheSeq++
+		name := fmt.Sprintf("cachedContents/c%d", s.cacheSeq)
+		s.caches[name] = raw
+		ttl, _ := time.ParseDuration(body.TTL)
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "model": body.Model, "expireTime": time.Now().Add(ttl).UTC()})
+	})
 	mux.HandleFunc("PUT /_mock/behaviors/{model}", func(w http.ResponseWriter, r *http.Request) {
 		var b Behavior
 		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
@@ -186,6 +213,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	case gemini:
 		body.Model = pathModel
 		body.Stream = r.Header.Get("X-Mock-Stream") == "true"
+		var cc struct {
+			CachedContent string `json:"cachedContent"`
+		}
+		_ = json.Unmarshal(raw, &cc)
+		if cc.CachedContent != "" {
+			s.mu.Lock()
+			_, ok := s.caches[cc.CachedContent]
+			s.mu.Unlock()
+			if !ok {
+				s.mu.Lock()
+				s.calls[body.Model]++
+				s.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"CachedContent not found (or permission denied)","status":"NOT_FOUND"}}`)
+				return
+			}
+		}
 	}
 	s.mu.Lock()
 	b := s.behaviors[body.Model]
@@ -349,4 +394,29 @@ func tokenOf(r *http.Request) string {
 		}
 	}
 	return r.URL.Query().Get("key")
+}
+
+// Caches returns the Gemini cache objects created so far, by name.
+func (s *Server) Caches() map[string]json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]json.RawMessage, len(s.caches))
+	for k, v := range s.caches {
+		out[k] = v
+	}
+	return out
+}
+
+// DropCaches forgets every cache, as an upstream expiring them would.
+func (s *Server) DropCaches() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.caches = map[string]json.RawMessage{}
+}
+
+// FailCacheCreation makes cache creation fail.
+func (s *Server) FailCacheCreation(fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cacheFails = fail
 }

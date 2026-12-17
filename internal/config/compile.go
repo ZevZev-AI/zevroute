@@ -100,6 +100,17 @@ type CScene struct {
 	// Shadow rules and their generation.
 	Shadow           []*CShadow
 	ShadowGeneration int
+	// Cache is the context cache policy (nil: none).
+	Cache *CContextCache
+}
+
+// CContextCache is a compiled context cache policy.
+type CContextCache struct {
+	Targets       map[string]bool
+	Prefix        bool // system_and_prefix
+	TTL           time.Duration
+	RefreshBefore time.Duration
+	MinTokens     int
 }
 
 // CShadow is a compiled shadow rule.
@@ -662,6 +673,43 @@ func Compile(doc *Document) (*Snapshot, error) {
 			}
 			cr.Hash = resolveHash(&e, sw, r.Hash, Hash{Mode: "zr_v1"})
 			cs.Shadow = append(cs.Shadow, cr)
+		}
+		if cc := s.ContextCache; cc != nil {
+			cw := where + " context_cache"
+			c := &CContextCache{Targets: map[string]bool{}, TTL: ms(cc.TTLMS), RefreshBefore: ms(cc.RefreshBeforeMS), MinTokens: cc.MinTokens}
+			if len(cc.Targets) == 0 {
+				e.add("%s: targets is required", cw)
+			}
+			for _, t := range cc.Targets {
+				if snap.Targets[t] == nil {
+					e.add("%s: unknown target %q", cw, t)
+				}
+				c.Targets[t] = true
+			}
+			switch cc.Key {
+			case "", CacheKeySystem:
+			case CacheKeySystemAndPrefix:
+				c.Prefix = true
+			default:
+				e.add("%s: key must be system or system_and_prefix", cw)
+			}
+			if cc.TTLMS == 0 {
+				c.TTL = time.Hour
+			} else if cc.TTLMS < 60000 || cc.TTLMS > 7*24*3600000 {
+				e.add("%s: ttl_ms must be within [60000, 604800000]", cw)
+			}
+			if cc.RefreshBeforeMS == 0 {
+				c.RefreshBefore = 5 * time.Minute
+			}
+			if c.RefreshBefore < 0 || c.RefreshBefore >= c.TTL {
+				e.add("%s: refresh_before_ms must be below ttl_ms", cw)
+			}
+			if cc.MinTokens == 0 {
+				c.MinTokens = 1024
+			} else if cc.MinTokens < 0 {
+				e.add("%s: min_tokens must be >= 0", cw)
+			}
+			cs.Cache = c
 		}
 		snap.Scenes[name] = cs
 	}
