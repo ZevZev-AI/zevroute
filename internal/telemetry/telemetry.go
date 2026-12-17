@@ -210,7 +210,9 @@ type Filter struct {
 	OnlyFallback bool
 	// OnlyFailed keeps requests whose result is not ok.
 	OnlyFailed bool
-	Limit      int
+	// OnlyDegraded keeps requests that failed or fell back.
+	OnlyDegraded bool
+	Limit        int
 }
 
 // Query returns newest-first traces matching f.
@@ -259,6 +261,9 @@ func match(t Trace, f Filter) bool {
 		return false
 	}
 	if f.OnlyFailed && t.Result == "ok" {
+		return false
+	}
+	if f.OnlyDegraded && t.Result == "ok" && t.FallbackLayer == "none" {
 		return false
 	}
 	return true

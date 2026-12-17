@@ -283,7 +283,12 @@ func (s *Server) dashOverview(r *http.Request) (any, error) {
 		all.P50MS = q.value(`histogram_quantile(0.5, sum by (le) (increase(zevroute_request_duration_seconds_bucket[%s]))) * 1000`, rng)
 		all.P95MS = q.value(`histogram_quantile(0.95, sum by (le) (increase(zevroute_request_duration_seconds_bucket[%s]))) * 1000`, rng)
 		out.Stats = all
+		p95 := map[string]float64{}
+		for _, x := range q.instant(`histogram_quantile(0.95, sum by (scene, le) (increase(zevroute_request_duration_seconds_bucket[%s]))) * 1000`, rng) {
+			p95[x.Labels["scene"]] = nan0(x.Value)
+		}
 		for name, st := range statsBy(reqs, "scene", w) {
+			st.P95MS = p95[name]
 			out.Scenes = append(out.Scenes, namedStats{name, *st})
 		}
 		// Most failing first, then busiest.
@@ -567,7 +572,7 @@ func (s *Server) dashScene(r *http.Request) (any, error) {
 	for _, sch := range sc.Schedules {
 		out.Schedules = append(out.Schedules, sch.Name)
 	}
-	failures, ferrs, err := s.fleetTraces(ctx, url.Values{"scene": {name}, "failed": {"1"}}, 20)
+	failures, ferrs, err := s.fleetTraces(ctx, url.Values{"scene": {name}, "degraded": {"1"}}, 20)
 	if err != nil {
 		return nil, err
 	}
@@ -942,7 +947,7 @@ func (s *Server) dashTraces(r *http.Request) (any, error) {
 			in.Set(k, v)
 		}
 	}
-	for _, k := range []string{"failed", "fallback", "shadow"} {
+	for _, k := range []string{"failed", "fallback", "degraded", "shadow"} {
 		if q.Get(k) == "1" {
 			in.Set(k, "1")
 		}

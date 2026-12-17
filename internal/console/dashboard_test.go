@@ -110,6 +110,9 @@ func fakeGateway(t *testing.T, st instanceState, traces []telemetry.Trace) strin
 				if r.URL.Query().Get("failed") == "1" && tr.Result == "ok" {
 					continue
 				}
+				if r.URL.Query().Get("degraded") == "1" && tr.Result == "ok" && tr.FallbackLayer == "none" {
+					continue
+				}
 				out = append(out, tr)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"traces": out})
@@ -140,7 +143,7 @@ func dashSetup(t *testing.T, prom *fakeProm) (client, *kv.Mem) {
 	g1 := fakeGateway(t, instanceState{Inflight: 3, Release: "r-dash",
 		Breakers: map[string]breaker.Status{"a": {State: breaker.Closed, Factor: 1}, "b": {State: breaker.Ramping, Factor: 0.25}},
 		Keys:     []credential.Cooling{{Provider: "pa", Key: "k1", Until: now.Add(time.Minute)}}},
-		[]telemetry.Trace{{RequestID: "r1", Scene: "chat", Result: "ok", Time: now.Add(-3 * time.Second)},
+		[]telemetry.Trace{{RequestID: "r1", Scene: "chat", Result: "ok", FallbackLayer: "none", Time: now.Add(-3 * time.Second)},
 			{RequestID: "r2", Scene: "chat", Result: "unavailable", Time: now.Add(-2 * time.Second)}})
 	g2 := fakeGateway(t, instanceState{Inflight: 1, Release: "r-dash",
 		Breakers: map[string]breaker.Status{"a": {State: breaker.Open, Factor: 0}}},
@@ -236,7 +239,7 @@ func TestDashboardScene(t *testing.T) {
 	if a.Target != "a" || a.Health == nil || a.Health.State != breaker.Open || len(a.Health.Instances) != 2 {
 		t.Fatalf("health of a: %+v", a.Health)
 	}
-	// Failures from both instances, newest first, ok requests left out.
+	// Degraded requests from both instances, newest first, clean ones left out.
 	if len(d.Failures) != 2 || d.Failures[0].RequestID != "r3" || d.Failures[0].Instance != "gw-2" || d.Failures[1].RequestID != "r2" {
 		t.Fatalf("failures %+v", d.Failures)
 	}

@@ -1,6 +1,7 @@
 // Package console is the operator Console: a JSON API over the same
 // release, switch, secret and probe operations zrctl uses, plus an embedded
-// single-page UI (Channels, Switches, Releases). It can seal new keys but
+// single-page UI (Dashboard, Channels, Switches, Releases; source in
+// web/console, built into web/ with npm run build). It can seal new keys but
 // never read existing ones: it only holds the public key.
 package console
 

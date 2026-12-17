@@ -85,7 +85,8 @@ func (s *Server) Calls(model string) int {
 	return s.calls[model]
 }
 
-// Auths returns the bearer tokens model received, in order.
+// Auths returns the bearer tokens model received, in order (the most recent
+// 512 to 1024 once a model has had more).
 func (s *Server) Auths(model string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -214,9 +215,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		body.Model = pathModel
 		body.Stream = r.Header.Get("X-Mock-Stream") == "true"
 		var cc struct {
-			CachedContent string `json:"cachedContent"`
+			CachedContent    string `json:"cachedContent"`
+			GenerationConfig struct {
+				ResponseMimeType string `json:"responseMimeType"`
+			} `json:"generationConfig"`
 		}
 		_ = json.Unmarshal(raw, &cc)
+		if cc.GenerationConfig.ResponseMimeType == "application/json" {
+			body.ResponseFormat = &struct {
+				Type string `json:"type"`
+			}{"json_object"}
+		}
 		if cc.CachedContent != "" {
 			s.mu.Lock()
 			_, ok := s.caches[cc.CachedContent]
@@ -236,6 +245,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	b := s.behaviors[body.Model]
 	s.calls[body.Model]++
 	n := s.calls[body.Model]
+	// Keep the most recent tokens only: the compose demo runs the mock under steady load.
+	if a := s.auths[body.Model]; len(a) >= 1024 {
+		s.auths[body.Model] = append(a[:0:0], a[len(a)-512:]...)
+	}
 	s.auths[body.Model] = append(s.auths[body.Model], token)
 	s.bodies[body.Model] = raw
 	s.headers[body.Model] = r.Header.Clone()

@@ -8,11 +8,11 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M2（控制面与运维）**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M4（Dashboard）**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
-需要 Docker。启动 etcd + Redis + ZevRoute + Console + 可编程故障上游 + Prometheus：
+需要 Docker。启动 etcd + Redis + ZevRoute + Console + 可编程故障上游 + Prometheus + 演示流量（`zrload`，每秒 5 个请求）：
 
 ```sh
 cd deploy/compose
@@ -52,13 +52,26 @@ docker compose run --rm publish --release r-demo-2 --note "my change"
 
 Console 在 <http://localhost:9300>，用 `console-admin-change-me-0001`（admin）或 `console-ops-change-me-0001`（operator）登录。compose 已初始化托管密钥库，可以直接在“渠道”页新建渠道（Base URL 填 `http://mockupstream:8000/v1`），然后探测、灰度、启用。
 
+在 Dashboard 上演练一次止损（演示流量一直在跑，看板选“15 分钟”）：
+
+```sh
+# 中转渠道变慢但仍然成功：熔断器不会动，P95 从几十毫秒涨到 1s 以上
+curl -s -X PUT localhost:8000/_mock/behaviors/flash-relay -d '{"delay_ms":1200}'
+```
+
+1. 打开“场景 → comment-moderation”：耗时分布移到 1–4s 档，P95 / 预算升高，兜底漏斗里 `discount` 仍在服务。
+2. 在兜底链 `discount` 卡片上点 `flash@relay` 旁的“摘除”，填原因后生效（开关带 TTL，到期自动恢复）。
+3. 一两分钟后：漏斗里 `discount` 全部转入 `official`，“发送前剔除”出现 `switch_disabled`，P95 回落；请求页的瀑布图里 `flash@relay` 显示为跳过。
+
+换成 `{"content":"not json"}`（输出不合规）或 `{"status":503}` 可以看到熔断器自动接管：漏斗转向下一 Stage，Target 页熔断状态变为“熔断”。
+
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
 | `zevroute serve` | 数据面。`--etcd` 为空时使用 `--config` 文件模式；`--mode plan-only\|mirror` 用于迁移对齐，见下文 |
 | `zevroute shadow-worker` | 执行 durable 影子任务，见下文 |
-| `zevroute console --etcd URL --users FILE` | 最小 Console（渠道 / 开关 / 发布），见下文 |
+| `zevroute console --etcd URL --users FILE [--prometheus URL]` | Console：Dashboard 与渠道 / 开关 / 发布，见下文 |
 | `zrctl validate --config FILE` | 严格校验配置（未知字段、悬空引用、预算不可行都会拒绝） |
 | `zrctl plan --config FILE --scene S [...]` | 计划模拟：展示该请求会按什么顺序尝试哪些目标、谁因何被剔除；`--at` 模拟时间（看时段权重），`--factor target=0.1` / `--open target` 模拟恢复中或熔断中的目标 |
 | `zrctl publish --config FILE --release ID [--wait 30s]` | 以 CAS 方式发布不可变 Release 并切换活动指针；`--wait` 等全部实例加载完成。以下情况拒绝发布：引用了不存在的 `secret://`；引用了未推送的插件；在线实例不支持该 `schema_version` |
@@ -287,7 +300,31 @@ users:
 YAML
 zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users users.yaml
 # 非本机访问请加 --tls-cert / --tls-key，或放在 TLS 反向代理后面
+# 加 --prometheus http://prometheus:9090 才有趋势图、漏斗和成本；不加时只显示实例实时状态与 trace
 ```
+
+Console 通过 etcd 里的实例注册找到各网关的 admin 地址（`serve --advertise-admin`），实时汇总熔断、进行中请求、冷却中的 Key 和请求 trace；历史数据来自 Prometheus。
+
+观测页：
+
+| 页面 | 内容 |
+|---|---|
+| 总览 | 请求数、成功率、兜底率（按层）、P50/P95、估算成本、进行中请求、熔断中的 Target、冷却中的 Key；QPS / 成功率 / 兜底层 / P95 趋势；问题场景与 Target；生效中的开关 |
+| 场景 | 场景列表（请求、成功率、兜底率、P95 / 预算）→ 详情：兜底链（叠加实时熔断状态和生效中的开关，可一键“摘除”）、**兜底漏斗**（每个 Stage 在此服务 / 转下一 Stage / 在此结束）、耗时分布与预算线、各 Stage 服务量、Target 结果构成、发送前剔除原因、Target × 实例熔断矩阵、最近失败或兜底的请求 |
+| Target | 渠道状态、熔断（取各实例最差）、尝试数、失败率、P50/P95、首字 P95、成本、剔除原因；失败率与结果趋势；各实例熔断详情；冷却中的 Key |
+| 请求 | 按请求 ID / 场景 / 结果 / 失败 / 兜底筛选各实例内存里的 trace；单个请求的尝试瀑布图（开始时间、耗时、首字、预算截止线） |
+| 影子流量 | 每条影子规则的样本数、成功率与 P95（影子 vs 主）、输出长度比、JSON 合法率、一致性分布；最近的影子请求 |
+| 计划模拟 | 输入场景与请求特征（模型、调用方、模态、JSON、流式、路由键、时间），按实时或“全部健康”的熔断状态（可假设某些 Target 熔断）算出每个 Stage 的候选顺序、剔除原因和预算预留，不发上游请求 |
+| 审计 | 发布、回滚、开关、渠道状态变更 |
+
+成本是估算：在 target 上配置单价（每百万 token），按 `zevroute_tokens_total` 计算，只用于看板，不是账单。
+
+```yaml
+targets:
+  flash@relay: {provider: discount-relay, model: flash-relay, pricing: {input_per_mtok: 0.05, output_per_mtok: 0.2, currency: USD}}   # currency 默认 USD
+```
+
+操作页：
 
 | 页面 | 内容 |
 |---|---|
@@ -466,7 +503,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式 | 上架时拉取上游模型列表；多模态与原生参数的探测项；Console 的流量与成本看板；方言里的服务账号鉴权与 `generic_json` 协议族；大媒体流式上传 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量 | 上架时拉取上游模型列表；多模态与原生参数的探测项；`serve --with-console` 单进程模式；方言里的服务账号鉴权与 `generic_json` 协议族；大媒体流式上传 |
 
 ## 许可
 

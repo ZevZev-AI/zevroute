@@ -8,6 +8,7 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/ZevZev-AI/zevroute/app/gateway.Version=${VERSION}" -o /out/zevroute ./cmd/zevroute \
  && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/zrctl ./cmd/zrctl \
  && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/mockupstream ./cmd/mockupstream \
+ && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/zrload ./cmd/zrload \
  && mkdir -p /state
 
 FROM gcr.io/distroless/static-debian12:nonroot
