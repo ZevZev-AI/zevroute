@@ -1,0 +1,23 @@
+ZevRoute {{ .Chart.AppVersion }} is installed as {{ include "zevroute.fullname" . }}.
+
+Gateway API (OpenAI compatible), inside the cluster:
+  http://{{ include "zevroute.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.gateway.service.port }}/v1/chat/completions
+  Header X-ZR-Scene picks the scene; callers authenticate with their bearer token.
+
+{{- if include "zevroute.clusterMode" . }}
+
+Releases live in etcd ({{ join "," .Values.etcd.endpoints }}{{ .Values.etcd.prefix }}). Publish one with:
+  zrctl publish --etcd {{ first .Values.etcd.endpoints }} --config config.yaml
+{{- else }}
+
+File mode: the gateways serve bootstrapConfig. Change it with helm upgrade.
+{{- end }}
+{{- if .Values.console.enabled }}
+
+Console:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zevroute.fullname" . }}-console {{ .Values.console.service.port }}
+  then open http://127.0.0.1:{{ .Values.console.service.port }}
+{{- end }}
+
+Metrics: port {{ .Values.admin.port }} of each gateway pod (service {{ include "zevroute.fullname" . }}-admin).
+The admin port has no authentication; keep it inside the cluster (networkPolicy.enabled).

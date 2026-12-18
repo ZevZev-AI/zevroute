@@ -128,8 +128,17 @@ func (s *Server) Handler() http.Handler {
 		s.serve(w, r, openai, r.PathValue("model"))
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
+	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) { s.embed(w, r, openai, "") })
+	// A non-OpenAI "JSON in, JSON out" API for the generic_json family:
+	// {"input": {"prompt", "system"}, "parameters": {...}} answers
+	// {"output": {"segments": [{"text"}], "stop": "END"}, "meter": {"in", "out"}}.
+	mux.HandleFunc("POST /generic/{model}", s.generic)
 	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
 		model, method, ok := strings.Cut(r.PathValue("call"), ":")
+		if ok && method == "batchEmbedContents" {
+			s.embed(w, r, gemini, model)
+			return
+		}
 		if !ok || (method != "generateContent" && method != "streamGenerateContent") {
 			http.NotFound(w, r)
 			return
@@ -339,6 +348,186 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	case gemini:
 		fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":%s}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"responseId":"gm_mock"}`, text)
 	}
+}
+
+func (s *Server) generic(w http.ResponseWriter, r *http.Request) {
+	model := r.PathValue("model")
+	raw, _ := io.ReadAll(r.Body)
+	var body struct {
+		Input struct {
+			Prompt string `json:"prompt"`
+			System string `json:"system"`
+		} `json:"input"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Input.Prompt == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"input.prompt is required"}}`)
+		return
+	}
+	s.mu.Lock()
+	b := s.behaviors[model]
+	s.calls[model]++
+	s.auths[model] = append(s.auths[model], tokenOf(r))
+	s.bodies[model] = raw
+	s.urls[model] = r.URL.RequestURI()
+	s.headers[model] = r.Header.Clone()
+	s.mu.Unlock()
+	if b.DelayMS > 0 {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Duration(b.DelayMS) * time.Millisecond):
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if b.Status != 0 && b.Status != http.StatusOK {
+		w.WriteHeader(b.Status)
+		fmt.Fprintf(w, `{"error":{"message":"mock status %d"}}`, b.Status)
+		return
+	}
+	if b.Body != "" {
+		_, _ = io.WriteString(w, b.Body)
+		return
+	}
+	content := b.Content
+	if content == "" {
+		content = "generic " + model + ": " + body.Input.Prompt
+	}
+	half := len(content) / 2
+	out, _ := json.Marshal(map[string]any{
+		"output": map[string]any{"segments": []map[string]string{{"text": content[:half]}, {"text": content[half:]}}, "stop": "END"},
+		"meter":  map[string]int{"in": 7, "out": 3},
+	})
+	_, _ = w.Write(out)
+}
+
+// embed answers embedding requests with deterministic vectors: input i of
+// model m gets [i+1, len(text), ...] padded to the requested dimensions
+// (default 4). Status, delay and body behaviors apply.
+func (s *Server) embed(w http.ResponseWriter, r *http.Request, proto protocol, pathModel string) {
+	raw, _ := io.ReadAll(r.Body)
+	var texts []string
+	dims := 4
+	model := pathModel
+	switch proto {
+	case openai:
+		var body struct {
+			Model      string          `json:"model"`
+			Input      json.RawMessage `json:"input"`
+			Dimensions int             `json:"dimensions"`
+		}
+		if json.Unmarshal(raw, &body) != nil {
+			http.Error(w, `{"error":{"message":"bad json"}}`, http.StatusBadRequest)
+			return
+		}
+		model = body.Model
+		var one string
+		if json.Unmarshal(body.Input, &one) == nil {
+			texts = []string{one}
+		} else if json.Unmarshal(body.Input, &texts) != nil {
+			var tokens [][]int
+			if json.Unmarshal(body.Input, &tokens) != nil {
+				tokens = [][]int{nil}
+			}
+			texts = make([]string, len(tokens))
+		}
+		if body.Dimensions > 0 {
+			dims = body.Dimensions
+		}
+	case gemini:
+		var body struct {
+			Requests []struct {
+				Model   string `json:"model"`
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+					} `json:"parts"`
+				} `json:"content"`
+				OutputDimensionality int `json:"outputDimensionality"`
+			} `json:"requests"`
+		}
+		if json.Unmarshal(raw, &body) != nil || len(body.Requests) == 0 {
+			http.Error(w, `{"error":{"code":400,"message":"requests is required"}}`, http.StatusBadRequest)
+			return
+		}
+		for _, q := range body.Requests {
+			if q.Model != "models/"+pathModel {
+				http.Error(w, `{"error":{"code":400,"message":"model mismatch"}}`, http.StatusBadRequest)
+				return
+			}
+			t := ""
+			if len(q.Content.Parts) > 0 {
+				t = q.Content.Parts[0].Text
+			}
+			texts = append(texts, t)
+			if q.OutputDimensionality > 0 {
+				dims = q.OutputDimensionality
+			}
+		}
+	}
+	s.mu.Lock()
+	b := s.behaviors[model]
+	s.calls[model]++
+	s.auths[model] = append(s.auths[model], tokenOf(r))
+	s.bodies[model] = raw
+	s.urls[model] = r.URL.RequestURI()
+	s.headers[model] = r.Header.Clone()
+	s.mu.Unlock()
+	if b.DelayMS > 0 {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Duration(b.DelayMS) * time.Millisecond):
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if len(b.Keys) > 0 && !slices.Contains(b.Keys, tokenOf(r)) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"invalid api key"}}`)
+		return
+	}
+	if b.Status != 0 && b.Status != http.StatusOK {
+		w.WriteHeader(b.Status)
+		fmt.Fprintf(w, `{"error":{"message":"mock status %d"}}`, b.Status)
+		return
+	}
+	if b.Body != "" {
+		_, _ = io.WriteString(w, b.Body)
+		return
+	}
+	vec := func(i int, t string) []float64 {
+		v := make([]float64, dims)
+		v[0] = float64(i + 1)
+		if dims > 1 {
+			v[1] = float64(len(t))
+		}
+		for k := 2; k < dims; k++ {
+			v[k] = 0.5
+		}
+		return v
+	}
+	if proto == gemini {
+		out := struct {
+			Embeddings []map[string][]float64 `json:"embeddings"`
+		}{}
+		for i, t := range texts {
+			out.Embeddings = append(out.Embeddings, map[string][]float64{"values": vec(i, t)})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	type item struct {
+		Object    string    `json:"object"`
+		Index     int       `json:"index"`
+		Embedding []float64 `json:"embedding"`
+	}
+	data := []item{}
+	for i, t := range texts {
+		data = append(data, item{"embedding", i, vec(i, t)})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "model": model, "data": data,
+		"usage": map[string]int{"prompt_tokens": 3 * len(texts), "total_tokens": 3 * len(texts)}})
 }
 
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, proto protocol, model, content string, b Behavior) {

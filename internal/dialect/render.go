@@ -89,31 +89,54 @@ func Render(call Call) (Rendered, error) {
 		famName = d.Family
 	}
 	fam := familyFor(famName)
+	if famName == config.FamilyGenericJSON {
+		fam = genericFamily{d: d}
+	}
 	vars := prov.Vars
 	model, err := upstreamModel(d, call.Target.Model, vars)
 	if err != nil {
 		return Rendered{}, err
 	}
 	call.Model = model
+	embed := isEmbed(call)
 	if call.Req, err = withPrompt(call.Req, call.Prompt); err != nil {
 		return Rendered{}, err
 	}
-	stream := call.Req.Features.Stream
-	path, body, fh, err := fam.build(call, stream)
+	stream := call.Req.Features.Stream && !embed
+	var path string
+	var body []byte
+	var fh http.Header
+	if embed {
+		em, ok := fam.(embedder)
+		if !ok {
+			return Rendered{}, fmt.Errorf("the %s family has no embeddings", famName)
+		}
+		path, body, err = em.buildEmbed(call)
+	} else {
+		path, body, fh, err = fam.build(call, stream)
+	}
 	if err != nil {
 		return Rendered{}, err
 	}
-	if d != nil && len(d.Ops) > 0 {
+	// Request mapping operations describe chat bodies; embeddings keep the
+	// family's shape.
+	mapIn := func() mapping.Input {
+		raw, flat := allowedNative(call)
+		f := call.Req.Features
+		return mapping.Input{Native: raw, Vars: mapping.RequestVars{
+			Model: model, LogicalModel: f.Model, Scene: f.Scene, Caller: f.Caller, Stream: stream, Native: flat, Vars: vars,
+		}}
+	}
+	if famName == config.FamilyGenericJSON {
+		if body, err = applyGeneric(call, d, mapIn()); err != nil {
+			return Rendered{}, err
+		}
+	} else if d != nil && len(d.Ops) > 0 && !embed {
 		obj, err := mapping.DecodeObject(body)
 		if err != nil {
 			return Rendered{}, err
 		}
-		raw, flat := allowedNative(call)
-		f := call.Req.Features
-		in := mapping.Input{Native: raw, Vars: mapping.RequestVars{
-			Model: model, LogicalModel: f.Model, Scene: f.Scene, Caller: f.Caller, Stream: stream, Native: flat, Vars: vars,
-		}}
-		if err := d.Ops.Apply(obj, in); err != nil {
+		if err := d.Ops.Apply(obj, mapIn()); err != nil {
 			return Rendered{}, fmt.Errorf("dialect %s: %w", d.Name, err)
 		}
 		if body, err = json.Marshal(obj); err != nil {
@@ -124,6 +147,9 @@ func Render(call Call) (Rendered, error) {
 		tmpl := d.Path
 		if stream && d.StreamPath != "" {
 			tmpl = d.StreamPath
+		}
+		if embed {
+			tmpl = d.EmbedPath
 		}
 		if tmpl != "" {
 			if path, err = mapping.Template(tmpl, withVar(vars, "model", escapeModel(model))); err != nil {

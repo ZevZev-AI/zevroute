@@ -180,7 +180,7 @@ func plan(args []string) error {
 		return fmt.Errorf("unknown scene %q", *scene)
 	}
 	f := request.Features{
-		Model: request.NormalizeModel(*model), Caller: *caller, Scene: *scene, RequestID: *reqID, RouteKey: *routeKey,
+		Op: sc.Operation, Model: request.NormalizeModel(*model), Caller: *caller, Scene: *scene, RequestID: *reqID, RouteKey: *routeKey,
 		Modalities: map[string]bool{}, Stream: *stream, JSON: *jsonOut, Native: map[string]string{},
 	}
 	for _, m := range strings.Split(*mods, ",") {

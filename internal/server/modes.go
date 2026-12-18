@@ -125,7 +125,7 @@ func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 		in.routeKey = dec.RouteKey
 	}
 	cw := &captureWriter{h: http.Header{}}
-	s.handleChat(r.Context(), cw, in)
+	s.handleChat(s.requestContext(r), cw, in)
 	if r.Context().Err() != nil && cw.status == 0 {
 		return // caller went away
 	}

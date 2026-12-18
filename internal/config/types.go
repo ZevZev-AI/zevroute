@@ -39,14 +39,44 @@ type Document struct {
 // Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
 // or inlines the media a request references.
 type Preprocessor struct {
+	// Kind is media (fetch and re-host media) or text (redact, trim).
 	Kind     string        `json:"kind"`
-	Backends []PreBackend  `json:"backends"`
+	Backends []PreBackend  `json:"backends,omitempty"`
 	Overflow []PreOverflow `json:"overflow,omitempty"`
 	// Store names the object store for signed_https and object_uri output.
 	Store string `json:"store,omitempty"`
 	// SignedTTLMS is the lifetime of signed URLs (default 3600000).
 	SignedTTLMS int         `json:"signed_ttl_ms,omitempty"`
 	Limits      MediaLimits `json:"limits,omitempty"`
+	// Redact and Trim configure a text preprocessor.
+	Redact *RedactSpec `json:"redact,omitempty"`
+	Trim   *TrimSpec   `json:"trim,omitempty"`
+}
+
+// RedactSpec masks sensitive text before it leaves for a target.
+type RedactSpec struct {
+	// Builtins: email, phone, cn_id, card, ipv4, secret_key.
+	Builtins []string        `json:"builtins,omitempty"`
+	Patterns []RedactPattern `json:"patterns,omitempty"`
+	// Replacement may use {name}; default "[{name}]".
+	Replacement string `json:"replacement,omitempty"`
+	// Roles whose messages are redacted (default: all of system, developer,
+	// user, assistant and tool).
+	Roles []string `json:"roles,omitempty"`
+}
+
+// RedactPattern is a named RE2 expression.
+type RedactPattern struct {
+	Name  string `json:"name"`
+	Regex string `json:"regex"`
+}
+
+// TrimSpec drops the oldest conversation turns to fit a size budget.
+type TrimSpec struct {
+	// MaxChars bounds the text of all messages (a token budget proxy).
+	MaxChars int `json:"max_chars"`
+	// KeepLast non-system messages are never dropped (default 1).
+	KeepLast int `json:"keep_last,omitempty"`
 }
 
 // PreBackend runs a pipeline: local (in process) or remote (an HTTP
@@ -100,9 +130,12 @@ type ObjectStore struct {
 
 // TargetPreprocess runs a pipeline for one target.
 type TargetPreprocess struct {
-	Pipeline string `json:"pipeline"`
-	// Output: inline_base64, signed_https or object_uri.
-	Output    string `json:"output"`
+	Pipeline string `json:"pipeline,omitempty"`
+	// Pipelines run in order (e.g. [redact-pii, media]); exclusive with
+	// Pipeline. At most one may be a media pipeline.
+	Pipelines []string `json:"pipelines,omitempty"`
+	// Output: inline_base64, signed_https or object_uri (media pipelines).
+	Output    string `json:"output,omitempty"`
 	TimeoutMS int    `json:"timeout_ms,omitempty"`
 	// OnFailure: skip_target (default) or original_refs (send the caller's
 	// references unchanged).
@@ -269,6 +302,9 @@ type Capabilities struct {
 	JSON       bool     `json:"json,omitempty"`
 	Tools      bool     `json:"tools,omitempty"`
 	NoStream   bool     `json:"no_stream,omitempty"`
+	// Embedding marks an embedding model: it serves only scenes whose
+	// contract operation is embeddings.
+	Embedding bool `json:"embedding,omitempty"`
 }
 
 // Scene is the routing key: one declarative business policy.
@@ -404,6 +440,9 @@ type Variant struct {
 type Contract struct {
 	Modalities []string `json:"modalities,omitempty"`
 	JSONOutput bool     `json:"json_output,omitempty"`
+	// Operation is what the scene serves: chat (default, /v1/chat/completions)
+	// or embeddings (/v1/embeddings).
+	Operation string `json:"operation,omitempty"`
 }
 
 // Rule selects a different chain or overrides fields for matching requests.
@@ -465,6 +504,12 @@ type Stage struct {
 	MaxAttemptsPerTarget int            `json:"max_attempts_per_target,omitempty"`
 	RetryOn              []string       `json:"retry_on,omitempty"`
 	EnterOn              []string       `json:"enter_on,omitempty"`
+	// HedgeAfterMS (pick: hedged) starts a second candidate when the first
+	// has not begun answering the caller after this long.
+	HedgeAfterMS int `json:"hedge_after_ms,omitempty"`
+	// HedgeMaxRatio caps hedged requests as a share of the stage's
+	// requests on each instance (default 0.1).
+	HedgeMaxRatio float64 `json:"hedge_max_ratio,omitempty"`
 }
 
 // StringList accepts a single string or a list of strings.
@@ -564,6 +609,8 @@ type Plugin struct {
 type DialectEndpoint struct {
 	Path       string `json:"path,omitempty"`
 	StreamPath string `json:"stream_path,omitempty"`
+	// EmbeddingsPath is where embedding requests go.
+	EmbeddingsPath string `json:"embeddings_path,omitempty"`
 }
 
 // DialectAuth places the credential: bearer, header, query, basic or none.
@@ -584,6 +631,13 @@ type DialectModel struct {
 type DialectResponse struct {
 	Usage           *UsagePaths `json:"usage,omitempty"`
 	RequestIDHeader string      `json:"request_id_header,omitempty"`
+	// Text locates the answer text (generic_json family; required there).
+	// A list of strings is joined.
+	Text string `json:"text,omitempty"`
+	// FinishReason locates the finish reason (generic_json family), mapped
+	// through FinishMap to OpenAI values (stop, length, content_filter).
+	FinishReason string            `json:"finish_reason,omitempty"`
+	FinishMap    map[string]string `json:"finish_map,omitempty"`
 }
 
 // UsagePaths locate token counts in a buffered upstream response.

@@ -1,3 +1,4 @@
 models:
   - {name: gemini-2.5-pro, match: ["gemini-2.5-pro*"], modalities: [text, image, audio, video, file], json: true, tools: true, context: 1048576}
   - {name: gemini-2.5-flash, match: ["gemini-2.5-flash*"], modalities: [text, image, audio, video, file], json: true, tools: true, context: 1048576}
+  - {name: gemini-embedding-001, match: ["gemini-embedding-001", "text-embedding-004"], modalities: [text], embedding: true, context: 2048}

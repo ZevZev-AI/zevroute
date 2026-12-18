@@ -26,6 +26,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
+	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
@@ -119,6 +120,11 @@ func (r *Runner) Run(ctx context.Context, job Job) telemetry.ShadowSummary {
 	req.Features.Caller, req.Features.Scene, req.Features.RequestID = job.Caller, job.Scene, job.RequestID
 	req.Features.Stream = false
 	req.Body["stream"] = json.RawMessage("false")
+	// Shadow calls skip media preparation (they send the caller's
+	// references) but never skip redaction or trimming.
+	if req, err = preprocess.ApplyTextSteps(t.Preprocess, req); err != nil {
+		return skip("preprocess_failed")
+	}
 
 	if max := t.Provider.Spec.Limits.MaxConcurrency; max > 0 {
 		rel, ok := r.State.AcquireConcurrency("provider:"+t.Provider.Name, max)

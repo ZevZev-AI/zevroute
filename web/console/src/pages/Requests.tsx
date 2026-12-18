@@ -58,7 +58,7 @@ function TraceDetail({ t }: { t: FT }) {
           {' · '}{t.modalities.join('+')}{t.stream ? ' · 流式' : ''}{t.mode ? ` · ${t.mode}` : ''}
         </p>
         <p className="sub">
-          总耗时 {t.total_ms < 1 ? '<1ms' : ms(t.total_ms)} / 预算 {ms(t.deadline_ms)} · 兜底 {t.fallback_layer === 'none' ? '无' : layerLabel[t.fallback_layer] || t.fallback_layer}
+          {t.operation === 'embeddings' && 'Embedding · '}总耗时 {t.total_ms < 1 ? '<1ms' : ms(t.total_ms)} / 预算 {ms(t.deadline_ms)} · 兜底 {t.fallback_layer === 'none' ? '无' : layerLabel[t.fallback_layer] || t.fallback_layer}
           {t.switches && t.switches.length > 0 && ` · 命中开关 ${t.switches.join(', ')}`}
         </p>
         <div className="legend">
@@ -69,7 +69,7 @@ function TraceDetail({ t }: { t: FT }) {
         </div>
         <div className="wf">
           {t.attempts.map((a, i) => (
-            <Row key={i} label={<><span className="hint">{a.stage}</span> <span className="mono">{a.target}</span>{a.key ? <span className="hint"> · {a.key}</span> : null}</>}>
+            <Row key={i} label={<><span className="hint">{a.stage}</span> <span className="mono">{a.target}</span>{a.key ? <span className="hint"> · {a.key}</span> : null}{a.hedge ? <span className="hint"> · 对冲</span> : null}</>}>
               <div className="lane">
                 <div
                   title={`${a.outcome}${a.reason ? ' · ' + a.reason : ''}${a.status ? ' · HTTP ' + a.status : ''} · 开始 ${a.start_ms}ms${a.ms ? ' · 耗时 ' + a.ms + 'ms' : ''}${a.ttft_ms ? ' · 首字 ' + a.ttft_ms + 'ms' : ''}`}
@@ -78,7 +78,7 @@ function TraceDetail({ t }: { t: FT }) {
                 {a.ttft_ms ? <div style={{ left: x(a.start_ms + a.ttft_ms), width: 2, background: 'var(--ink)' }} title={`首字 ${a.ttft_ms}ms`} /> : null}
                 <div className="deadline" style={{ left: x(t.deadline_ms) }} />
               </div>
-              <span className="hint">{a.outcome === 'skipped' ? `跳过：${a.reason}` : `${a.outcome}${a.status ? ' ' + a.status : ''} ${a.ms ? ms(a.ms) : '<1ms'}`}</span>
+              <span className="hint">{a.outcome === 'skipped' ? `跳过：${a.reason}` : a.reason === 'hedge_lost' ? `对冲落败，已取消 ${a.ms ? ms(a.ms) : '<1ms'}` : `${a.outcome}${a.status ? ' ' + a.status : ''} ${a.ms ? ms(a.ms) : '<1ms'}`}</span>
             </Row>
           ))}
         </div>

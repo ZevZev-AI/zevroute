@@ -17,12 +17,13 @@ export interface Switch {
 export interface Attempt {
   stage: string; target: string; key?: string; outcome: string; reason?: string; status?: number;
   start_ms: number; ms?: number; ttft_ms?: number; probe?: boolean; upstream_id?: string; abandoned_after_submit?: boolean;
+  hedge?: boolean;
 }
 export interface ShadowSummary { target?: string; ok: boolean; class: string; status?: number; ms: number; output_chars: number; json_valid?: boolean }
 export interface Trace {
   instance?: string; request_id: string; time: string; scene: string; rule?: string; variant?: string;
   schedules?: string[]; switches?: string[]; caller?: string; release: string; model?: string; modalities: string[];
-  stream: boolean; mode?: string; deadline_ms: number; result: string; fallback_layer: string; total_ms: number;
+  stream: boolean; operation?: string; mode?: string; deadline_ms: number; result: string; fallback_layer: string; total_ms: number;
   attempts: Attempt[];
   shadow?: { rule: string; id: string; generation: number; delivery: string; primary?: ShadowSummary; result: ShadowSummary; agreement?: string };
 }

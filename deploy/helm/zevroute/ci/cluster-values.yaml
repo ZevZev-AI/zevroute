@@ -1,0 +1,35 @@
+# Every component on, cluster mode (used by CI to lint and render the chart).
+etcd:
+  endpoints: ["http://etcd-0.etcd:2379", "http://etcd-1.etcd:2379"]
+  tlsSecret: etcd-client-tls
+callers:
+  - name: comment-service
+    tokenSecret: {name: zevroute-callers, key: comment-service}
+gateway:
+  redis:
+    urlSecret: {name: zevroute-redis, key: url}
+  secretsKeySecret: {name: zevroute-secrets-key, key: secrets.pem}
+  env:
+    - name: RELAY_KEY_1
+      valueFrom: {secretKeyRef: {name: provider-keys, key: relay-1}}
+  autoscaling: {enabled: true}
+otel:
+  endpoint: http://otel-collector.observability:4318
+  sample: 0.2
+  headers: x-api-key=env://OTEL_KEY
+console:
+  enabled: true
+  users:
+    - {name: admin, role: admin, tokenSecret: {name: zevroute-console, key: admin}}
+  prometheusURL: http://prometheus.monitoring:9090
+  ingress:
+    enabled: true
+    className: nginx
+    hosts: [{host: zevroute.example.com, paths: [{path: /}]}]
+shadowWorker:
+  enabled: true
+  sinkSecret: {name: zevroute-redis, key: url}
+serviceMonitor: {enabled: true}
+networkPolicy:
+  enabled: true
+  metricsNamespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}

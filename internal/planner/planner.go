@@ -258,6 +258,12 @@ func contains(list []string, s string) bool {
 
 // Eligible reports why a target cannot serve f ("" when eligible).
 func Eligible(t *config.CTarget, f request.Features) string {
+	if embed := f.Op == request.OpEmbeddings; embed != t.Spec.Capabilities.Embedding {
+		if embed {
+			return "ineligible:embeddings"
+		}
+		return "ineligible:chat"
+	}
 	for m := range f.Modalities {
 		if !t.Modalities[m] {
 			return "ineligible:" + m
@@ -267,10 +273,12 @@ func Eligible(t *config.CTarget, f request.Features) string {
 	if f.JSON && !caps.JSON {
 		return "ineligible:json"
 	}
-	if f.Tools && !caps.Tools {
+	// generic_json dialects neither carry tools nor stream.
+	generic := t.Provider.Dialect != nil && t.Provider.Dialect.Family == config.FamilyGenericJSON
+	if f.Tools && (!caps.Tools || generic) {
 		return "ineligible:tools"
 	}
-	if f.Stream && caps.NoStream {
+	if f.Stream && (caps.NoStream || generic) {
 		return "ineligible:stream"
 	}
 	for k, v := range f.Native {

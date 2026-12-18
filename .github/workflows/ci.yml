@@ -30,3 +30,16 @@ jobs:
       - run: npm run build
       - name: built UI is up to date
         run: git diff --exit-code -- ../../internal/console/web && test -z "$(git status --porcelain -- ../../internal/console/web)"
+  helm:
+    # helm is preinstalled on GitHub's Ubuntu runners.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: lint and render
+        run: |
+          for v in deploy/helm/zevroute/ci/*-values.yaml; do
+            helm lint --strict deploy/helm/zevroute -f "$v"
+            helm template zr deploy/helm/zevroute -f "$v" > /dev/null
+          done
+          # Without etcd or a bootstrap config the chart must refuse to render.
+          ! helm template zr deploy/helm/zevroute > /dev/null 2>&1

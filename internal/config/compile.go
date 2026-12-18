@@ -88,8 +88,10 @@ func (t *CTarget) AllowsNative(key, value string) bool {
 
 // CScene is a compiled scene.
 type CScene struct {
-	Name        string
-	Spec        Scene
+	Name string
+	Spec Scene
+	// Operation is chat or embeddings.
+	Operation   string
 	Replay      outcome.Replay
 	Priority    string
 	Budget      time.Duration
@@ -205,6 +207,9 @@ type CStage struct {
 	MaxAttemptsPerTarget int
 	RetryOn              map[outcome.Class]bool
 	EnterOn              map[outcome.Class]bool
+	// HedgeAfter and HedgeMaxRatio apply to pick: hedged.
+	HedgeAfter    time.Duration
+	HedgeMaxRatio float64
 }
 
 // CCandidate is a compiled candidate.
@@ -535,6 +540,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 			e.add("%s: chain or chain_ref is required", where)
 		}
 		checkBudget(&e, where, cs.Budget, cs.Chain)
+		checkHedge(&e, where, cs.Replay, cs.Chain)
 
 		seenRule := map[string]bool{}
 		for i, r := range s.Rules {
@@ -568,6 +574,14 @@ func Compile(doc *Document) (*Snapshot, error) {
 				}
 				validateExhausted(&e, rw, o.OnExhausted)
 			}
+			ruleReplay, ruleChain := cs.Replay, cs.Chain
+			if r.Override != nil && r.Override.Replay != "" {
+				ruleReplay = outcome.Replay(r.Override.Replay)
+			}
+			if cr.Chain != nil {
+				ruleChain = cr.Chain
+			}
+			checkHedge(&e, rw, ruleReplay, ruleChain)
 			if r.ChainRef == "" && r.Override == nil {
 				e.add("%s: needs chain_ref or override", rw)
 			}
@@ -592,6 +606,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("%s: unknown chain_ref %q", vw, v.ChainRef)
 			}
 			checkBudget(&e, vw, cs.Budget, c)
+			checkHedge(&e, vw, cs.Replay, c)
 			cs.Variants = append(cs.Variants, &CVariant{Name: v.Name, BasisPoints: points, Chain: c})
 		}
 		if bp > 10000 {
@@ -731,6 +746,7 @@ func Compile(doc *Document) (*Snapshot, error) {
 			}
 			cs.Cache = c
 		}
+		checkOperation(&e, where, cs)
 		snap.Scenes[name] = cs
 	}
 	if err := e.err(); err != nil {
@@ -753,8 +769,26 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 		if cs.Pick == "" {
 			cs.Pick = "weighted"
 		}
-		if cs.Pick != "weighted" && cs.Pick != "lane" && cs.Pick != "ordered" {
-			e.add("%s: pick must be weighted, lane or ordered", sw)
+		if cs.Pick != "weighted" && cs.Pick != "lane" && cs.Pick != "ordered" && cs.Pick != "hedged" {
+			e.add("%s: pick must be weighted, lane, ordered or hedged", sw)
+		}
+		if cs.Pick == "hedged" {
+			cs.HedgeAfter = ms(st.HedgeAfterMS)
+			cs.HedgeMaxRatio = st.HedgeMaxRatio
+			if cs.HedgeMaxRatio == 0 {
+				cs.HedgeMaxRatio = 0.1
+			}
+			if st.HedgeAfterMS <= 0 {
+				e.add("%s: pick: hedged needs hedge_after_ms > 0", sw)
+			}
+			if cs.HedgeMaxRatio <= 0 || cs.HedgeMaxRatio > 1 {
+				e.add("%s: hedge_max_ratio must be in (0, 1]", sw)
+			}
+			if len(st.Candidates) == 1 && st.Select == nil && st.Default == "" {
+				e.add("%s: pick: hedged needs at least two candidates", sw)
+			}
+		} else if st.HedgeAfterMS != 0 || st.HedgeMaxRatio != 0 {
+			e.add("%s: hedge_after_ms and hedge_max_ratio only apply to pick: hedged", sw)
 		}
 		if (len(st.Candidates) == 0 && st.Select == nil) || len(st.Candidates) > 32 {
 			e.add("%s: needs 1-32 candidates or a select", sw)
@@ -906,6 +940,96 @@ func checkBudget(e *errs, where string, budget time.Duration, chain []*CStage) {
 	}
 	if guarantees > budget {
 		e.add("%s: sum of guarantee_ms exceeds budget_ms", where)
+	}
+}
+
+// Operations a scene can serve.
+const (
+	OpChat       = "chat"
+	OpEmbeddings = "embeddings"
+)
+
+// checkOperation keeps chat and embedding models apart: every target an
+// embeddings scene can reach is an embedding model and vice versa, and
+// chat-only features are refused on embeddings scenes.
+func checkOperation(e *errs, where string, cs *CScene) {
+	cs.Operation = cs.Spec.Contract.Operation
+	if cs.Operation == "" {
+		cs.Operation = OpChat
+	}
+	if cs.Operation != OpChat && cs.Operation != OpEmbeddings {
+		e.add("%s: contract.operation must be chat or embeddings", where)
+		return
+	}
+	embed := cs.Operation == OpEmbeddings
+	if embed {
+		s := cs.Spec
+		if s.Contract.JSONOutput || len(s.PromptVariants) > 0 || len(s.Shadow) > 0 || s.ContextCache != nil {
+			e.add("%s: json_output, prompt_variants, shadow and context_cache do not apply to embeddings scenes", where)
+		}
+		for _, m := range s.Contract.Modalities {
+			if m != "text" {
+				e.add("%s: embeddings scenes take text only", where)
+			}
+		}
+	}
+	chains := [][]*CStage{cs.Chain}
+	for _, r := range cs.Rules {
+		chains = append(chains, r.Chain)
+	}
+	for _, v := range cs.Variants {
+		chains = append(chains, v.Chain)
+	}
+	seen := map[string]bool{}
+	check := func(t *CTarget) {
+		if t == nil || seen[t.Name] {
+			return
+		}
+		seen[t.Name] = true
+		switch {
+		case embed && !t.Spec.Capabilities.Embedding:
+			e.add("%s: target %q is not an embedding model (capabilities.embedding)", where, t.Name)
+		case !embed && t.Spec.Capabilities.Embedding:
+			e.add("%s: target %q is an embedding model; set contract.operation: embeddings", where, t.Name)
+		}
+		if embed && t.Preprocess != nil {
+			e.add("%s: target %q has a preprocessor, which embeddings do not use", where, t.Name)
+		}
+	}
+	for _, chain := range chains {
+		for _, st := range chain {
+			check(st.DefaultTarget)
+			for _, c := range st.Candidates {
+				// A selector may match both kinds; the planner leaves the
+				// other kind out per request.
+				if !c.Selected {
+					check(c.Target)
+				}
+				check(c.Spillover)
+			}
+		}
+	}
+}
+
+// checkHedge enforces design §4.5: a hedge sends the same request twice, so
+// only replay: full scenes with stateless candidates may use it.
+func checkHedge(e *errs, where string, replay outcome.Replay, chain []*CStage) {
+	for _, st := range chain {
+		if st.Pick != "hedged" {
+			continue
+		}
+		if replay != outcome.ReplayFull {
+			e.add("%s stage %q: pick: hedged needs replay: full", where, st.Spec.Name)
+		}
+		targets := []*CTarget{st.DefaultTarget}
+		for _, c := range st.Candidates {
+			targets = append(targets, c.Target)
+		}
+		for _, t := range targets {
+			if t != nil && t.Provider != nil && t.Provider.Semantics != outcome.Stateless {
+				e.add("%s stage %q: pick: hedged needs stateless targets (%s is %s)", where, st.Spec.Name, t.Name, t.Provider.Semantics)
+			}
+		}
 	}
 }
 
@@ -1118,7 +1242,7 @@ func compileSchedule(e *errs, where string, s Schedule, stages []*CStage) *CSche
 		if st.Pick == "lane" && st.DefaultTarget == nil && !st.DefaultSkip && total < modulus {
 			e.add("%s: lane weights sum below %d without default in stage %q", where, modulus, s.Stage)
 		}
-		if st.Pick == "weighted" && total == 0 {
+		if (st.Pick == "weighted" || st.Pick == "hedged") && total == 0 {
 			e.add("%s: all weights are zero in stage %q", where, s.Stage)
 		}
 	}

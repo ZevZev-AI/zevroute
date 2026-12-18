@@ -21,6 +21,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,29 +108,54 @@ type result struct {
 	err error
 }
 
-// Run prepares req for target t. It returns req itself when there is nothing
-// to do.
+// Run prepares req for target t by running its steps in order. Results are
+// cached per request by (steps, output), so a fallback to a target with the
+// same preprocessing reuses them.
 func (r *Registry) Run(ctx context.Context, t *config.CTarget, req *request.Request, cache Cache) (*request.Request, error) {
 	tp := t.Preprocess
+	names := make([]string, len(tp.Steps))
+	for i, st := range tp.Steps {
+		names[i] = st.Name
+	}
+	key := strings.Join(names, ">") + "|" + tp.Output
+	if res, ok := cache[key]; ok {
+		return res.req, res.err
+	}
+	cur := req
+	var err error
+	for _, st := range tp.Steps {
+		if st.Spec.Kind == config.KindText {
+			start := time.Now()
+			cur, err = ApplyText(st, cur)
+			r.observe(st.Name, "local", err, start)
+		} else {
+			cur, err = r.media(ctx, tp, cur)
+		}
+		if err != nil {
+			cur = nil
+			break
+		}
+	}
+	cache[key] = result{cur, err}
+	return cur, err
+}
+
+// media runs the target's media pipeline. It returns req itself when the
+// request references no media.
+func (r *Registry) media(ctx context.Context, tp *config.CTargetPreprocess, req *request.Request) (*request.Request, error) {
 	assets, err := findAssets(req)
 	if err != nil || len(assets) == 0 {
 		return req, err
-	}
-	key := tp.Pipeline.Name + "|" + tp.Output
-	if res, ok := cache[key]; ok {
-		return res.req, res.err
 	}
 	pl := r.pipeline(tp.Pipeline)
 	start := time.Now()
 	be := pl.pick(req.Features)
 	urls, used, err := pl.runOn(ctx, be, assets, tp.Output, true)
 	r.observe(tp.Pipeline.Name, used, err, start)
-	var out *request.Request
-	if err == nil {
-		out, err = rewrite(req, assets, urls)
+	if err != nil {
+		return nil, err
 	}
-	cache[key] = result{out, err}
-	return out, err
+	return rewrite(req, assets, urls)
 }
 
 func (r *Registry) observe(pipe, be string, err error, start time.Time) {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/breaker"
@@ -39,6 +40,9 @@ type Executor struct {
 	// Preprocess runs target preprocessors (nil: targets that need one
 	// are skipped).
 	Preprocess *preprocess.Registry
+
+	hedgeMu sync.Mutex
+	hedges  map[string]*hedgeShare
 }
 
 // Input is one request to execute.
@@ -71,6 +75,10 @@ func LayerName(l int) string {
 }
 
 type run struct {
+	// mu guards out.Attempts, out.Layer and cacheResends while a hedged
+	// stage runs two attempts at once.
+	mu        sync.Mutex
+	prepMu    sync.Mutex
 	e         *Executor
 	in        Input
 	w         http.ResponseWriter
@@ -116,12 +124,20 @@ func (r *run) layer(l int) {
 }
 
 func (r *run) skip(stage, target, reason string) {
-	r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: target, Outcome: string(outcome.Skipped), Reason: reason,
+	r.record(telemetry.Attempt{Stage: stage, Target: target, Outcome: string(outcome.Skipped), Reason: reason,
 		StartMS: r.e.Now().Sub(r.start).Milliseconds()})
 	if r.e.Metrics != nil {
 		r.e.Metrics.Skips.WithLabelValues(r.scene, target, reason).Inc()
 	}
+	r.mu.Lock()
 	r.layer(2)
+	r.mu.Unlock()
+}
+
+func (r *run) record(a telemetry.Attempt) {
+	r.mu.Lock()
+	r.out.Attempts = append(r.out.Attempts, a)
+	r.mu.Unlock()
 }
 
 // HealthView adapts the breaker registry to the planner.
@@ -184,7 +200,7 @@ func (r *run) execute(ctx context.Context) {
 		stageAttempted := false
 
 	candidates:
-		for _, a := range ps.Order {
+		for ai, a := range ps.Order {
 			if requests >= st.MaxAttempts {
 				break
 			}
@@ -199,14 +215,44 @@ func (r *run) execute(ctx context.Context) {
 			if stageAttempted {
 				r.layer(4)
 			}
+			if st.Pick == "hedged" && !stageAttempted && requests+2 <= st.MaxAttempts {
+				if partner, ok := hedgePartner(ps.Order[ai+1:], tried, badDomains); ok {
+					now := r.e.Now()
+					limit := attemptLimit(b, a, stageDeadline, now)
+					if !budget.CanStart(now, limit, st.MinStart) {
+						if !budget.CanStart(now, b.Deadline, st.MinStart) {
+							budgetOut = true
+						}
+						r.skip(st.Spec.Name, t.Name, "budget")
+						break candidates
+					}
+					for _, h := range r.hedge(ctx, st, a, partner, limit) {
+						if !h.sent {
+							continue
+						}
+						tried[h.a.Target.Name] = true
+						stageAttempted = true
+						requests++
+						if h.res.Detail == detailHedgeLost {
+							// The other attempt answered: not a failure of this one.
+							continue
+						}
+						last = h.res.Class
+						if r.settle(h.a, h.key, h.res, escalated) {
+							return
+						}
+						if h.res.Class == outcome.Overloaded || h.res.Class == outcome.Unavailable {
+							badDomains[h.a.Target.Provider.FaultDomain] = true
+						}
+					}
+					continue
+				}
+			}
 			excludeKeys := map[string]bool{}
 			perTarget, keySwitches := 0, 0
 			for {
 				now := r.e.Now()
-				limit := stageDeadline
-				if a.Fallback != nil && a.Fallback.ReserveMS != nil {
-					limit = b.Deadline.Add(-b.Reserve(now, time.Duration(*a.Fallback.ReserveMS)*time.Millisecond))
-				}
+				limit := attemptLimit(b, a, stageDeadline, now)
 				if !budget.CanStart(now, limit, st.MinStart) {
 					if !budget.CanStart(now, b.Deadline, st.MinStart) {
 						budgetOut = true
@@ -214,7 +260,7 @@ func (r *run) execute(ctx context.Context) {
 					r.skip(st.Spec.Name, t.Name, "budget")
 					break candidates
 				}
-				res, key, sent := r.attempt(ctx, st, a, now, limit, excludeKeys)
+				res, key, sent := r.attempt(ctx, st, a, now, limit, excludeKeys, r.w, false)
 				if !sent {
 					break // skipped before sending; reason already recorded
 				}
@@ -223,51 +269,7 @@ func (r *run) execute(ctx context.Context) {
 				requests++
 				perTarget++
 				last = res.Class
-				if outcome.SubmissionOf(res.Class) != outcome.NotSubmitted {
-					r.submitted = true
-				}
-
-				switch {
-				case res.Class == outcome.OK:
-					r.out.Committed, r.out.Class = true, outcome.OK
-					if escalated {
-						r.layer(5)
-					}
-					return
-				case res.Committed:
-					r.out.Committed, r.out.Class = true, res.Class
-					return
-				case res.Class == outcome.Cancelled:
-					r.finish(res.Class, "")
-					return
-				case res.Class == outcome.ContentFiltered && plan.Scene.Spec.OnContentFilter != "next":
-					r.finish(res.Class, "content_filtered")
-					return
-				case res.Class == outcome.RequestInvalid && res.Detail != "context_length":
-					r.finish(res.Class, "upstream_rejected_request")
-					return
-				}
-
-				if res.KeyCooldown > 0 {
-					r.e.Keys.Cool(t.Provider, key.Alias, res.KeyCooldown, r.e.Now())
-				} else if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
-					cool := res.RetryAfter
-					if cool <= 0 || cool > time.Minute {
-						cool = 5 * time.Second
-						if res.Class == outcome.UpstreamAuth {
-							cool = time.Minute
-						}
-					}
-					r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
-				}
-
-				eff := outcome.Effective(plan.Replay, t.Provider.Semantics)
-				if !outcome.MayReplay(res.Class, eff) {
-					r.finish(res.Class, "upstream_outcome_unknown")
-					return
-				}
-				if !fallbackAllows(a.Fallback, res) {
-					r.finish(res.Class, "")
+				if r.settle(a, key, res, escalated) {
 					return
 				}
 				// L3: another key of the same provider for key-level rejections.
@@ -332,6 +334,70 @@ func (r *run) execute(ctx context.Context) {
 	r.finish(last, "")
 }
 
+// attemptLimit is the latest time an attempt on a may run until: the stage
+// deadline, or what a candidate-level reserve leaves.
+func attemptLimit(b budget.Budget, a planner.Attempt, stageDeadline, now time.Time) time.Time {
+	if a.Fallback != nil && a.Fallback.ReserveMS != nil {
+		return b.Deadline.Add(-b.Reserve(now, time.Duration(*a.Fallback.ReserveMS)*time.Millisecond))
+	}
+	return stageDeadline
+}
+
+// settle applies one sent attempt's result: it ends the request (true) on
+// success, a committed response, cancellation, a terminal outcome or a
+// result that may not be replayed, and otherwise cools keys so the caller
+// can fall back.
+func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, escalated bool) bool {
+	plan, t := r.in.Plan, a.Target
+	if outcome.SubmissionOf(res.Class) != outcome.NotSubmitted {
+		r.submitted = true
+	}
+	switch {
+	case res.Class == outcome.OK:
+		r.out.Committed, r.out.Class = true, outcome.OK
+		if escalated {
+			r.layer(5)
+		}
+		return true
+	case res.Committed:
+		r.out.Committed, r.out.Class = true, res.Class
+		return true
+	case res.Class == outcome.Cancelled:
+		r.finish(res.Class, "")
+		return true
+	case res.Class == outcome.ContentFiltered && plan.Scene.Spec.OnContentFilter != "next":
+		r.finish(res.Class, "content_filtered")
+		return true
+	case res.Class == outcome.RequestInvalid && res.Detail != "context_length":
+		r.finish(res.Class, "upstream_rejected_request")
+		return true
+	}
+
+	if res.KeyCooldown > 0 {
+		r.e.Keys.Cool(t.Provider, key.Alias, res.KeyCooldown, r.e.Now())
+	} else if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
+		cool := res.RetryAfter
+		if cool <= 0 || cool > time.Minute {
+			cool = 5 * time.Second
+			if res.Class == outcome.UpstreamAuth {
+				cool = time.Minute
+			}
+		}
+		r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
+	}
+
+	eff := outcome.Effective(plan.Replay, t.Provider.Semantics)
+	if !outcome.MayReplay(res.Class, eff) {
+		r.finish(res.Class, "upstream_outcome_unknown")
+		return true
+	}
+	if !fallbackAllows(a.Fallback, res) {
+		r.finish(res.Class, "")
+		return true
+	}
+	return false
+}
+
 // preprocess prepares the request for t. ok is false when the target must
 // be skipped; with on_failure: original_refs a failure sends the request
 // unchanged.
@@ -339,6 +405,8 @@ func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time
 	if r.e.Preprocess == nil {
 		return nil, false
 	}
+	r.prepMu.Lock()
+	defer r.prepMu.Unlock()
 	if r.prep == nil {
 		r.prep = preprocess.Cache{}
 	}
@@ -361,7 +429,9 @@ func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time
 
 // attempt sends one request. sent is false when the target was skipped
 // before anything reached the network (the skip is recorded).
-func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt, now, limit time.Time, excludeKeys map[string]bool) (dialect.Result, credential.Key, bool) {
+//
+// w is where a response goes: the caller's writer, or a hedge gate.
+func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt, now, limit time.Time, excludeKeys map[string]bool, w http.ResponseWriter, hedge bool) (dialect.Result, credential.Key, bool) {
 	t := a.Target
 	stage := st.Spec.Name
 	// Second checkpoint: a switch opened while the request waited still
@@ -437,11 +507,14 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		Prompt:       r.in.Plan.Scene.Prompts[t.Name],
 		TTFT:         st.TTFTTimeout,
 		Commit: func(h http.Header) {
+			r.mu.Lock()
+			n, resends := len(r.out.Attempts), r.cacheResends
+			r.mu.Unlock()
 			h.Set("X-ZR-Target", t.Name)
 			h.Set("X-ZR-Stage", stage)
-			h.Set("X-ZR-Attempts", strconv.Itoa(len(r.out.Attempts)+1))
+			h.Set("X-ZR-Attempts", strconv.Itoa(n+1))
 			fallback := "0"
-			if len(r.out.Attempts)-r.cacheResends > 0 {
+			if n-resends > 0 || hedge {
 				fallback = "1"
 			}
 			h.Set("X-ZR-Fallback", fallback)
@@ -455,17 +528,24 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	if r.e.Cache != nil {
 		call.Cache, cacheHandle = r.e.Cache.Use(ctx, r.in.Plan.Scene, call)
 	}
-	res := r.e.Client.Do(ctx, actx, call, r.w)
+	res := r.e.Client.Do(ctx, actx, call, w)
 	if res.Detail == dialect.DetailCacheMiss {
 		// The upstream rejected the cache reference without generating:
 		// the one case where the same target gets the request again
 		// (design §8.2), with the full prompt.
 		r.e.Cache.Invalidate(ctx, t.Name, cacheHandle)
+		r.mu.Lock()
 		r.out.Attempts = append(r.out.Attempts, telemetry.Attempt{Stage: stage, Target: t.Name, Key: key.Alias, StartMS: now.Sub(r.start).Milliseconds(),
-			Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: r.e.Now().Sub(now).Milliseconds()})
+			Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: r.e.Now().Sub(now).Milliseconds(), Hedge: hedge})
 		r.cacheResends++
+		r.mu.Unlock()
 		call.Cache = nil
-		res = r.e.Client.Do(ctx, actx, call, r.w)
+		res = r.e.Client.Do(ctx, actx, call, w)
+	}
+	if hw, ok := w.(*hedgeWriter); ok && hw.lost() {
+		// The other attempt of the hedge answered first; this one was
+		// cancelled (or its answer discarded) and is not a failure.
+		res = dialect.Result{Class: outcome.Cancelled, Detail: detailHedgeLost, Status: res.Status, TTFT: res.TTFT, Usage: res.Usage, UpstreamID: res.UpstreamID}
 	}
 	end := r.e.Now()
 	if outcome.SubmissionOf(res.Class) == outcome.NotSubmitted {
@@ -476,11 +556,12 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, StartMS: now.Sub(r.start).Milliseconds(),
 		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
+		Hedge: hedge,
 	}
 	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {
 		att.AbandonedAfterSubmit = true
 	}
-	r.out.Attempts = append(r.out.Attempts, att)
+	r.record(att)
 	if m := r.e.Metrics; m != nil {
 		m.Attempts.WithLabelValues(r.scene, stage, t.Name, string(res.Class)).Inc()
 		m.AttemptDur.WithLabelValues(t.Name, string(res.Class)).Observe(end.Sub(now).Seconds())

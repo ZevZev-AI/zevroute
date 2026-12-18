@@ -4,3 +4,5 @@ models:
   - {name: gpt-4o, match: ["gpt-4o", "gpt-4o-20*"], modalities: [text, image], json: true, tools: true, context: 128000}
   - {name: gpt-4o-mini, match: ["gpt-4o-mini", "gpt-4o-mini-20*"], modalities: [text, image], json: true, tools: true, context: 128000}
   - {name: gpt-4.1, match: ["gpt-4.1", "gpt-4.1-20*", "gpt-4.1-mini*", "gpt-4.1-nano*"], modalities: [text, image], json: true, tools: true, context: 1047576}
+  - {name: text-embedding-3-small, match: ["text-embedding-3-small"], modalities: [text], embedding: true, context: 8191}
+  - {name: text-embedding-3-large, match: ["text-embedding-3-large"], modalities: [text], embedding: true, context: 8191}

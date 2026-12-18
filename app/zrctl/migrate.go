@@ -296,7 +296,7 @@ func planFirst(snap *config.Snapshot, rec importer.Record) (string, *planner.Pla
 		return "", nil, fmt.Errorf("unknown scene %q", rec.Scene)
 	}
 	f := request.Features{
-		Model: request.NormalizeModel(rec.Model), Caller: rec.Caller, Scene: rec.Scene, RequestID: rec.RequestID, RouteKey: rec.RouteKey,
+		Op: sc.Operation, Model: request.NormalizeModel(rec.Model), Caller: rec.Caller, Scene: rec.Scene, RequestID: rec.RequestID, RouteKey: rec.RouteKey,
 		Modalities: map[string]bool{"text": true}, Stream: rec.Stream, JSON: rec.JSON, Tools: rec.Tools, Native: map[string]string{},
 	}
 	for _, m := range rec.Modalities {

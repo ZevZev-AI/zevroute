@@ -60,6 +60,9 @@ func dialectRender(args []string) error {
 		return fmt.Errorf("unknown target %q", *target)
 	}
 	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+	if t.Spec.Capabilities.Embedding {
+		body = []byte(`{"input":"hello"}`)
+	}
 	switch *bodyPath {
 	case "":
 	case "-":
@@ -91,7 +94,11 @@ func dialectRender(args []string) error {
 		obj[request.NativeField] = nat
 	}
 	body, _ = json.Marshal(obj)
-	req, err := request.Parse(body)
+	parse := request.Parse
+	if _, chat := obj["messages"]; !chat && obj["input"] != nil {
+		parse = request.ParseEmbeddings
+	}
+	req, err := parse(body)
 	if err != nil {
 		return err
 	}

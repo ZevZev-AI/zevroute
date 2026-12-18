@@ -1,0 +1,9 @@
+apiVersion: v2
+name: zevroute
+description: Scene-routing AI gateway with layered fallback (gateway, console, shadow worker)
+type: application
+version: 0.1.0
+appVersion: "dev"
+home: https://github.com/ZevZev-AI/zevroute
+sources: ["https://github.com/ZevZev-AI/zevroute"]
+keywords: [ai-gateway, llm, routing, fallback]
