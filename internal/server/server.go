@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ZevZev-AI/zevroute/internal/compat"
 	"io"
 	"log/slog"
 	"net/http"
@@ -107,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
 	mux.HandleFunc("POST /v1/embeddings", s.embeddings)
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serveSurface(w, r, compat.Messages) })
 	mux.HandleFunc("POST /v1/ingress/{codec}", s.ingress)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /health/ready", s.ready)
@@ -192,11 +194,15 @@ func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) authenticate(r *http.Request) (string, bool) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	var got []byte
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		got = []byte(strings.TrimPrefix(h, "Bearer "))
+	} else if k := r.Header.Get("X-Api-Key"); k != "" {
+		// Anthropic SDKs send the key this way.
+		got = []byte(k)
+	} else {
 		return "", false
 	}
-	got := []byte(strings.TrimPrefix(h, "Bearer "))
 	name, ok := "", false
 	for _, c := range s.Callers {
 		if subtle.ConstantTimeCompare(got, []byte(c.Token)) == 1 {
@@ -255,6 +261,47 @@ func (s *Server) serveOpenAI(w http.ResponseWriter, r *http.Request, op string) 
 		in.routeKey = rk
 	}
 	s.handleChat(s.requestContext(r), w, in)
+}
+
+// serveSurface handles an endpoint that speaks another public API shape:
+// the body is translated to chat completions on the way in and the answer
+// back on the way out.
+func (s *Server) serveSurface(w http.ResponseWriter, r *http.Request, sf *compat.Surface) {
+	start := s.Now()
+	reqID := r.Header.Get("X-ZR-Request-Id")
+	if !requestIDPattern.MatchString(reqID) {
+		reqID = rand.Text()
+	}
+	w.Header().Set("X-ZR-Request-Id", reqID)
+	fail := func(status int, code, msg string) {
+		compat.WriteError(w, sf, status, compat.GatewayError{Code: code, Message: msg, RequestID: reqID})
+	}
+	caller, ok := s.authenticate(r)
+	if !ok {
+		fail(http.StatusUnauthorized, "unauthorized", "")
+		return
+	}
+	data, code := readBody(w, r)
+	if code != 0 {
+		fail(code, bodyErrorCode(code), "")
+		return
+	}
+	body, err := sf.Decode(data)
+	if err != nil {
+		fail(http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	var m struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &m)
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: body, op: config.OpChat}
+	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
+		in.routeKey = rk
+	}
+	cw := compat.NewWriter(w, sf, reqID, m.Model)
+	s.handleChat(s.requestContext(r), cw, in)
+	cw.Close()
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {

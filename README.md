@@ -269,7 +269,21 @@ scenes:
 - Embedding 场景只能用 Embedding 模型，聊天场景不能用 Embedding 模型，发布时校验。调错端点返回 400 `operation_mismatch`。
 - 模型能力库已收录常见 Embedding 模型，`zrctl provider add` 上架时会自动标上 `embedding: true`；一致性探测对它们改测 `embed`。
 
-## 对冲请求
+## Anthropic 兼容入口（`/v1/messages`）
+
+调用方可以直接用 Anthropic SDK 接入：把 base URL 指向网关，Key 换成网关的调用方 Token（`x-api-key` 或 `Authorization: Bearer` 都可以），再加上 `X-ZR-Scene` 头。
+
+```python
+client = anthropic.Anthropic(base_url="http://zevroute:8080", api_key="<caller token>",
+                             default_headers={"X-ZR-Scene": "chat"})
+client.messages.create(model="claude-sonnet", max_tokens=512, messages=[{"role": "user", "content": "hi"}])
+```
+
+- 请求先转成网关内部的聊天请求，再按场景路由和兜底，上游可以是任意协议族；响应（含流式事件和错误）再转回 Messages 格式。上游从 Anthropic 切到别的协议时，调用方看不出差别。
+- 支持：`system`、文本 / 图片 / PDF 文档块、`tool_use` / `tool_result`、客户端工具与 `tool_choice`（含 `disable_parallel_tool_use`）、`stop_sequences`、`temperature`、`top_p`、`metadata.user_id`、`stream`。`thinking` 转成原生参数 `thinking_budget`，只发给 `native` 白名单允许的目标。
+- 不支持：服务端工具（如 web search）、`top_k`（忽略）、`cache_control`（忽略；需要缓存时用场景的 `context_cache`）。历史里的 `thinking` 块不会发给上游。
+- 错误体为 `{"type":"error","error":{"type":"...","message":"...","code":"<网关错误码>","retryable":...},"request_id":"..."}`；流式中途出错时以 `event: error` 结束。
+
 
 延迟敏感的场景可以把某一层设为 `pick: hedged`：首个候选在 `hedge_after_ms` 内还没开始返回内容，就同时把同一请求发给下一个候选，谁先写出谁赢，另一个立即取消。
 
