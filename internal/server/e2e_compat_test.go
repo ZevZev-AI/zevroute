@@ -97,7 +97,7 @@ schema_version: 1
 providers:
   pm: {dialect: openai, base_url: "{{MOCK}}/v1"}
 targets:
-  tl: {provider: pm, model: m-tl, capabilities: {tools: true}}
+  tl: {provider: pm, model: m-tl, capabilities: {tools: true, json: true}}
 scenes:
   tools:
     budget_ms: 3000
@@ -212,5 +212,103 @@ func TestMessagesErrors(t *testing.T) {
 	b := decode(t, []byte(r.body))
 	if r.status < 500 || b["type"] != "error" || get(t, b, "error", "type") != "api_error" || get(t, b, "error", "code") != "upstream_unavailable" {
 		t.Fatalf("status = %d body = %s", r.status, r.body)
+	}
+}
+
+func TestResponsesSurface(t *testing.T) {
+	h := buildHarness(t, nil, nil, state.NewLocal(), compatTmpl)
+	body := `{"model":"gpt-x","instructions":"be brief","max_output_tokens":64,"reasoning":{"effort":"low"},
+		"input":[
+			{"role":"user","content":"find dogs"},
+			{"type":"function_call","call_id":"call_9","name":"lookup","arguments":"{\"q\":\"dog\"}"},
+			{"type":"function_call_output","call_id":"call_9","output":"3 dogs"},
+			{"role":"user","content":[{"type":"input_text","text":"and cats?"},{"type":"input_image","image_url":"https://x/c.png"}]}],
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"tool_choice":"auto"}`
+	// tl takes neither images nor the reasoning_effort native: skipped.
+	r := h.post("/v1/responses", "tools", body)
+	if got := outcomes(r.trace); r.status != 503 || got != "tl:skipped(ineligible:image)" {
+		t.Fatalf("status = %d trace = %s", r.status, got)
+	}
+	body = strings.Replace(body, `,{"type":"input_image","image_url":"https://x/c.png"}`, "", 1)
+	r = h.post("/v1/responses", "tools", body)
+	if got := outcomes(r.trace); got != "tl:skipped(ineligible:native.reasoning_effort)" {
+		t.Fatalf("trace = %s", got)
+	}
+	body = strings.Replace(body, `"reasoning":{"effort":"low"},`, "", 1)
+	r = h.post("/v1/responses", "tools", body)
+	expect(t, r, 200, "tl", "none")
+	up := decode(t, h.mock.LastBody("m-tl"))
+	if get(t, up, "messages", 0, "role") != "system" || get(t, up, "messages", 1, "content") != "find dogs" ||
+		get(t, up, "messages", 2, "tool_calls", 0, "id") != "call_9" || get(t, up, "messages", 3, "role") != "tool" ||
+		get(t, up, "messages", 3, "content") != "3 dogs" || get(t, up, "max_tokens") != 64.0 ||
+		get(t, up, "tools", 0, "function", "name") != "lookup" {
+		t.Fatalf("upstream body = %s", h.mock.LastBody("m-tl"))
+	}
+	resp := decode(t, []byte(r.body))
+	if resp["object"] != "response" || resp["status"] != "completed" || get(t, resp, "output", 0, "type") != "function_call" ||
+		get(t, resp, "output", 0, "call_id") != "call_1" || get(t, resp, "output", 0, "name") != "lookup" ||
+		get(t, resp, "usage", "total_tokens") != 15.0 {
+		t.Fatalf("response = %s", r.body)
+	}
+
+	// Plain text in and out.
+	r = h.post("/v1/responses", "tools", `{"model":"gpt-x","input":"hello","text":{"format":{"type":"json_object"}}}`)
+	expect(t, r, 200, "tl", "none")
+	resp = decode(t, []byte(r.body))
+	if get(t, resp, "output", 0, "type") != "message" || get(t, resp, "output", 0, "content", 0, "text") != `{"ok":true}` ||
+		get(t, decode(t, h.mock.LastBody("m-tl")), "response_format", "type") != "json_object" {
+		t.Fatalf("response = %s", r.body)
+	}
+}
+
+func TestResponsesStream(t *testing.T) {
+	h := newHarness(t)
+	r := h.post("/v1/responses", "basic", `{"model":"x","stream":true,"input":"hi"}`)
+	expect(t, r, 200, "a", "none")
+	evs := sseEvents(t, r.body)
+	var names []string
+	var text strings.Builder
+	for i, ev := range evs {
+		names = append(names, ev[0])
+		d := decode(t, []byte(ev[1]))
+		if d["type"] != ev[0] || d["sequence_number"] != float64(i) {
+			t.Fatalf("event %d = %s", i, ev[1])
+		}
+		if ev[0] == "response.output_text.delta" {
+			text.WriteString(d["delta"].(string))
+		}
+	}
+	want := "response.created response.in_progress response.output_item.added response.content_part.added " +
+		"response.output_text.delta response.output_text.delta response.output_text.delta " +
+		"response.output_text.done response.content_part.done response.output_item.done response.completed"
+	if strings.Join(names, " ") != want || text.String() != "ok from m-a[0]ok from m-a[1]ok from m-a[2]" {
+		t.Fatalf("events = %v", names)
+	}
+	done := decode(t, []byte(evs[len(evs)-1][1]))
+	if get(t, done, "response", "status") != "completed" || get(t, done, "response", "output", 0, "content", 0, "text") != text.String() {
+		t.Fatalf("completed = %s", evs[len(evs)-1][1])
+	}
+
+	// Broken after commit: the stream ends with response.failed.
+	h.mock.Set("m-a", mockupstream.Behavior{StreamChunks: 3, BreakAfterChunks: 1})
+	r = h.post("/v1/responses", "basic", `{"model":"x","stream":true,"input":"hi"}`)
+	evs = sseEvents(t, r.body)
+	if last := evs[len(evs)-1]; last[0] != "response.failed" || get(t, decode(t, []byte(last[1])), "response", "error", "code") != "stream_broken" {
+		t.Fatalf("events = %v", evs)
+	}
+}
+
+func TestResponsesRejectsState(t *testing.T) {
+	h := newHarness(t)
+	for _, body := range []string{
+		`{"model":"x","previous_response_id":"resp_1","input":"hi"}`,
+		`{"model":"x","input":"hi","tools":[{"type":"web_search"}]}`,
+		`{"model":"x","input":[{"type":"item_reference","id":"msg_1"}]}`,
+	} {
+		r := h.post("/v1/responses", "basic", body)
+		b := decode(t, []byte(r.body))
+		if r.status != 400 || get(t, b, "error", "type") != "invalid_request_error" || get(t, b, "error", "code") != "invalid_request" {
+			t.Errorf("%s: status = %d body = %s", body, r.status, r.body)
+		}
 	}
 }

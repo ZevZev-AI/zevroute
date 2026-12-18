@@ -88,3 +88,40 @@ func TestMessagesStreamToolCalls(t *testing.T) {
 		t.Fatalf("events = %v args = %q stop = %q\n%s", names, args.String(), stop, rec.Body.String())
 	}
 }
+
+func TestResponsesStreamToolCalls(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := NewWriter(rec, Responses, "rid", "m")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	for _, f := range []string{
+		`{"choices":[{"delta":{"content":"checking"}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f","arguments":"{\"a\""}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"g","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	} {
+		_, _ = w.Write([]byte("data: " + f + "\n\n"))
+	}
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	w.Close()
+	var names []string
+	var final map[string]any
+	for _, block := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n\n") {
+		lines := strings.SplitN(block, "\n", 2)
+		names = append(names, strings.TrimPrefix(lines[0], "event: "))
+		_ = json.Unmarshal([]byte(strings.TrimPrefix(lines[1], "data: ")), &final)
+	}
+	want := "response.created response.in_progress " +
+		"response.output_item.added response.content_part.added response.output_text.delta response.output_text.done response.content_part.done response.output_item.done " +
+		"response.output_item.added response.function_call_arguments.delta response.function_call_arguments.delta response.function_call_arguments.done response.output_item.done " +
+		"response.output_item.added response.function_call_arguments.delta response.function_call_arguments.done response.output_item.done " +
+		"response.completed"
+	if strings.Join(names, " ") != want {
+		t.Fatalf("events = %v", names)
+	}
+	out := final["response"].(map[string]any)["output"].([]any)
+	if len(out) != 3 || out[1].(map[string]any)["arguments"] != `{"a":1}` || out[2].(map[string]any)["call_id"] != "c2" {
+		t.Fatalf("final output = %v", out)
+	}
+}

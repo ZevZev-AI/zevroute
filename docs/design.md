@@ -440,6 +440,7 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
 **其他入口协议（M6）**：入口只做格式转换（`internal/compat`），路由、兜底、影子、指标与 trace 都复用聊天请求的同一条路径。
 
 - `POST /v1/messages`（Anthropic 兼容）：请求转成聊天请求（system → system 消息；文本 / 图片 / 文档块 → 对应内容片段；`tool_use` → `tool_calls`；`tool_result` → `role: tool` 消息，排在同一用户轮的其他内容之前；`thinking` → `zr_native.thinking_budget`）。非流式响应、SSE 事件（`message_start` … `message_stop`，工具参数为 `input_json_delta`）和错误体都转回 Messages 格式；上游流没有 `[DONE]` 但已给出结束原因时正常收尾，否则以 `event: error` 结束。鉴权额外接受 `x-api-key`。
+- `POST /v1/responses`（Responses 兼容，无状态子集）：`instructions` → system；`input` 条目按顺序展开，相邻的 `function_call` 合并为同一个 assistant 轮，`function_call_output` → `role: tool`；`text.format` → `response_format`；`reasoning.effort` → `zr_native.reasoning_effort`。网关不保存响应，`previous_response_id` / `conversation` / `item_reference` / `file_id` 一律拒绝。流式事件按输出条目依次 `added` → 增量 → `done`，最后 `response.completed`（或 `response.incomplete`），中途出错为 `response.failed`。
 
 **Embedding（M5 已实现）**：`POST /v1/embeddings`，请求与响应都是 OpenAI 格式（`input` 为字符串、字符串数组或 token 数组，`dimensions`、`encoding_format: float|base64`）。约定如下：
 
