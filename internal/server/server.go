@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ZevZev-AI/zevroute/internal/compat"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,7 +22,9 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/internal/admission"
 	"github.com/ZevZev-AI/zevroute/internal/budget"
+	"github.com/ZevZev-AI/zevroute/internal/compat"
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
@@ -123,6 +124,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/traces", s.traces)
 	mux.HandleFunc("GET /admin/state", s.state)
 	mux.HandleFunc("POST /admin/probe", s.probe)
+	mux.HandleFunc("POST /admin/models", s.models)
 	mux.HandleFunc("GET /health/ready", s.ready)
 	return mux
 }
@@ -184,6 +186,47 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reports)
+}
+
+// models lists the upstream models of a provider of the active snapshot
+// through its dialect's models_endpoint. Like the probe it runs here
+// because only gateways can open managed secrets.
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Provider string `json:"provider"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	snap := s.Snapshot()
+	if snap == nil {
+		http.Error(w, "no configuration loaded", http.StatusServiceUnavailable)
+		return
+	}
+	prov := snap.Providers[in.Provider]
+	if prov == nil {
+		http.Error(w, fmt.Sprintf("provider %q is not in release %s", in.Provider, snap.Release), http.StatusNotFound)
+		return
+	}
+	key, err := s.Executor.Keys.Pick(prov, nil, s.Now())
+	if err != nil {
+		http.Error(w, "no usable credential: "+err.Error(), http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	ids, err := s.Executor.Client.ListModels(ctx, prov, key.Value)
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, dialect.ErrNoModelsEndpoint) {
+			status = http.StatusUnprocessableEntity
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"provider": in.Provider, "release": snap.Release, "models": ids})
 }
 
 func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {

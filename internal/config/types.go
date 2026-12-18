@@ -660,7 +660,9 @@ type DialectErrorRule struct {
 
 // ModelsEndpoint lists upstream models for onboarding.
 type ModelsEndpoint struct {
-	Path        string `json:"path"`
-	List        string `json:"list"`
+	Path        string `json:"path,omitempty"`
+	List        string `json:"list,omitempty"`
 	StripPrefix string `json:"strip_prefix,omitempty"`
+	// Disabled turns off a models_endpoint inherited through extends.
+	Disabled bool `json:"disabled,omitempty"`
 }

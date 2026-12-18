@@ -408,8 +408,8 @@ func (s *anStream) closeBlock() []byte {
 
 func (s *anStream) Chunk(c Chunk) []byte {
 	var buf bytes.Buffer
-	if c.Model != "" && s.model == "" {
-		s.model = c.Model
+	if c.Model != "" && !s.started {
+		s.model = c.Model // prefer the upstream's name, as buffered answers do
 	}
 	if c.InputTokens > 0 {
 		s.in = c.InputTokens

@@ -4,11 +4,17 @@
 package probe
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,13 +38,15 @@ const (
 	Invalid Item = "invalid" // an invalid parameter maps to request_invalid
 	Latency Item = "latency" // small-sample P50 / P95
 	Embed   Item = "embed"   // embedding models: one vector per input
+	Image   Item = "image"   // a small inline image is accepted (targets declaring image)
+	Native  Item = "native"  // each whitelisted native parameter is accepted
 )
 
 // DefaultItems run when none are chosen. Tools is opt-in.
-var DefaultItems = []Item{Auth, Chat, Stream, JSON, Invalid, Latency}
+var DefaultItems = []Item{Auth, Chat, Stream, JSON, Image, Native, Invalid, Latency}
 
 // AllItems lists every item.
-var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Invalid, Latency, Embed}
+var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Image, Native, Invalid, Latency, Embed}
 
 // Result is one item's outcome.
 type Result struct {
@@ -47,6 +55,8 @@ type Result struct {
 	Skipped bool   `json:"skipped,omitempty"`
 	Detail  string `json:"detail,omitempty"`
 	MS      int64  `json:"ms,omitempty"`
+	// FailedKeys are the native parameters the native item rejected.
+	FailedKeys []string `json:"failed_keys,omitempty"`
 }
 
 // Report is the probe result for one target.
@@ -160,6 +170,11 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 			add(r)
 			continue
 		}
+		if it == Image && (embedding || generic || !t.Modalities["image"]) {
+			r.Skipped, r.Detail = true, "target does not declare image input"
+			add(r)
+			continue
+		}
 		if !embedding && it == Embed {
 			r.Skipped, r.Detail = true, "not an embedding model"
 			add(r)
@@ -223,6 +238,14 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 					r.Detail = "no tool_calls in the response"
 				}
 			}
+		case Image:
+			res, _, _ := p.call(ctx, t, key, imageRequest, false)
+			r.Pass = res.Class == outcome.OK
+			if !r.Pass {
+				r.Detail = describe(res)
+			}
+		case Native:
+			p.native(ctx, t, key, chat, &r)
 		case Invalid:
 			res, _, _ := p.call(ctx, t, key, `{"messages":[{"role":"user","content":"hi"}],"temperature":99,"max_tokens":8}`, false)
 			r.Pass = res.Class == outcome.RequestInvalid
@@ -260,6 +283,87 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 	}
 	return rep
 }
+
+// nativeSamples are values to probe native parameters with when the
+// whitelist does not restrict them.
+var nativeSamples = map[string]any{
+	"thinking_budget":  1024,
+	"media_resolution": "low",
+	"reasoning_effort": "low",
+	"task_type":        "RETRIEVAL_QUERY",
+	"top_k":            40,
+	"seed":             7,
+}
+
+// native sends base once per whitelisted native parameter, with a sample
+// value, and records which the upstream rejects.
+func (p *Prober) native(ctx context.Context, t *config.CTarget, key credential.Key, base string, r *Result) {
+	keys := make([]string, 0, len(t.Spec.Native))
+	for k := range t.Spec.Native {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		r.Skipped, r.Detail = true, "no native parameters declared"
+		return
+	}
+	var notes []string
+	tested := 0
+	for _, k := range keys {
+		var v any
+		if vals := t.Spec.Native[k]; len(vals) > 0 {
+			v = vals[0]
+			if n, err := strconv.Atoi(vals[0]); err == nil {
+				v = n
+			}
+		} else if sv, ok := nativeSamples[k]; ok {
+			v = sv
+		} else {
+			notes = append(notes, k+": no sample value, not checked")
+			continue
+		}
+		var body map[string]any
+		_ = json.Unmarshal([]byte(base), &body)
+		body["zr_native"] = map[string]any{k: v}
+		data, _ := json.Marshal(body)
+		res, _, err := p.call(ctx, t, key, string(data), false)
+		tested++
+		switch {
+		case err != nil:
+			r.FailedKeys = append(r.FailedKeys, k)
+			notes = append(notes, k+": "+err.Error())
+		case res.Class != outcome.OK:
+			r.FailedKeys = append(r.FailedKeys, k)
+			notes = append(notes, k+": "+describe(res))
+		}
+	}
+	if tested == 0 {
+		r.Skipped = true
+	}
+	r.Pass = len(r.FailedKeys) == 0
+	r.Detail = strings.Join(notes, "; ")
+	if r.Detail == "" {
+		r.Detail = strings.Join(keys, ", ") + " accepted"
+	}
+}
+
+// imageRequest asks about a small inline PNG.
+var imageRequest = func() string {
+	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			c := color.RGBA{R: 220, G: 40, B: 40, A: 255}
+			if x >= 16 {
+				c = color.RGBA{R: 40, G: 80, B: 220, A: 255}
+			}
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	return `{"messages":[{"role":"user","content":[{"type":"text","text":"Name the two colors in this image."},{"type":"image_url","image_url":{"url":"` + url + `"}}]}],"max_tokens":16}`
+}()
 
 func hasToolCall(body string) bool {
 	var c struct {

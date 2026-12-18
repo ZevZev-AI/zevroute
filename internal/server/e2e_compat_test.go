@@ -3,6 +3,7 @@ package server_test
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -310,5 +311,57 @@ func TestResponsesRejectsState(t *testing.T) {
 		if r.status != 400 || get(t, b, "error", "type") != "invalid_request_error" || get(t, b, "error", "code") != "invalid_request" {
 			t.Errorf("%s: status = %d body = %s", body, r.status, r.body)
 		}
+	}
+}
+
+const modelsTmpl = `
+schema_version: 1
+providers:
+  po: {dialect: openai, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_A1"}]}
+  pg: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_T_GM"}]}
+  pan: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_AN"}]}
+  pnone: {dialect: azure-openai, base_url: "{{MOCK}}", credentials: [{ref: "env://ZR_T_AN"}]}
+targets:
+  t: {provider: po, model: m-a}
+scenes:
+  s: {budget_ms: 3000, chain: [{name: s1, candidates: [{target: t}]}]}
+`
+
+func TestAdminListsUpstreamModels(t *testing.T) {
+	h := buildHarness(t, nil, nil, state.NewLocal(), modelsTmpl)
+	admin := httptest.NewServer(h.srv.AdminHandler())
+	t.Cleanup(admin.Close)
+	list := func(provider string) (int, string) {
+		resp, err := http.Post(admin.URL+"/admin/models", "application/json", strings.NewReader(`{"provider":"`+provider+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(data))
+	}
+	h.mock.SetModels("zeta", "alpha", "alpha")
+	if st, body := list("po"); st != 200 || !strings.Contains(body, `"models":["alpha","zeta"]`) {
+		t.Fatalf("openai: %d %s", st, body)
+	}
+	if got := h.mock.LastHeader("_models").Get("Authorization"); got != "Bearer secret-key-one" {
+		t.Fatalf("auth = %q", got)
+	}
+	// Gemini lists "models/<id>"; the dialect strips the prefix.
+	if st, body := list("pg"); st != 200 || !strings.Contains(body, `"models":["alpha","zeta"]`) || h.mock.LastHeader("_models").Get("X-Goog-Api-Key") != "gemini-key" {
+		t.Fatalf("gemini: %d %s", st, body)
+	}
+	if st, body := list("pan"); st != 200 || h.mock.LastHeader("_models").Get("Anthropic-Version") == "" || h.mock.LastHeader("_models").Get("X-Api-Key") != "anthropic-key" {
+		t.Fatalf("anthropic: %d %s %v", st, body, h.mock.LastHeader("_models"))
+	}
+	if st, body := list("pnone"); st != 422 || !strings.Contains(body, "models_endpoint") {
+		t.Fatalf("no endpoint: %d %s", st, body)
+	}
+	if st, _ := list("nope"); st != 404 {
+		t.Fatalf("unknown provider: %d", st)
+	}
+	h.mock.Set("_models", mockupstream.Behavior{Status: 401})
+	if st, body := list("po"); st != 502 || !strings.Contains(body, "HTTP 401") || strings.Contains(body, "secret-key-one") {
+		t.Fatalf("upstream failure: %d %s", st, body)
 	}
 }

@@ -23,6 +23,7 @@ targets:
   wrap-m: {provider: wrap, model: m-wrap}
   strict-m: {provider: strict, model: m-wrap}
   emb-m: {provider: good, model: m-emb, capabilities: {embedding: true}}
+  vis-m: {provider: good, model: m-vis, capabilities: {modalities: [text, image]}, native: {reasoning_effort: [], seed: [], custom_knob: [], verbosity: [low, high]}}
 scenes:
   s:
     budget_ms: 3000
@@ -110,5 +111,32 @@ func TestParseItems(t *testing.T) {
 	}
 	if _, err := ParseItems("auth,nope"); err == nil {
 		t.Fatal("unknown item accepted")
+	}
+}
+
+func TestProbeImageAndNative(t *testing.T) {
+	snap, mock := setup(t)
+	p := &Prober{Client: dialect.NewClient(), Keys: credential.NewPools()}
+	rep := p.Run(context.Background(), snap.Targets["vis-m"], []Item{Image, Native}, "r")
+	res := results(rep)
+	if !rep.Pass || !res[Image].Pass || !res[Native].Pass ||
+		res[Native].Detail != "custom_knob: no sample value, not checked" {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+	if !strings.Contains(string(mock.LastBody("m-vis")), `"verbosity":"low"`) {
+		t.Fatalf("whitelisted value not used: %s", mock.LastBody("m-vis"))
+	}
+
+	mock.Set("m-vis", mockupstream.Behavior{NoImages: true, RejectFields: []string{"seed", "verbosity"}})
+	rep = p.Run(context.Background(), snap.Targets["vis-m"], []Item{Image, Native}, "r")
+	res = results(rep)
+	if rep.Pass || res[Image].Pass || res[Native].Pass || strings.Join(res[Native].FailedKeys, ",") != "seed,verbosity" {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+
+	// Text-only targets skip the image item; no whitelist skips native.
+	rep = p.Run(context.Background(), snap.Targets["good-m"], []Item{Image, Native}, "r")
+	if res := results(rep); !res[Image].Skipped || !res[Native].Skipped || !rep.Pass {
+		t.Fatalf("report = %+v", rep.Results)
 	}
 }

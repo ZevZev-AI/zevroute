@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -97,9 +99,6 @@ func AddProvider(doc *config.Document, s ProviderSpec) ([]string, error) {
 	if _, exists := doc.Providers[s.Name]; exists {
 		return nil, fmt.Errorf("provider %s already exists", s.Name)
 	}
-	if len(s.Models) == 0 {
-		return nil, errors.New("at least one model is required")
-	}
 	status := s.Status
 	if status == "" {
 		status = config.StatusTesting
@@ -118,13 +117,29 @@ func AddProvider(doc *config.Document, s ProviderSpec) ([]string, error) {
 		doc.Targets = map[string]config.Target{}
 	}
 	doc.Providers[s.Name] = p
+	notes, err := addTargets(doc, s.Name, s.Models)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.Models) == 0 {
+		notes = append(notes, fmt.Sprintf("%s has no targets yet: list the upstream models with zrctl provider models %s", s.Name, s.Name))
+	}
+	return notes, nil
+}
+
+// addTargets adds one target per model with capabilities prefilled from
+// the model library.
+func addTargets(doc *config.Document, provider string, models []string) ([]string, error) {
+	if doc.Targets == nil {
+		doc.Targets = map[string]config.Target{}
+	}
 	var notes []string
-	for _, model := range s.Models {
-		name := TargetName(s.Name, model)
+	for _, model := range models {
+		name := TargetName(provider, model)
 		if _, exists := doc.Targets[name]; exists {
 			return nil, fmt.Errorf("target %s already exists", name)
 		}
-		t := config.Target{Provider: s.Name, Model: model, Capabilities: config.Capabilities{Modalities: []string{"text"}}}
+		t := config.Target{Provider: provider, Model: model, Capabilities: config.Capabilities{Modalities: []string{"text"}}}
 		if m, ok := catalog.LookupModel(model); ok {
 			t.Capabilities = config.Capabilities{Modalities: m.Modalities, JSON: m.JSON, Tools: m.Tools, Embedding: m.Embedding}
 			notes = append(notes, fmt.Sprintf("%s: capabilities from library entry %s", name, m.Name))
@@ -187,7 +202,23 @@ func ApplyProbe(doc *config.Document, provider string, reports map[string]probe.
 			case it == probe.Stream && !t.Capabilities.NoStream:
 				t.Capabilities.NoStream = true
 				notes = append(notes, name+": streaming disabled (probe failed)")
+			case it == probe.Image && slices.Contains(t.Capabilities.Modalities, "image"):
+				t.Capabilities.Modalities = slices.DeleteFunc(slices.Clone(t.Capabilities.Modalities), func(m string) bool { return m == "image" })
+				notes = append(notes, name+": image input removed (probe failed)")
 			}
+		}
+		for _, x := range r.Results {
+			if x.Item != probe.Native || len(x.FailedKeys) == 0 || t.Native == nil {
+				continue
+			}
+			native := maps.Clone(t.Native)
+			for _, k := range x.FailedKeys {
+				if _, ok := native[k]; ok {
+					delete(native, k)
+					notes = append(notes, name+": native "+k+" removed (probe failed)")
+				}
+			}
+			t.Native = native
 		}
 		doc.Targets[name] = t
 	}

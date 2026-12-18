@@ -31,6 +31,8 @@ func providerCmd(args []string) error {
 		return providerAdd(args[1:])
 	case "test":
 		return providerTest(args[1:])
+	case "models":
+		return providerModels(args[1:])
 	case "promote":
 		return providerPromote(args[1:])
 	case "disable":
@@ -135,7 +137,7 @@ func providerAdd(args []string) error {
 	var s release.ProviderSpec
 	f.fs.StringVar(&s.Dialect, "dialect", "openai", "dialect (zrctl dialect list)")
 	f.fs.StringVar(&s.BaseURL, "base-url", "", "upstream base URL")
-	models := f.fs.String("models", "", "comma-separated upstream model ids")
+	models := f.fs.String("models", "", "comma-separated upstream model ids (may be empty: list them later with zrctl provider models)")
 	tags := f.fs.String("tags", "", "comma-separated tags for stage selectors")
 	f.fs.StringVar(&s.FaultDomain, "fault-domain", "", "fault domain (default: provider name)")
 	f.fs.StringVar(&s.SubmitSemantics, "submit-semantics", "", "stateless (default), billed_once or creates_job")
@@ -153,7 +155,7 @@ func providerAdd(args []string) error {
 	}
 	defer f.close()
 	if len(pos) != 1 {
-		return errors.New("usage: zrctl provider add NAME --base-url URL --models m1,m2 [--keys-stdin] ...")
+		return errors.New("usage: zrctl provider add NAME --base-url URL [--models m1,m2] [--keys-stdin] ...")
 	}
 	s.Name, s.Models, s.Tags = pos[0], splitList(*models), splitList(*tags)
 	if s.DialectVars, err = parseVars(*vars); err != nil {
@@ -257,7 +259,7 @@ func pickInstance(f *ctl) (string, error) {
 func providerTest(args []string) error {
 	f := newCtl("provider test")
 	targets := f.fs.String("targets", "", "comma-separated targets (default: all of the provider's)")
-	items := f.fs.String("items", "", "comma-separated items: auth,chat,stream,json,tools,invalid,latency (default: all but tools)")
+	items := f.fs.String("items", "", "comma-separated items: auth,chat,stream,json,tools,image,native,invalid,latency,embed (default: all but tools)")
 	samples := f.fs.Int("samples", 3, "latency samples")
 	via := f.fs.String("via", "", "gateway admin URL to run the probe on (default: a live instance)")
 	jsonOut := f.fs.Bool("json", false, "JSON output")
@@ -315,6 +317,123 @@ func providerTest(args []string) error {
 		fmt.Println("Failed capabilities are removed on promote; failed auth/chat/invalid block promotion (--force overrides).")
 	}
 	return nil
+}
+
+// providerModels lists the provider's upstream models (through a live
+// gateway, which can open the keys) and optionally adds targets for them.
+func providerModels(args []string) error {
+	f := newCtl("provider models")
+	add := f.fs.String("add", "", "comma-separated models to add as targets")
+	addNew := f.fs.Bool("add-new", false, "add a target for every listed model that has none")
+	force := f.fs.Bool("force", false, "add targets to a provider that takes traffic")
+	via := f.fs.String("via", "", "gateway admin URL to run the listing on (default: a live instance)")
+	note := f.fs.String("note", "", "release note")
+	dryRun := f.fs.Bool("dry-run", false, "show the change without publishing")
+	jsonOut := f.fs.Bool("json", false, "JSON output")
+	pos, err := f.parse(args)
+	if err != nil {
+		return err
+	}
+	defer f.close()
+	if len(pos) != 1 {
+		return errors.New("usage: zrctl provider models NAME [--add m1,m2 | --add-new] [--force]")
+	}
+	name := pos[0]
+	base := *via
+	if base == "" {
+		if base, err = pickInstance(f); err != nil {
+			return err
+		}
+	}
+	ids, err := probe.RemoteModels(context.Background(), base, name)
+	if err != nil {
+		return err
+	}
+	cur, _, err := f.manager().Current(f.ctx)
+	if err != nil {
+		return err
+	}
+	var doc config.Document
+	if cur.Release != "" {
+		data, err := f.manager().Document(f.ctx, cur.Release)
+		if err != nil {
+			return err
+		}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return err
+		}
+	}
+	cands := release.DescribeModels(&doc, name, ids)
+	var toAdd []string
+	if *addNew {
+		for _, c := range cands {
+			if c.Target == "" {
+				toAdd = append(toAdd, c.ID)
+			}
+		}
+	}
+	listed := map[string]bool{}
+	for _, id := range ids {
+		listed[id] = true
+	}
+	for _, m := range splitList(*add) {
+		if !listed[m] {
+			fmt.Fprintf(os.Stderr, "warning: %s is not in the upstream list\n", m)
+		}
+		toAdd = append(toAdd, m)
+	}
+	if len(toAdd) == 0 {
+		if *jsonOut {
+			return printJSON(cands)
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "MODEL\tTARGET\tLIBRARY\tCAPABILITIES")
+		for _, c := range cands {
+			caps := strings.Join(c.Modalities, ",")
+			for _, x := range []struct {
+				on   bool
+				name string
+			}{{c.JSON, "json"}, {c.Tools, "tools"}, {c.Embedding, "embedding"}} {
+				if x.on {
+					caps += " " + x.name
+				}
+			}
+			caps = strings.TrimSpace(caps)
+			if c.Library == "" {
+				caps = "text (not in the library)"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", c.ID, orDash(c.Target), orDash(c.Library), caps)
+		}
+		_ = w.Flush()
+		fmt.Printf("%d models. Add targets with --add m1,m2 or --add-new.\n", len(cands))
+		return nil
+	}
+	var notes []string
+	d, err := f.manager().Derive(f.ctx, func(doc *config.Document) error {
+		var err error
+		notes, err = release.AddModels(doc, name, toAdd, *force)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, n := range notes {
+		fmt.Println("note:", n)
+	}
+	if err := publishDraft(f, d, "models", name, *note, *dryRun); err != nil {
+		return err
+	}
+	if !*dryRun {
+		fmt.Printf("Next: zrctl provider test %s\n", name)
+	}
+	return nil
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func providerPromote(args []string) error {
