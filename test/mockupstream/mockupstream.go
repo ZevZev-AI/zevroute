@@ -186,7 +186,7 @@ func (s *Server) Handler() http.Handler {
 	// {"input": {"prompt", "system"}, "parameters": {...}} answers
 	// {"output": {"segments": [{"text"}], "stop": "END"}, "meter": {"in", "out"}}.
 	mux.HandleFunc("POST /generic/{model}", s.generic)
-	mux.HandleFunc("POST /v1beta/models/{call}", func(w http.ResponseWriter, r *http.Request) {
+	geminiCall := func(w http.ResponseWriter, r *http.Request) {
 		model, method, ok := strings.Cut(r.PathValue("call"), ":")
 		if ok && method == "batchEmbedContents" {
 			s.embed(w, r, gemini, model)
@@ -202,7 +202,10 @@ func (s *Server) Handler() http.Handler {
 		}
 		r.Header.Set("X-Mock-Stream", strconv.FormatBool(method == "streamGenerateContent"))
 		s.serve(w, r, gemini, model)
-	})
+	}
+	mux.HandleFunc("POST /v1beta/models/{call}", geminiCall)
+	// The same API on a cloud platform: project and location in the path.
+	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/google/models/{call}", geminiCall)
 	// Gemini explicit context caches.
 	mux.HandleFunc("POST /v1beta/cachedContents", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)

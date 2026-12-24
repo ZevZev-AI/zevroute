@@ -24,6 +24,18 @@ type Rendered struct {
 
 	fam     family
 	dialect *config.CDialect
+	// token is an OAuth exchange the client completes before sending; the
+	// header it fills is absent from Header until then.
+	token *tokenRequest
+}
+
+// TokenAuth names the token exchange the client performs before sending
+// (service_account or client_credentials), or "" when Header is complete.
+func (r Rendered) TokenAuth() string {
+	if r.token == nil {
+		return ""
+	}
+	return r.token.auth.Type
 }
 
 func familyFor(name string) family {
@@ -159,7 +171,7 @@ func Render(call Call) (Rendered, error) {
 	}
 	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
 
-	h, u, err := authorize(fam, d, prov, call.Key.Value, u, fh)
+	h, u, tok, err := authorize(fam, d, prov, call.Key.Value, u, fh)
 	if err != nil {
 		return Rendered{}, err
 	}
@@ -176,13 +188,14 @@ func Render(call Call) (Rendered, error) {
 	for k, vs := range call.Headers {
 		h[k] = vs
 	}
-	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d}, nil
+	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d, token: tok}, nil
 }
 
 // authorize builds the upstream headers for u: family headers fh, the
 // dialect's authentication with key, dialect headers and provider headers.
-// It returns u with any query authentication added.
-func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u string, fh http.Header) (http.Header, string, error) {
+// It returns u with any query authentication added, and the token exchange
+// still to complete for service_account and client_credentials.
+func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u string, fh http.Header) (http.Header, string, *tokenRequest, error) {
 	h := http.Header{}
 	for k, vs := range fh {
 		h[k] = vs
@@ -205,11 +218,18 @@ func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u st
 		}
 		u += sep + url.QueryEscape(auth.Name) + "=" + url.QueryEscape(auth.Prefix+key)
 	}
+	var tok *tokenRequest
+	if auth.Exchanges() {
+		var err error
+		if tok, err = newTokenRequest(auth, prov.Vars, key); err != nil {
+			return nil, "", nil, err
+		}
+	}
 	if d != nil {
 		for k, v := range d.Headers {
 			val, err := mapping.Template(v, prov.Vars)
 			if err != nil {
-				return nil, "", err
+				return nil, "", nil, err
 			}
 			h.Set(k, val)
 		}
@@ -217,7 +237,7 @@ func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u st
 	for k, v := range prov.Spec.Headers {
 		h.Set(k, v)
 	}
-	return h, u, nil
+	return h, u, tok, nil
 }
 
 // maxRuleBody bounds the body text error rules see.

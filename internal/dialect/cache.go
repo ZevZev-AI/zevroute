@@ -167,6 +167,9 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 	}
 	hreq.Header = rd.Header.Clone()
 	hreq.Header.Del("Accept")
+	if err := c.authorizeToken(ctx, hreq.Header, rd.token); err != nil {
+		return "", time.Time{}, err
+	}
 	resp, err := c.HTTP.Do(hreq)
 	if err != nil {
 		return "", time.Time{}, err

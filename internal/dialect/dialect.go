@@ -109,6 +109,8 @@ type Client struct {
 	// Plugins runs dialect plugins (nil: dialects with a plugin are sent
 	// without it, which the gateway never configures).
 	Plugins PluginHost
+
+	tokens tokenCache
 }
 
 // NewClient builds a client that never follows redirects or uses proxies.
@@ -166,6 +168,16 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		return time.Since(start)
 	}
 
+	if err := c.authorizeToken(ctx, rd.Header, rd.token); err != nil {
+		if parent.Err() != nil {
+			return Result{Class: outcome.Cancelled, Detail: "token"}
+		}
+		var te *TokenError
+		if errors.As(err, &te) {
+			return Result{Class: te.Class, Detail: te.Error()}
+		}
+		return Result{Class: classifyTransport(parent, err), Detail: "token"}
+	}
 	if err := c.pluginRequestHooks(ctx, &rd, call, stream); err != nil {
 		if parent.Err() != nil {
 			return Result{Class: outcome.Cancelled, Detail: "plugin"}

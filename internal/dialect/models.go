@@ -40,9 +40,12 @@ func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, key str
 		return nil, err
 	}
 	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
-	h, u, err := authorize(fam, d, prov, key, u, fh)
+	h, u, tok, err := authorize(fam, d, prov, key, u, fh)
 	if err != nil {
 		return nil, err
+	}
+	if err := c.authorizeToken(ctx, h, tok); err != nil {
+		return nil, fmt.Errorf("models endpoint: %w", err)
 	}
 	h.Set("Accept", "application/json")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)

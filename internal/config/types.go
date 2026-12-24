@@ -613,11 +613,36 @@ type DialectEndpoint struct {
 	EmbeddingsPath string `json:"embeddings_path,omitempty"`
 }
 
-// DialectAuth places the credential: bearer, header, query, basic or none.
+// DialectAuth places the credential: bearer, header, query, basic or none;
+// or, for service_account and client_credentials, exchanges it for a
+// short-lived OAuth access token that the gateway caches and refreshes.
 type DialectAuth struct {
 	Type   string `json:"type"`
 	Name   string `json:"name,omitempty"`
 	Prefix string `json:"prefix,omitempty"`
+	// TokenURL is the OAuth token endpoint; it may use dialect vars, e.g.
+	// https://login.example.com/{tenant}/oauth2/v2.0/token. For
+	// service_account it defaults to the key file's token_uri.
+	TokenURL string `json:"token_url,omitempty"`
+	// Scope is the space-separated scope requested with the token.
+	Scope string `json:"scope,omitempty"`
+	// Audience is sent as the audience parameter (client_credentials) or
+	// the JWT aud claim (service_account, default: the token URL).
+	Audience string `json:"audience,omitempty"`
+	// ClientAuth places client_credentials' id and secret: body (default)
+	// or basic.
+	ClientAuth string `json:"client_auth,omitempty"`
+}
+
+// Token-exchanging auth types.
+const (
+	AuthServiceAccount    = "service_account"
+	AuthClientCredentials = "client_credentials"
+)
+
+// Exchanges reports whether the credential is exchanged for a token.
+func (a DialectAuth) Exchanges() bool {
+	return a.Type == AuthServiceAccount || a.Type == AuthClientCredentials
 }
 
 // DialectModel rewrites the target model before sending: Map renames exact

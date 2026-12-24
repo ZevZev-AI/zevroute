@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M4（Dashboard）**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M7**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -120,7 +120,7 @@ Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族*
 
 内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：
 
-- 通用：`openai`、`anthropic`、`gemini`、`azure-openai`、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+- 通用：`openai`、`anthropic`、`gemini`、`azure-openai`、`vertex-gemini`（云平台上的 Gemini，服务账号鉴权，见下文）、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
 - 厂商：`deepseek`、`dashscope`（阿里云百炼兼容模式）、`moonshot`、`zhipu`（智谱 GLM v4）、`mistral`。它们在 `openai` 基础上补了各家的错误码：余额耗尽或欠费会冷却当前 Key 并换 Key，内容审核拒绝归为 `content_filtered`，限流和过载归为 `overloaded`。
 
 Release 里可以定义自己的方言，或用同名方言覆盖内置方言（`extends` 自己即可在内置版本上追加）：
@@ -130,7 +130,7 @@ dialects:
   relay-gemini:
     extends: gemini                         # 继承：请求映射按"父在前"执行，错误规则按"子在前"匹配
     endpoint: {path: "/v1beta/models/{model}:generateContent", stream_path: "/v1beta/models/{model}:streamGenerateContent?alt=sse"}
-    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none
+    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none | service_account | client_credentials
     headers: {X-Region: "{region}"}
     vars: {region: tokyo}                   # Provider 可用 dialect_vars 覆盖
     model: {template: "relay/{model}", map: {flash: gemini-flash-002}}
@@ -153,6 +153,40 @@ providers:
 - CEL 在沙箱里执行，每次求值都有成本上限；条件求值出错按"未命中"处理。
 - 模板里引用未定义的变量、方言继承成环、敏感请求头写进 `headers` 都会在发布校验时被拒绝。
 - `zrctl dialect render --config FILE --target T [--scene S] [--native k=v] [--stream]` 会打印该目标实际会发出的请求（URL、请求头、请求体，凭据用占位符代替），方便调试方言。
+
+### 服务账号与 OAuth 鉴权
+
+有些上游不收固定 Key，而要求先用服务账号或应用凭据换一个短期 access token。方言的 `auth` 支持两种换取方式，网关负责换取、缓存和提前刷新：
+
+| `auth.type` | 凭据内容 | 换取方式 |
+|---|---|---|
+| `service_account` | 服务账号的 JSON 密钥文件（`client_email`、`private_key`、`private_key_id`、`token_uri`） | 用私钥签一个 RS256 JWT，按 JWT bearer 授权（RFC 7523）向 `token_url`（默认取密钥文件里的 `token_uri`）换 token |
+| `client_credentials` | `{"client_id": "...", "client_secret": "..."}` 或 `id:secret` | OAuth client credentials 授权；`client_auth: body`（默认，id 和 secret 放表单）或 `basic` |
+
+```yaml
+dialects:
+  entra-openai:
+    extends: azure-openai
+    auth: {type: client_credentials, token_url: "https://login.example.com/{tenant}/oauth2/v2.0/token", scope: "https://cognitiveservices.example.com/.default"}
+providers:
+  vertex:
+    dialect: vertex-gemini            # 内置：auth: {type: service_account, scope: .../cloud-platform}
+    base_url: https://us-central1-aiplatform.googleapis.com
+    dialect_vars: {project: my-project, location: us-central1}
+    credentials: [{ref: "secret://vertex-sa", alias: sa}]   # 整个 JSON 密钥文件作为一把凭据
+  entra:
+    dialect: entra-openai
+    base_url: https://my-resource.example.com
+    dialect_vars: {tenant: my-tenant}
+    credentials: [{ref: "secret://entra-app"}]
+```
+
+- `token_url`、`audience` 可以引用方言变量；`scope` 是空格分隔的 scope 列表，`audience` 用于需要它的授权服务器（`service_account` 时作为 JWT 的 `aud`，默认等于 token 地址）。
+- token 默认放在 `Authorization: Bearer`；设置 `name` / `prefix` 可以换成别的请求头。
+- 缓存按"凭据 + token 地址 + scope"区分，同一份凭据同时只有一个换取请求；到期前（剩余寿命的 1/5，介于 10 秒到 5 分钟）刷新。刷新失败而旧 token 尚未过期时继续用旧 token。
+- 换取失败的计数方式：授权服务器拒绝（4xx，如 `invalid_client`）记为 `upstream_auth`，和 Key 失效一样冷却这把凭据并换 Key，30 秒内不再重试；授权服务器 429 记为 `overloaded`；不可达或 5xx 记为 `connect_failed`，请求从未发到模型上游，按兜底链继续。trace 里只记录 OAuth 错误码，不记录响应正文，避免回显凭据。
+- 这类凭据同样可以密封进托管密钥库：`zrctl provider add` 用 `--keys-from-env VAR` 读整段 JSON（可以多行）；`--keys-stdin` 按行读取，JSON 密钥文件要先压成一行（`jq -c . key.json`）。探测和模型列表使用同一套换取逻辑。`zrctl dialect render` 会注明"发送前由网关换取 token"。
+- `vertex-gemini` 只覆盖对话（含流式）；Embedding 和显式上下文缓存的接口路径与 AI Studio 不同，暂不支持。
 
 ### generic_json：非 OpenAI 形状的 HTTP 接口
 
@@ -411,6 +445,16 @@ zevroute console --listen 127.0.0.1:9300 --etcd http://127.0.0.1:2379 --users us
 # 加 --prometheus http://prometheus:9090 才有趋势图、漏斗和成本；不加时只显示实例实时状态与 trace
 ```
 
+小规模部署可以让网关和 Console 跑在同一个进程里：
+
+```bash
+zevroute serve --etcd http://127.0.0.1:2379 --callers callers.yaml \
+  --with-console --console-listen 127.0.0.1:9300 --console-users users.yaml
+# Console 的其他参数同样带 console- 前缀：--console-tls-cert / --console-tls-key / --console-prometheus
+```
+
+单进程模式下 Console 与网关共用 etcd 连接，其余行为与独立进程完全一致（同样通过实例注册找到网关 admin 地址，同样只持有公钥）。Console 监听独立端口，不会出现在业务 API 端口上；生产环境仍建议分开部署，避免 Console 与数据面一起暴露在业务网络里。
+
 Console 通过 etcd 里的实例注册找到各网关的 admin 地址（`serve --advertise-admin`），实时汇总熔断、进行中请求、冷却中的 Key 和请求 trace；历史数据来自 Prometheus。
 
 观测页：
@@ -638,7 +682,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项 | `serve --with-console` 单进程模式；方言里的服务账号鉴权；大媒体流式上传 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言 | 大媒体流式上传；SigV4 签名鉴权；音频 / 视频探测样本 |
 
 ## 许可
 

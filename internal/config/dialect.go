@@ -84,7 +84,8 @@ func BuiltinDialects() map[string]string {
 	return out
 }
 
-var authTypes = map[string]bool{"bearer": true, "header": true, "query": true, "basic": true, "none": true}
+var authTypes = map[string]bool{"bearer": true, "header": true, "query": true, "basic": true, "none": true,
+	AuthServiceAccount: true, AuthClientCredentials: true}
 
 // dialectResolver flattens extends chains across release and built-in
 // dialects, compiling each once.
@@ -243,10 +244,27 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	if s.Auth != nil {
 		a := *s.Auth
 		if !authTypes[a.Type] {
-			e.add("%s: auth type must be bearer, header, query, basic or none", where)
+			e.add("%s: auth type must be bearer, header, query, basic, none, service_account or client_credentials", where)
 		}
 		if (a.Type == "header" || a.Type == "query") && a.Name == "" {
 			e.add("%s: auth %s needs a name", where, a.Type)
+		}
+		switch {
+		case a.Exchanges():
+			if a.Type == AuthClientCredentials && a.TokenURL == "" {
+				e.add("%s: auth client_credentials needs token_url", where)
+			}
+			if a.Type == AuthServiceAccount && a.Scope == "" && a.Audience == "" {
+				e.add("%s: auth service_account needs a scope or an audience", where)
+			}
+			if a.TokenURL != "" && !strings.HasPrefix(a.TokenURL, "https://") && !strings.HasPrefix(a.TokenURL, "http://") {
+				e.add("%s: auth token_url must be an http(s) URL", where)
+			}
+			if a.ClientAuth != "" && (a.Type != AuthClientCredentials || (a.ClientAuth != "body" && a.ClientAuth != "basic")) {
+				e.add("%s: auth client_auth is body or basic, for client_credentials", where)
+			}
+		case a.TokenURL != "" || a.Scope != "" || a.Audience != "" || a.ClientAuth != "":
+			e.add("%s: token_url, scope, audience and client_auth are for service_account and client_credentials", where)
 		}
 		d.Auth = &a
 	}
