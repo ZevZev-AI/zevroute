@@ -80,7 +80,7 @@ func Main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: zevroute serve [flags] | zevroute shadow-worker --shadow-sink URL [flags] | zevroute console [flags] | zevroute version")
+	fmt.Fprintln(os.Stderr, "usage: zevroute serve [--with-console] [flags] | zevroute shadow-worker --shadow-sink URL [flags] | zevroute console [flags] | zevroute version")
 	os.Exit(2)
 }
 
@@ -154,6 +154,12 @@ func serve(role string, args []string) error {
 	otelEndpoint := fs.String("otel-endpoint", "", "OTLP/HTTP collector URL for OpenTelemetry traces, e.g. http://otel-collector:4318 (empty: off)")
 	otelSample := fs.Float64("otel-sample", 1, "share of root requests traced, (0, 1]; a sampled caller trace context is always followed")
 	otelHeaders := fs.String("otel-headers", "", "comma-separated k=v headers for the collector; a value may be env://VAR")
+	var withConsole *bool
+	var co consoleFlags
+	if !worker {
+		withConsole = fs.Bool("with-console", false, "also serve the Console in this process (small deployments; needs --etcd and --console-users)")
+		co = addConsoleFlags(fs, "console-")
+	}
 	_ = fs.Parse(args)
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -169,6 +175,10 @@ func serve(role string, args []string) error {
 	}
 	if *secretsKey != "" && *etcdEndpoints == "" {
 		return errors.New("--secrets-key needs --etcd")
+	}
+	consoleOn := withConsole != nil && *withConsole
+	if consoleOn && (*etcdEndpoints == "" || *co.users == "") {
+		return errors.New("--with-console needs --etcd and --console-users")
 	}
 	var callers []server.Caller
 	if !worker {
@@ -245,18 +255,10 @@ func serve(role string, args []string) error {
 			kickRegistrar()
 		},
 	}
+	var cli *clientv3.Client
 	if *etcdEndpoints != "" {
-		cfg := clientv3.Config{Endpoints: strings.Split(*etcdEndpoints, ","), DialTimeout: 5 * time.Second, Logger: nil}
-		if *etcdCA != "" {
-			tlsCfg, err := etcdTLS(*etcdCA, *etcdCert, *etcdKey)
-			if err != nil {
-				return err
-			}
-			cfg.TLS = tlsCfg
-		}
-		cli, err := clientv3.New(cfg)
-		if err != nil {
-			return fmt.Errorf("etcd: %w", err)
+		if cli, err = etcdClient(*etcdEndpoints, *etcdCA, *etcdCert, *etcdKey); err != nil {
+			return err
 		}
 		defer cli.Close()
 		loader.KV = store.EtcdKV{Client: cli}
@@ -430,7 +432,15 @@ func serve(role string, args []string) error {
 		srv.Shadow.Sink = stream
 	}
 	admin := &http.Server{Addr: *adminListen, Handler: srv.AdminHandler(), ReadHeaderTimeout: 10 * time.Second}
-	errs := make(chan error, 2)
+	errs := make(chan error, 3)
+	var consoleSrv *http.Server
+	if consoleOn {
+		// The Console talks to etcd and to gateways' admin APIs exactly as
+		// a separate process would; it only shares the etcd client.
+		if consoleSrv, err = startConsole(co, cli, *etcdPrefix, log, errs); err != nil {
+			return fmt.Errorf("--console-%w", err)
+		}
+	}
 	go func() { errs <- admin.ListenAndServe() }()
 	var api *http.Server
 	if worker {
@@ -462,6 +472,9 @@ func serve(role string, args []string) error {
 	defer cancel()
 	if api != nil {
 		_ = api.Shutdown(sctx)
+	}
+	if consoleSrv != nil {
+		_ = consoleSrv.Shutdown(sctx)
 	}
 	_ = admin.Shutdown(sctx)
 	stop() // deregister from the instance registry
