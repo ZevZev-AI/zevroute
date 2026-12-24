@@ -11,12 +11,15 @@ interface Provider {
   targets: { name: string; model: string; capabilities: { modalities?: string[]; json?: boolean; tools?: boolean; no_stream?: boolean }; probe?: ProbeReport }[];
 }
 
+interface ModelCandidate { id: string; target?: string; library?: string; modalities?: string[]; json?: boolean; tools?: boolean; embedding?: boolean }
+
 const statusOf = (s: string) => (s === 'enabled' ? 'good' : s === 'canary' ? 'warning' : s === 'disabled' ? 'critical' : 'neutral');
 
 export function Channels({ me }: { me: Me }) {
   const { data, error, reload } = useData<Provider[]>('/api/providers', []);
   const dialects = useData<string[]>('/api/dialects', []);
   const [probe, setProbe] = useState<{ name: string; reports?: ProbeReport[] } | null>(null);
+  const [models, setModels] = useState<{ name: string; status: string; list?: ModelCandidate[] } | null>(null);
   const { run, busy } = useAction();
   const toast = useToast();
   const test = (name: string) =>
@@ -25,6 +28,12 @@ export function Channels({ me }: { me: Me }) {
       const reports = await api<ProbeReport[]>('POST', `/api/providers/${encodeURIComponent(name)}/test`, {});
       setProbe({ name, reports });
       reload();
+    });
+  const listModels = (p: Provider) =>
+    run(async () => {
+      setModels({ name: p.name, status: p.status });
+      const list = await api<ModelCandidate[]>('POST', `/api/providers/${encodeURIComponent(p.name)}/models`, {});
+      setModels({ name: p.name, status: p.status, list });
     });
   const setStatus = (name: string, status: string) =>
     run(async () => {
@@ -84,6 +93,7 @@ export function Channels({ me }: { me: Me }) {
                   {can(me, 'operator') && (
                     <div className="actions">
                       <button disabled={busy} onClick={() => test(p.name)}>探测</button>
+                      <button disabled={busy} onClick={() => listModels(p)}>模型</button>
                       {can(me, 'admin') && p.status !== 'canary' && p.status !== 'enabled' && <button disabled={busy} onClick={() => setStatus(p.name, 'canary')}>灰度</button>}
                       {can(me, 'admin') && p.status !== 'enabled' && <button disabled={busy} onClick={() => setStatus(p.name, 'enabled')}>启用</button>}
                       {p.status !== 'disabled' && <button className="danger" disabled={busy} onClick={() => setStatus(p.name, 'disabled')}>下架</button>}
@@ -95,6 +105,7 @@ export function Channels({ me }: { me: Me }) {
           </tbody>
         </table>
       </div>
+      {models && <ModelList me={me} state={models} onDone={() => { setModels(null); reload(); }} />}
       {probe && (
         <div style={{ marginTop: 12 }}>
           <Card title={`探测 ${probe.name}`}>
@@ -145,7 +156,7 @@ function AddProvider({ dialects, onDone }: { dialects: string[]; onDone: () => v
           <select value={f.dialect} onChange={e => set('dialect', e.target.value)}>{dialects.map(d => <option key={d}>{d}</option>)}</select>
         </label>
         {field('base_url', 'Base URL', { required: true, placeholder: 'https://api.example.com/v1' })}
-        {field('models', '模型（逗号分隔）', { required: true, placeholder: 'gpt-4o-mini, vendor-large' })}
+        {field('models', '模型（逗号分隔，可留空）', { placeholder: '留空则创建后点「模型」拉取上游列表' })}
         {field('tags', '标签', { placeholder: 'discount' })}
         {field('weight', '权重', { type: 'number', min: 0, max: 10000 })}
         {field('priority', '优先级', { type: 'number', min: -1000, max: 1000 })}
@@ -167,5 +178,62 @@ function AddProvider({ dialects, onDone }: { dialects: string[]; onDone: () => v
       </div>
       {diff && <div style={{ marginTop: 10 }}><DiffView changes={diff} /></div>}
     </form>
+  );
+}
+
+function ModelList({ me, state, onDone }: { me: Me; state: { name: string; status: string; list?: ModelCandidate[] }; onDone: () => void }) {
+  const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const { run, busy } = useAction();
+  const toast = useToast();
+  const live = state.status === 'enabled' || state.status === 'canary' || state.status === '';
+  const chosen = Object.keys(picked).filter(k => picked[k]);
+  const add = () =>
+    run(async () => {
+      const path = `/api/providers/${encodeURIComponent(state.name)}/models/add`;
+      const force = live;
+      if (force && !confirm(`${state.name} 正在接流量（${state.status}）：新 Target 可能在探测前就被标签选择器选中。仍要添加吗？（会记入审计）`)) return;
+      const preview = await api('POST', path, { models: chosen, force, dry_run: true });
+      const notes = (preview.notes || []).join('\n');
+      if (!confirm(`为 ${state.name} 添加 ${chosen.length} 个 Target，基于 ${preview.base} 生成新 Release：\n\n` +
+        preview.diff.map((c: DiffChange) => `${c.kind} ${c.path}`).join('\n') + (notes ? '\n\n' + notes : '') + '\n\n确认发布？')) return;
+      const res = await api('POST', path, { models: chosen, force });
+      toast(`已发布 ${res.release}；下一步：探测新 Target`);
+      onDone();
+    });
+  return (
+    <div style={{ marginTop: 12 }}>
+      <Card title={`上游模型 ${state.name}`}>
+        {!state.list ? <Empty>正在通过网关拉取模型列表…</Empty> : state.list.length === 0 ? <Empty>上游没有返回模型</Empty> : (
+          <>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th></th><th>模型</th><th>已有 Target</th><th>能力库</th><th>能力（预填）</th></tr></thead>
+                <tbody>
+                  {state.list.map(m => {
+                    const caps = [...(m.modalities || [])];
+                    if (m.json) caps.push('json');
+                    if (m.tools) caps.push('tools');
+                    if (m.embedding) caps.push('embedding');
+                    return (
+                      <tr key={m.id}>
+                        <td><input type="checkbox" aria-label={`选择 ${m.id}`} disabled={!!m.target} checked={!!picked[m.id]} onChange={e => setPicked(x => ({ ...x, [m.id]: e.target.checked }))} /></td>
+                        <td className="mono">{m.id}</td>
+                        <td>{m.target ? <span className="mono">{m.target}</span> : <span className="hint">—</span>}</td>
+                        <td>{m.library || <span className="hint">未收录（按纯文本预填）</span>}</td>
+                        <td className="hint">{caps.join(', ') || 'text'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button className="primary" disabled={busy || chosen.length === 0 || (live && !can(me, 'admin'))} onClick={add}>添加选中（{chosen.length}）</button>
+              <span className="hint">{live ? '渠道正在接流量：需要管理员确认' : '新 Target 随渠道处于 ' + state.status + '，不接流量；添加后再探测'}</span>
+            </div>
+          </>
+        )}
+      </Card>
+    </div>
   );
 }

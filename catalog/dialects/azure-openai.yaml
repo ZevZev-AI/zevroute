@@ -3,6 +3,8 @@ extends: openai
 endpoint:
   path: "/openai/deployments/{model}/chat/completions?api-version={api_version}"
 auth: {type: header, name: api-key}
+# Targets name deployments, which the data-plane model list does not show.
+models_endpoint: {disabled: true}
 vars: {api_version: "2024-10-21"}
 request:
   # Azure takes the model from the deployment path.

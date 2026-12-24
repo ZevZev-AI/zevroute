@@ -322,7 +322,7 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		d.Errors = append(d.Errors, CErrorRule{When: cond, Class: c, Detail: rule.Detail, RetryAfterHeader: rule.RetryAfterHeader,
 			KeyCooldown: ms(rule.KeyCooldownMS), On2xx: rule.On2xx})
 	}
-	if m := s.ModelsEndpoint; m != nil {
+	if m := s.ModelsEndpoint; m != nil && !m.Disabled {
 		d.Models = m
 		if !strings.HasPrefix(m.Path, "/") {
 			e.add("%s: models_endpoint.path must start with /", where)

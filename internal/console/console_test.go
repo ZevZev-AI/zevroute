@@ -160,6 +160,21 @@ func TestOnboardSwitchAndRelease(t *testing.T) {
 	if code, _, _ := c.do(operatorTok, "POST", "/api/providers/acme/test", nil); code != 503 {
 		t.Fatalf("probe without gateway: %d", code)
 	}
+	if code, _, _ := c.do(operatorTok, "POST", "/api/providers/acme/models", nil); code != 503 {
+		t.Fatalf("models without gateway: %d", code)
+	}
+	// acme takes traffic now: adding targets needs force, and force needs admin.
+	more := map[string]any{"models": []string{"gpt-4o"}}
+	if code, res, _ := c.do(operatorTok, "POST", "/api/providers/acme/models/add", more); code != 400 || !strings.Contains(res["error"].(string), "before they are probed") {
+		t.Fatalf("add models to enabled: %d %v", code, res)
+	}
+	more["force"] = true
+	if code, _, _ := c.do(operatorTok, "POST", "/api/providers/acme/models/add", more); code != 403 {
+		t.Fatalf("operator force: %d", code)
+	}
+	if code, res, _ := c.do(adminTok, "POST", "/api/providers/acme/models/add", more); code != 200 || res["release"] == nil || !strings.Contains(mustJSON(res["notes"]), "acme-gpt-4o") {
+		t.Fatalf("admin force: %d %v", code, res)
+	}
 
 	// Switches: validated against the active release, audited, deletable.
 	code, res, _ = c.do(operatorTok, "POST", "/api/switches", map[string]any{"type": "disable_target", "target": "nope", "reason": "x"})

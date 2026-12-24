@@ -159,11 +159,31 @@ func Render(call Call) (Rendered, error) {
 	}
 	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
 
-	h := http.Header{}
-	h.Set("Content-Type", "application/json")
-	if stream {
+	h, u, err := authorize(fam, d, prov, call.Key.Value, u, fh)
+	if err != nil {
+		return Rendered{}, err
+	}
+	// Dialect and provider headers may override these defaults.
+	if h.Get("Content-Type") == "" {
+		h.Set("Content-Type", "application/json")
+	}
+	if stream && h.Get("Accept") == "" {
 		h.Set("Accept", "text/event-stream")
 	}
+	for k, v := range call.Target.Spec.Headers {
+		h.Set(k, v)
+	}
+	for k, vs := range call.Headers {
+		h[k] = vs
+	}
+	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d}, nil
+}
+
+// authorize builds the upstream headers for u: family headers fh, the
+// dialect's authentication with key, dialect headers and provider headers.
+// It returns u with any query authentication added.
+func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u string, fh http.Header) (http.Header, string, error) {
+	h := http.Header{}
 	for k, vs := range fh {
 		h[k] = vs
 	}
@@ -171,7 +191,6 @@ func Render(call Call) (Rendered, error) {
 	if d != nil && d.Auth != nil {
 		auth = *d.Auth
 	}
-	key := call.Key.Value
 	switch auth.Type {
 	case "bearer":
 		h.Set("Authorization", "Bearer "+key)
@@ -188,9 +207,9 @@ func Render(call Call) (Rendered, error) {
 	}
 	if d != nil {
 		for k, v := range d.Headers {
-			val, err := mapping.Template(v, vars)
+			val, err := mapping.Template(v, prov.Vars)
 			if err != nil {
-				return Rendered{}, err
+				return nil, "", err
 			}
 			h.Set(k, val)
 		}
@@ -198,13 +217,7 @@ func Render(call Call) (Rendered, error) {
 	for k, v := range prov.Spec.Headers {
 		h.Set(k, v)
 	}
-	for k, v := range call.Target.Spec.Headers {
-		h.Set(k, v)
-	}
-	for k, vs := range call.Headers {
-		h[k] = vs
-	}
-	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d}, nil
+	return h, u, nil
 }
 
 // maxRuleBody bounds the body text error rules see.

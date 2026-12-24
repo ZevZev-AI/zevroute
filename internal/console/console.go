@@ -149,6 +149,8 @@ func (s *Server) Handler() http.Handler {
 	api("GET /api/providers", Viewer, s.providers)
 	api("POST /api/providers", Operator, s.addProvider)
 	api("POST /api/providers/{name}/test", Operator, s.testProvider)
+	api("POST /api/providers/{name}/models", Operator, s.providerModels)
+	api("POST /api/providers/{name}/models/add", Operator, s.addModels)
 	api("POST /api/providers/{name}/status", Operator, s.providerStatus)
 	api("GET /api/switches", Viewer, s.switches)
 	api("POST /api/switches", Operator, s.setSwitch)
@@ -445,6 +447,80 @@ func (s *Server) addProvider(r *http.Request) (any, error) {
 	return s.finish(r.Context(), d, notes, "add", in.Name, in.Note, u, in.DryRun)
 }
 
+// liveGateway returns the admin URL of an instance on the active release;
+// only gateways can open managed secrets.
+func (s *Server) liveGateway(ctx context.Context, what string) (string, error) {
+	st, err := s.manager().Status(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, i := range st.Instances {
+		if i.Release == st.Active.Release && i.Admin != "" {
+			return instance.AdminURL(i), nil
+		}
+	}
+	return "", &httpError{http.StatusServiceUnavailable, "no live gateway on the active release to " + what}
+}
+
+// activeDocument returns the active release's document.
+func (s *Server) activeDocument(ctx context.Context) (config.Document, error) {
+	var doc config.Document
+	cur, _, err := s.manager().Current(ctx)
+	if err != nil || cur.Release == "" {
+		return doc, err
+	}
+	data, err := s.manager().Document(ctx, cur.Release)
+	if err != nil {
+		return doc, err
+	}
+	return doc, yaml.Unmarshal(data, &doc)
+}
+
+// providerModels lists the provider's upstream models through a live
+// gateway, annotated with existing targets and the capability library.
+func (s *Server) providerModels(r *http.Request) (any, error) {
+	name := r.PathValue("name")
+	admin, err := s.liveGateway(r.Context(), "list the models")
+	if err != nil {
+		return nil, err
+	}
+	ids, err := probe.RemoteModels(r.Context(), admin, name)
+	if err != nil {
+		return nil, &httpError{http.StatusBadGateway, err.Error()}
+	}
+	doc, err := s.activeDocument(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	return release.DescribeModels(&doc, name, ids), nil
+}
+
+func (s *Server) addModels(r *http.Request) (any, error) {
+	var in struct {
+		Models []string `json:"models"`
+		Force  bool     `json:"force,omitempty"`
+		Note   string   `json:"note,omitempty"`
+		DryRun bool     `json:"dry_run,omitempty"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	u, name := userOf(r), r.PathValue("name")
+	if in.Force && u.Role < Admin {
+		return nil, &httpError{http.StatusForbidden, "adding targets to a provider that takes traffic needs the admin role"}
+	}
+	var notes []string
+	d, err := s.manager().Derive(r.Context(), func(doc *config.Document) error {
+		var err error
+		notes, err = release.AddModels(doc, name, in.Models, in.Force)
+		return err
+	})
+	if err != nil {
+		return nil, badRequest("%v", err)
+	}
+	return s.finish(r.Context(), d, notes, "models", name, in.Note, u, in.DryRun)
+}
+
 func (s *Server) testProvider(r *http.Request) (any, error) {
 	var in struct {
 		Targets []string `json:"targets,omitempty"`
@@ -459,19 +535,9 @@ func (s *Server) testProvider(r *http.Request) (any, error) {
 	if _, err := probe.ParseItems(in.Items); err != nil {
 		return nil, badRequest("%v", err)
 	}
-	st, err := s.manager().Status(r.Context())
+	admin, err := s.liveGateway(r.Context(), "run the probe")
 	if err != nil {
 		return nil, err
-	}
-	admin := ""
-	for _, i := range st.Instances {
-		if i.Release == st.Active.Release && i.Admin != "" {
-			admin = instance.AdminURL(i)
-			break
-		}
-	}
-	if admin == "" {
-		return nil, &httpError{http.StatusServiceUnavailable, "no live gateway on the active release to run the probe"}
 	}
 	reports, err := probe.Remote(r.Context(), admin, r.PathValue("name"), in.Targets, in.Items, in.Samples)
 	if err != nil {

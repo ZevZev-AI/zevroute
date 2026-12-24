@@ -340,6 +340,12 @@ dialects:
 
 探测会产生少量真实调用费用，Console 会提示，并支持只测选定项目。探测结果不改变任何流量，只决定能力声明与是否允许晋级。
 
+实现约定（M6）：
+- 模型列表：网关管理端点 `POST /admin/models {"provider"}` 用渠道 Key 池里的一把 Key、按方言的鉴权方式调用 `models_endpoint`，用 `list` 路径（可带 `[*]`）取出 id，去掉 `strip_prefix`，去重排序后返回；只有网关能解开托管密钥，所以 `zrctl provider models` 与 Console 都经由在线网关调用。错误信息里不出现 Key。`models_endpoint` 随 `extends` 继承，子方言可用 `{disabled: true}` 关闭（`azure-openai` 如此，其 Target 是部署名）。
+- 发现结果标出已有 Target 与能力库条目；按模型添加 Target 时能力从能力库预填。渠道处于 `enabled` / `canary` 时添加需要显式 `force`（Console 需管理员），因为标签选择器可能在探测前就选中新 Target。`provider add` 允许不带模型。
+- 多模态探测当前只覆盖图片（`image`：32×32 内联 PNG；仅对声明 `image` 的非 Embedding、非 `generic_json` Target 执行），失败时晋级去掉 `image` 模态。音频 / 视频样本尚未实现。
+- 原生参数探测（`native`）：白名单每个参数单独发一次请求，取白名单第一个值；不限取值的参数用内置样例值（`thinking_budget`、`media_resolution`、`reasoning_effort`、`task_type`、`top_k`、`seed`），没有样例值的只报告未检查。当前只验证"被接受"，不验证"生效"。失败的参数记入 `failed_keys`，晋级时从白名单移除。
+
 #### 2.9.3 选择器：新渠道自动入池
 
 为了"上架即可被场景使用"而不必逐个场景改配置，Stage 的候选除了显式列出 Target，还可以用**选择器**：
@@ -437,7 +443,10 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
 
 `retryable=true` **只**在"请求从未提交到任何上游"时出现（准入拒绝、所有候选在发送前被过滤）。调用方据此决定能否换实例重试，避免把"上游可能已生成"的请求再次提交。
 
-后续协议：`/v1/messages`（Anthropic 兼容）、`/v1/responses`。
+**其他入口协议（M6）**：入口只做格式转换（`internal/compat`），路由、兜底、影子、指标与 trace 都复用聊天请求的同一条路径。
+
+- `POST /v1/messages`（Anthropic 兼容）：请求转成聊天请求（system → system 消息；文本 / 图片 / 文档块 → 对应内容片段；`tool_use` → `tool_calls`；`tool_result` → `role: tool` 消息，排在同一用户轮的其他内容之前；`thinking` → `zr_native.thinking_budget`）。非流式响应、SSE 事件（`message_start` … `message_stop`，工具参数为 `input_json_delta`）和错误体都转回 Messages 格式；上游流没有 `[DONE]` 但已给出结束原因时正常收尾，否则以 `event: error` 结束。鉴权额外接受 `x-api-key`。
+- `POST /v1/responses`（Responses 兼容，无状态子集）：`instructions` → system；`input` 条目按顺序展开，相邻的 `function_call` 合并为同一个 assistant 轮，`function_call_output` → `role: tool`；`text.format` → `response_format`；`reasoning.effort` → `zr_native.reasoning_effort`。网关不保存响应，`previous_response_id` / `conversation` / `item_reference` / `file_id` 一律拒绝。流式事件按输出条目依次 `added` → 增量 → `done`，最后 `response.completed`（或 `response.incomplete`），中途出错为 `response.failed`。
 
 **Embedding（M5 已实现）**：`POST /v1/embeddings`，请求与响应都是 OpenAI 格式（`input` 为字符串、字符串数组或 token 数组，`dimensions`、`encoding_format: float|base64`）。约定如下：
 
@@ -1165,6 +1174,7 @@ zevroute/
 | **M3 能力对齐** | 自适应份额 ramp、schedules、variants、提示词变体与 `set_headers`；WASM 插件宿主；`media` 预处理管线（本地 + 远端 + 溢出、`ObjectStore`）；上下文缓存；影子流量（inline + durable）；`IngressCodec`；`zrctl import` 与对齐报告（§16） | 既有配置转译后对齐报告无"不支持"项；决策回放一致率达标（§16.3） |
 | **M4 Dashboard** | Overview / Scenes / Targets / Plan Simulator / Request Explorer / Shadow / Audit（Channels / Switches / Releases 已在 M2） | 在 compose 环境中，用 mockupstream 注入故障，Dashboard 可看到兜底漏斗变化并通过开关止损 |
 | **M5 生态** | 对冲（`pick: hedged`）；OTel trace 导出；Helm chart；Embedding 场景（`/v1/embeddings`）；厂商内置方言；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联） | 各项端到端用例通过；Helm chart 在 `helm lint` 与 kubeconform 校验下通过；镜像以只读根文件系统运行时 chat、embeddings 与 OTLP 导出正常 |
+| **M6 接入面** | Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`，无状态子集）；上架时经网关拉取上游模型列表并按模型添加 Target；`image` / `native` 探测项 | 两种 SDK 形状的请求在跨协议兜底下返回各自格式（含流式与错误）；`zrctl provider models` 与 Console 能列出并添加模型 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

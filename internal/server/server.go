@@ -22,7 +22,9 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/internal/admission"
 	"github.com/ZevZev-AI/zevroute/internal/budget"
+	"github.com/ZevZev-AI/zevroute/internal/compat"
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/dialect"
 	"github.com/ZevZev-AI/zevroute/internal/executor"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
@@ -107,6 +109,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.chat)
 	mux.HandleFunc("POST /v1/embeddings", s.embeddings)
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serveSurface(w, r, compat.Messages) })
+	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) { s.serveSurface(w, r, compat.Responses) })
 	mux.HandleFunc("POST /v1/ingress/{codec}", s.ingress)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /health/ready", s.ready)
@@ -120,6 +124,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/traces", s.traces)
 	mux.HandleFunc("GET /admin/state", s.state)
 	mux.HandleFunc("POST /admin/probe", s.probe)
+	mux.HandleFunc("POST /admin/models", s.models)
 	mux.HandleFunc("GET /health/ready", s.ready)
 	return mux
 }
@@ -183,6 +188,47 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(reports)
 }
 
+// models lists the upstream models of a provider of the active snapshot
+// through its dialect's models_endpoint. Like the probe it runs here
+// because only gateways can open managed secrets.
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Provider string `json:"provider"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	snap := s.Snapshot()
+	if snap == nil {
+		http.Error(w, "no configuration loaded", http.StatusServiceUnavailable)
+		return
+	}
+	prov := snap.Providers[in.Provider]
+	if prov == nil {
+		http.Error(w, fmt.Sprintf("provider %q is not in release %s", in.Provider, snap.Release), http.StatusNotFound)
+		return
+	}
+	key, err := s.Executor.Keys.Pick(prov, nil, s.Now())
+	if err != nil {
+		http.Error(w, "no usable credential: "+err.Error(), http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	ids, err := s.Executor.Client.ListModels(ctx, prov, key.Value)
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, dialect.ErrNoModelsEndpoint) {
+			status = http.StatusUnprocessableEntity
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"provider": in.Provider, "release": snap.Release, "models": ids})
+}
+
 func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
 	if s.Snapshot() == nil || s.Admission.Draining() {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -192,11 +238,15 @@ func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) authenticate(r *http.Request) (string, bool) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	var got []byte
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		got = []byte(strings.TrimPrefix(h, "Bearer "))
+	} else if k := r.Header.Get("X-Api-Key"); k != "" {
+		// Anthropic SDKs send the key this way.
+		got = []byte(k)
+	} else {
 		return "", false
 	}
-	got := []byte(strings.TrimPrefix(h, "Bearer "))
 	name, ok := "", false
 	for _, c := range s.Callers {
 		if subtle.ConstantTimeCompare(got, []byte(c.Token)) == 1 {
@@ -255,6 +305,47 @@ func (s *Server) serveOpenAI(w http.ResponseWriter, r *http.Request, op string) 
 		in.routeKey = rk
 	}
 	s.handleChat(s.requestContext(r), w, in)
+}
+
+// serveSurface handles an endpoint that speaks another public API shape:
+// the body is translated to chat completions on the way in and the answer
+// back on the way out.
+func (s *Server) serveSurface(w http.ResponseWriter, r *http.Request, sf *compat.Surface) {
+	start := s.Now()
+	reqID := r.Header.Get("X-ZR-Request-Id")
+	if !requestIDPattern.MatchString(reqID) {
+		reqID = rand.Text()
+	}
+	w.Header().Set("X-ZR-Request-Id", reqID)
+	fail := func(status int, code, msg string) {
+		compat.WriteError(w, sf, status, compat.GatewayError{Code: code, Message: msg, RequestID: reqID})
+	}
+	caller, ok := s.authenticate(r)
+	if !ok {
+		fail(http.StatusUnauthorized, "unauthorized", "")
+		return
+	}
+	data, code := readBody(w, r)
+	if code != 0 {
+		fail(code, bodyErrorCode(code), "")
+		return
+	}
+	body, err := sf.Decode(data)
+	if err != nil {
+		fail(http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	var m struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &m)
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: body, op: config.OpChat}
+	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
+		in.routeKey = rk
+	}
+	cw := compat.NewWriter(w, sf, reqID, m.Model)
+	s.handleChat(s.requestContext(r), cw, in)
+	cw.Close()
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {

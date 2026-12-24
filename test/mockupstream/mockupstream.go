@@ -5,6 +5,7 @@
 package mockupstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,6 +42,11 @@ type Behavior struct {
 	// WrapErrors answers errors with HTTP 200 and an error object in the body,
 	// like some relays do.
 	WrapErrors bool `json:"wrap_errors,omitempty"`
+	// RejectFields answers 400 when the request body has any of these
+	// top-level fields (an upstream that does not know a parameter).
+	RejectFields []string `json:"reject_fields,omitempty"`
+	// NoImages answers 400 to requests carrying images.
+	NoImages bool `json:"no_images,omitempty"`
 }
 
 // Server is the mock upstream.
@@ -56,6 +62,8 @@ type Server struct {
 	caches     map[string]json.RawMessage
 	cacheSeq   int
 	cacheFails bool
+	// models answer the model list endpoints (nil: a default list).
+	models []string
 }
 
 type protocol int
@@ -69,6 +77,49 @@ const (
 // New creates a mock with no behaviors (every model answers 200 "ok").
 func New() *Server {
 	return &Server{behaviors: map[string]Behavior{}, calls: map[string]int{}, auths: map[string][]string{}, bodies: map[string][]byte{}, headers: map[string]http.Header{}, urls: map[string]string{}, caches: map[string]json.RawMessage{}}
+}
+
+// SetModels sets what the model list endpoints return.
+func (s *Server) SetModels(ids ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.models = ids
+}
+
+// listModels answers GET /v1/models (OpenAI and Anthropic shape) and
+// GET /v1beta/models (Gemini shape). The caller is recorded as model
+// "_models"; behaviors set for "_models" apply their status.
+func (s *Server) listModels(w http.ResponseWriter, r *http.Request, proto protocol) {
+	s.mu.Lock()
+	ids := s.models
+	if ids == nil {
+		ids = []string{"m-a", "m-b", "new-model"}
+	}
+	b := s.behaviors["_models"]
+	s.calls["_models"]++
+	s.auths["_models"] = append(s.auths["_models"], tokenOf(r))
+	s.headers["_models"] = r.Header.Clone()
+	s.urls["_models"] = r.URL.RequestURI()
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	if b.Status != 0 && b.Status != http.StatusOK {
+		w.WriteHeader(b.Status)
+		_, _ = io.WriteString(w, `{"error":{"message":"mock models failure"}}`)
+		return
+	}
+	var items []map[string]string
+	for _, id := range ids {
+		if proto == gemini {
+			items = append(items, map[string]string{"name": "models/" + id})
+		} else {
+			items = append(items, map[string]string{"id": id, "object": "model"})
+		}
+	}
+	if proto == gemini {
+		_ = json.NewEncoder(w).Encode(map[string]any{"models": items})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": items})
 }
 
 // Set programs the behavior for model.
@@ -128,6 +179,8 @@ func (s *Server) Handler() http.Handler {
 		s.serve(w, r, openai, r.PathValue("model"))
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
+	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) { s.listModels(w, r, openai) })
+	mux.HandleFunc("GET /v1beta/models", func(w http.ResponseWriter, r *http.Request) { s.listModels(w, r, gemini) })
 	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) { s.embed(w, r, openai, "") })
 	// A non-OpenAI "JSON in, JSON out" API for the generic_json family:
 	// {"input": {"prompt", "system"}, "parameters": {...}} answers
@@ -289,6 +342,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		status, errBody = http.StatusUnauthorized, `{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`
 	} else if proto == openai && body.Temperature != nil && (*body.Temperature < 0 || *body.Temperature > 2) {
 		status, errBody = http.StatusBadRequest, `{"error":{"message":"temperature must be between 0 and 2","type":"invalid_request_error","param":"temperature"}}`
+	}
+	if errBody == "" && (len(b.RejectFields) > 0 || b.NoImages) {
+		var top map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &top)
+		for _, f := range b.RejectFields {
+			if _, ok := top[f]; ok {
+				status, errBody = http.StatusBadRequest, fmt.Sprintf(`{"error":{"message":"unknown parameter %s","type":"invalid_request_error","param":%q}}`, f, f)
+			}
+		}
+		if b.NoImages && (bytes.Contains(raw, []byte(`"image_url"`)) || bytes.Contains(raw, []byte(`"inlineData"`)) || bytes.Contains(raw, []byte(`"type":"image"`))) {
+			status, errBody = http.StatusBadRequest, `{"error":{"message":"this model does not accept images","type":"invalid_request_error"}}`
+		}
 	}
 	if status != 0 && status != http.StatusOK && b.WrapErrors {
 		w.Header().Set("Content-Type", "application/json")
