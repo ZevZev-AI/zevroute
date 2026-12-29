@@ -20,8 +20,9 @@ import (
 // Health answers whether a target may currently be planned and which share
 // of its weight an adaptive candidate keeps.
 type Health interface {
-	Allowed(target *config.CTarget, now time.Time) bool
-	Factor(target *config.CTarget, now time.Time) float64
+	// scene is the scene being planned (breakers may be scoped to it).
+	Allowed(target *config.CTarget, scene string, now time.Time) bool
+	Factor(target *config.CTarget, scene string, now time.Time) float64
 }
 
 // Switches are the operational overrides in force (see internal/ops).
@@ -111,7 +112,7 @@ func (e *env) filter(t *config.CTarget) string {
 		}
 		return "ineligible:model_rule"
 	}
-	return filter(t, e.f, e.health, e.now)
+	return filter(t, e.scene.Name, e.f, e.health, e.now)
 }
 
 // Build constructs the plan without operational switches.
@@ -296,7 +297,7 @@ func Eligible(t *config.CTarget, f request.Features) string {
 	return ""
 }
 
-func filter(t *config.CTarget, f request.Features, health Health, now time.Time) string {
+func filter(t *config.CTarget, scene string, f request.Features, health Health, now time.Time) string {
 	// Only enabled and canary providers take live traffic, even when a
 	// stage lists them explicitly.
 	if st := t.Provider.Status; st != "" && st != config.StatusEnabled && st != config.StatusCanary {
@@ -305,7 +306,7 @@ func filter(t *config.CTarget, f request.Features, health Health, now time.Time)
 	if reason := Eligible(t, f); reason != "" {
 		return reason
 	}
-	if health != nil && !health.Allowed(t, now) {
+	if health != nil && !health.Allowed(t, scene, now) {
 		return "breaker_open"
 	}
 	return ""
@@ -331,7 +332,7 @@ func (e *env) planStage(st *config.CStage, override map[string]int) Stage {
 		if health == nil {
 			return 1
 		}
-		return health.Factor(t, now)
+		return health.Factor(t, scene.Name, now)
 	}
 
 	if st.Pick == "lane" {

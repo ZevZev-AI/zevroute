@@ -60,8 +60,8 @@ type health struct {
 	factor map[string]float64
 }
 
-func (h health) Allowed(t *config.CTarget, _ time.Time) bool { return !h.open[t.Name] }
-func (h health) Factor(t *config.CTarget, _ time.Time) float64 {
+func (h health) Allowed(t *config.CTarget, _ string, _ time.Time) bool { return !h.open[t.Name] }
+func (h health) Factor(t *config.CTarget, _ string, _ time.Time) float64 {
 	if f, ok := h.factor[t.Name]; ok {
 		return f
 	}

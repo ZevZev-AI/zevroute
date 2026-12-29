@@ -348,3 +348,58 @@ dialects:
 		}
 	}
 }
+
+func TestTimingAndBreakerScopeConfig(t *testing.T) {
+	const doc = `
+schema_version: 1
+providers:
+  p: {dialect: openai, base_url: "https://up.example.com/v1", breaker: {scope: target_scene, count_on: [unavailable]}}
+targets:
+  t: {provider: p, model: m}
+  u: {provider: p, model: m2}
+scenes:
+  s:
+    budget_ms: 1000
+    max_peer_hops: 1
+    chain:
+      - {name: s1, candidates: [{target: t, fallback: {max_elapsed_ms: 300}}]}
+      - {name: s2, enter_on: ["elapsed<300"], candidates: [{target: u}]}
+      - {name: s3, enter_on: [timeout, "elapsed >= 300"], candidates: [{target: u}]}
+      - {name: s4, enter_on: [], candidates: [{target: u}]}
+`
+	snap, err := Load([]byte(doc), "r1", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := snap.Scenes["s"].Chain
+	if ch[1].EnterBelow.Milliseconds() != 300 || !ch[1].EnterOn["unavailable"] || !ch[1].EnterOn["schema_mismatch"] {
+		t.Fatalf("elapsed-only enter_on: %+v", ch[1].EnterOn)
+	}
+	if ch[2].EnterAtLeast.Milliseconds() != 300 || ch[2].EnterOn["unavailable"] || !ch[2].EnterOn["timeout"] {
+		t.Fatalf("mixed enter_on: %+v %v", ch[2].EnterOn, ch[2].EnterAtLeast)
+	}
+	if len(ch[3].EnterOn) != 0 {
+		t.Fatalf("empty enter_on now enters on %v", ch[3].EnterOn)
+	}
+	tg := snap.Targets["t"]
+	if tg.BreakerKey("s") != "t|s" || !tg.Provider.Breaker.Counts("unavailable") || tg.Provider.Breaker.Counts("connect_failed") {
+		t.Fatalf("breaker: key %s counts %v", tg.BreakerKey("s"), tg.Provider.Breaker.CountOn)
+	}
+
+	cases := map[string][2]string{
+		"bad elapsed":    {`enter_on: ["elapsed<300"]`, `enter_on: ["elapsed<=300"]`},
+		"zero elapsed":   {`enter_on: ["elapsed<300"]`, `enter_on: ["elapsed<0"]`},
+		"twice":          {`enter_on: ["elapsed<300"]`, `enter_on: ["elapsed<300", "elapsed<200"]`},
+		"empty range":    {`enter_on: ["elapsed<300"]`, `enter_on: ["elapsed<300", "elapsed>=400"]`},
+		"max elapsed":    {"max_elapsed_ms: 300", "max_elapsed_ms: 0"},
+		"hops":           {"max_peer_hops: 1", "max_peer_hops: -1"},
+		"scope":          {"scope: target_scene", "scope: scene"},
+		"count_on class": {"count_on: [unavailable]", "count_on: [content_filtered]"},
+		"count_on empty": {"count_on: [unavailable]", "count_on: []"},
+	}
+	for name, c := range cases {
+		if _, err := Load([]byte(strings.Replace(doc, c[0], c[1], 1)), "r1", 1, "test"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

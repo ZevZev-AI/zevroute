@@ -183,10 +183,11 @@ func (s *Shared) acquire(now time.Time) (*sharedPermit, bool) {
 }
 
 func (p *sharedPermit) done(now time.Time, c outcome.Class) {
-	if !p.probe && c != outcome.OK && !outcome.CountsFailure(c) {
+	counts := p.s.config().Counts(c)
+	if !p.probe && c != outcome.OK && !counts {
 		return
 	}
-	if p.probe && c != outcome.OK && !outcome.CountsFailure(c) {
+	if p.probe && c != outcome.OK && !counts {
 		// A neutral probe (cancelled, rejected request) decides nothing:
 		// give the claim back so the next request can probe.
 		release := func() {

@@ -472,7 +472,23 @@ func health(states map[string]instanceState) map[string]*healthView {
 	return out
 }
 
-func stagesView(chain []*config.CStage, hv map[string]*healthView) []stageView {
+// targetHealth is the health of t's breaker in scene; scene "" (the
+// targets page) takes the worst of a per-scene breaker's scenes.
+func targetHealth(hv map[string]*healthView, t *config.CTarget, scene string) *healthView {
+	if t.Provider.Breaker.Scope != config.ScopeTargetScene || scene != "" {
+		return hv[t.BreakerKey(scene)]
+	}
+	var worst *healthView
+	for k, v := range hv {
+		if strings.HasPrefix(k, t.Name+"|") && (worst == nil || stateRank[v.State] > stateRank[worst.State] ||
+			stateRank[v.State] == stateRank[worst.State] && v.Factor < worst.Factor) {
+			worst = v
+		}
+	}
+	return worst
+}
+
+func stagesView(scene string, chain []*config.CStage, hv map[string]*healthView) []stageView {
 	var out []stageView
 	for _, st := range chain {
 		v := stageView{Name: st.Spec.Name, Pick: st.Pick, GuaranteeMS: st.Guarantee.Milliseconds(), AttemptTimeoutMS: st.AttemptTimeout.Milliseconds(),
@@ -480,7 +496,7 @@ func stagesView(chain []*config.CStage, hv map[string]*healthView) []stageView {
 			MaxPerTarget: st.MaxAttemptsPerTarget, EnterOn: classes(st.EnterOn), RetryOn: classes(st.RetryOn)}
 		for _, c := range st.Candidates {
 			cv := candidateView{Target: c.Target.Name, Provider: c.Target.Provider.Name, ProviderStatus: c.Target.Provider.Status,
-				Model: c.Target.Model, Weight: c.Weight, Priority: c.Priority, Adaptive: c.Adaptive, Selected: c.Selected, Health: hv[c.Target.Name]}
+				Model: c.Target.Model, Weight: c.Weight, Priority: c.Priority, Adaptive: c.Adaptive, Selected: c.Selected, Health: targetHealth(hv, c.Target, scene)}
 			if c.Spillover != nil {
 				cv.Spillover = c.Spillover.Name
 			}
@@ -562,7 +578,7 @@ func (s *Server) dashScene(r *http.Request) (any, error) {
 	states, errs := fanout[instanceState](ctx, s, insts, "/admin/state")
 	out := sceneDetail{Name: name, Range: rng, BudgetMS: sc.Budget.Milliseconds(), Priority: sc.Priority, Replay: string(sc.Replay),
 		OnExhausted: sc.OnExhausted, Rules: []string{}, Variants: map[string]float64{}, Schedules: []string{},
-		Shadow: shadowRules(name, sc), Stages: stagesView(sc.Chain, health(states)), Errors: errs}
+		Shadow: shadowRules(name, sc), Stages: stagesView(name, sc.Chain, health(states)), Errors: errs}
 	for _, ru := range sc.Rules {
 		out.Rules = append(out.Rules, ru.Spec.Name)
 	}
@@ -689,7 +705,7 @@ func (s *Server) dashTargets(r *http.Request) (any, error) {
 	if snap != nil {
 		for name, t := range snap.Targets {
 			rows[name] = &targetRow{Name: name, Provider: t.Provider.Name, Status: t.Provider.Status, Model: t.Model,
-				FaultDomain: t.Provider.FaultDomain, Pricing: t.Spec.Pricing, Health: hv[name]}
+				FaultDomain: t.Provider.FaultDomain, Pricing: t.Spec.Pricing, Health: targetHealth(hv, t, "")}
 		}
 	}
 	row := func(name string) *targetRow {
@@ -777,10 +793,17 @@ type simHealth struct {
 	factor map[string]float64
 }
 
-func (h simHealth) Allowed(t *config.CTarget, _ time.Time) bool { return !h.open[t.Name] }
+// Live states are keyed by breaker (see config.CTarget.BreakerKey);
+// simulated ones by target name.
+func (h simHealth) Allowed(t *config.CTarget, scene string, _ time.Time) bool {
+	return !h.open[t.Name] && !h.open[t.BreakerKey(scene)]
+}
 
-func (h simHealth) Factor(t *config.CTarget, _ time.Time) float64 {
+func (h simHealth) Factor(t *config.CTarget, scene string, _ time.Time) float64 {
 	if f, ok := h.factor[t.Name]; ok {
+		return f
+	}
+	if f, ok := h.factor[t.BreakerKey(scene)]; ok {
 		return f
 	}
 	return 1
@@ -911,7 +934,7 @@ func (s *Server) dashPlan(r *http.Request) (any, error) {
 	out.Rule, out.Variant, out.Schedules, out.Switches = p.Rule, p.Variant, nonNil(p.Schedules), nonNil(p.Switches)
 	out.BudgetMS, out.Priority, out.Replay, out.OnExhausted, out.First = p.Budget.Milliseconds(), p.Priority, string(p.Replay), p.OnExhausted, p.First()
 	for _, st := range p.Stages {
-		ps := plannedStage{stageView: stagesView([]*config.CStage{st.Stage}, hv)[0], Order: []plannedCandidate{},
+		ps := plannedStage{stageView: stagesView(in.Scene, []*config.CStage{st.Stage}, hv)[0], Order: []plannedCandidate{},
 			Skipped: st.Skipped, SkipAll: st.SkipAll, SkipNote: st.SkipNote}
 		if ps.Skipped == nil {
 			ps.Skipped = []planner.Skip{}

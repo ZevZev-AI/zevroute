@@ -1,6 +1,6 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：M16 已完成，M17 起规划中。M1–M16 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16、M17 已完成，M18 起规划中。M1–M17 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
@@ -10,8 +10,8 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 | 类别 | 现状 | 缺口 |
 |---|---|---|
 | 结构化输出 | M16 已补：`output.schema` 与 `schema_lowering` | 流式回答暂不校验 |
-| 兜底时机 | `enter_on` 只看状态码 / outcome | 没有"失败得快才切同级"的耗时条件；单请求的同级切换次数不受限 |
-| 熔断作用域 | design.md §5 定义了 `scope`，代码只按 target 区分 | `provider` / `target×scene` 未实现；计入失败的 outcome 不可配 |
+| 兜底时机 | M17 已补：耗时条件与 `max_peer_hops` | — |
+| 熔断作用域 | M17 已补：`scope` 与 `count_on` | — |
 | 份额溢出 | 只有一跳 `spillover` | 不支持多跳链、逐跳衰减、成环检查 |
 | 媒体与计量 | 下载时限制大小；usage 只有输入/输出 token | 没有发送前大小探测；没有缓存 token；没有用 usage 判定结果是否完整；上游错误摘要未统一脱敏 |
 
@@ -40,48 +40,17 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ---
 
-## M17：兜底时机与熔断作用域
+## M17：兜底时机与熔断作用域（已完成）
 
 **目标**：一是让"快速失败"和"慢失败"走不同的兜底路径；二是实现 design.md §5 已定义的熔断作用域。
 
-### 耗时条件
+落地内容（细节见 README「兜底时机与熔断作用域」、design.md §2.4、§5）：
 
-```yaml
-fallback:
-  on: [connect_failed, overloaded, unavailable]
-  max_elapsed_ms: 3000      # 失败那次耗时不超过 3s 才进入该候选
-stages:
-  - name: peer
-    enter_on: ["overloaded", "elapsed<3000"]
-```
-
-- 候选级 `fallback.max_elapsed_ms` 和 Stage `enter_on` 的 `elapsed<N` 条件，比较对象都是"上一次 attempt 的耗时"；
-- 超时类失败（`timeout`）天然不满足条件，直接进入后续 Stage（通常是最终兜底）。
-
-### 同级切换次数
-
-```yaml
-scenes:
-  x:
-    limits:
-      max_peer_hops: 1   # 同 Stage 内跨 target 的切换次数上限，不含同 target 重试
-```
-
-### 熔断作用域与失败口径
-
-- Breaker `scope: target | provider | target×scene` 落地。键分别为 `target`、`provider`、`target|scene`，三种作用域都支持 `state: shared`。
-- Breaker `count_on: [...]`：从默认的计入失败集合里收窄。例如只统计大概率已经计费的失败，排除 `connect_failed`。不能加入默认集合之外的 outcome。
-- 迁移：默认值保持 `scope: target`，行为不变。
-
-### 可观测性
-
-- `zevroute_breaker_state` 增加 `scope` 标签；
-- trace 中的 attempt 增加 `skip_reason: elapsed_exceeded | peer_hops_exceeded`。
-
-### 验收
-
-- mockupstream 构造"快速 503"和"慢 503"两种故障，验证前者进 peer、后者进最终兜底；
-- 低流量场景用 `target×scene` 作用域时，不影响其他场景的份额。
+- 候选 `fallback.max_elapsed_ms`：失败耗时超过它时跳过本 Stage 余下候选（`skipped:elapsed_exceeded`），由下一 Stage 的 `enter_on` 决定去向。规划里写成"才进入该候选"，实现时明确为"该候选失败后能否换同级"。
+- Stage `enter_on` 支持 `"elapsed<N"` 和 `"elapsed>=N"`。只有耗时条件不满足时跳过该 Stage 继续往后判断（outcome 不满足仍结束请求，行为不变）；`>=` 是为"慢失败专用 Stage"补的，规划里没有。
+- `max_peer_hops` 放在场景顶层（场景没有 `limits` 字段）。
+- 熔断 `scope: target | provider | target_scene`（规划里的 `target×scene` 不便在 YAML 里书写，改名 `target_scene`），`count_on` 收窄失败口径。规划器的健康接口带上场景名；Console 场景页按场景取对应熔断器，Target 页对 `target_scene` 取最差状态，计划模拟同时接受 target 名和熔断键。
+- 可观测：跳过原因写进 trace 的 `skipped` 尝试与 `zevroute_skips_total{reason}`，没有另加 `skip_reason` 字段。design.md 指标表里的 `zevroute_breaker_state` 目前并未实现，熔断状态通过 `/admin/state` 与 Console 查看，因此没有加 `scope` 标签。
 
 ---
 
@@ -176,7 +145,7 @@ integrity:
 | 里程碑 | 依赖 | 规模估计 | 说明 |
 |---|---|---|---|
 | M16 | — | 大 | 已完成 |
-| M17 | — | 中 | 和 M16 相互独立，可以并行 |
+| M17 | — | 中 | 已完成 |
 | M18 | M17（作用域落地后再加衰减） | 中 | |
 | M19 | — | 中 | |
 | M20 | M16（完整性规则复用输出校验的 outcome 路径） | 中 | |
