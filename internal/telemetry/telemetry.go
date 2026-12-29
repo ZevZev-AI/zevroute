@@ -69,6 +69,11 @@ type ShadowInfo struct {
 	Primary    *ShadowSummary `json:"primary,omitempty"`
 	Result     ShadowSummary  `json:"result"`
 	Agreement  string         `json:"agreement,omitempty"`
+	// Fields are the compared JSON fields (path -> match, mismatch,
+	// missing, not_json) and Similarity the outputs' cosine similarity,
+	// when the rule compares them and both sides succeeded.
+	Fields     map[string]string `json:"fields,omitempty"`
+	Similarity *float64          `json:"similarity,omitempty"`
 }
 
 // ShadowSummary is what a comparison looks at for one side.
@@ -109,6 +114,8 @@ type Metrics struct {
 	ShadowLenRatio  *prometheus.HistogramVec
 	ShadowJSON      *prometheus.CounterVec
 	ShadowQueue     prometheus.Gauge
+	ShadowFields    *prometheus.CounterVec
+	ShadowSimilar   *prometheus.HistogramVec
 	// ContextCache counts context cache decisions per target.
 	ContextCache *prometheus.CounterVec
 	// Preprocess counts preprocessing runs by backend and result.
@@ -153,7 +160,7 @@ func NewMetrics() *Metrics {
 		Switches:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches", Help: "operational switches held by this instance"}),
 		SwitchesStale: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_switches_stale", Help: "1 when the switch store has not been reached within --switch-stale-after"}),
 		ShadowJobs: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_total",
-			Help: "shadow samples by result: an outcome class, or dropped, size_skip, expired, stale_generation, enqueue_failed, or a skip reason"}, []string{"scene", "rule", "target", "result"}),
+			Help: "shadow samples by result: an outcome class, or dropped, size_skip, expired, stale_generation, enqueue_failed, similarity_failed, or a skip reason"}, []string{"scene", "rule", "target", "result"}),
 		ShadowDur: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_shadow_duration_seconds", Buckets: durBuckets}, []string{"scene", "rule", "target"}),
 		ShadowAgreement: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_agreement_total",
 			Help: "primary vs shadow success: both_ok, primary_only, shadow_only, both_failed"}, []string{"scene", "rule", "target", "kind"}),
@@ -161,6 +168,10 @@ func NewMetrics() *Metrics {
 			Help: "shadow output length / primary output length when both succeeded", Buckets: []float64{0.25, 0.5, 0.75, 0.9, 1.1, 1.25, 1.5, 2, 4}}, []string{"scene", "rule", "target"}),
 		ShadowJSON:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_json_valid_total"}, []string{"scene", "rule", "target", "side", "valid"}),
 		ShadowQueue: prometheus.NewGauge(prometheus.GaugeOpts{Name: "zevroute_shadow_queue", Help: "inline shadow jobs waiting"}),
+		ShadowFields: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_shadow_field_total",
+			Help: "compared output fields when both sides succeeded: match, mismatch, missing, not_json"}, []string{"scene", "rule", "target", "field", "result"}),
+		ShadowSimilar: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_shadow_similarity",
+			Help: "cosine similarity of primary and shadow output embeddings", Buckets: []float64{0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98, 0.99, 1}}, []string{"scene", "rule", "target"}),
 		ContextCache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_context_cache_total",
 			Help: "hit, miss, pending, negative, marker, too_small, created, create_failed, invalidated, registry_error"}, []string{"target", "result"}),
 		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
@@ -181,7 +192,7 @@ func NewMetrics() *Metrics {
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ShadowFields, m.ShadowSimilar, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
 		m.KeysDisabled, m.KeysSpared)
 	return m
 }

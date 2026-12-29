@@ -17,7 +17,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -47,12 +49,20 @@ type Job struct {
 	// checks JSON validity on both sides.
 	JSON    bool                     `json:"json,omitempty"`
 	Primary *telemetry.ShadowSummary `json:"primary,omitempty"`
-	Created time.Time                `json:"created"`
-	Expires time.Time                `json:"expires"`
-	Timeout time.Duration            `json:"timeout"`
+	// PrimaryText is the primary's output, for rules that compare outputs.
+	PrimaryText string        `json:"primary_text,omitempty"`
+	Created     time.Time     `json:"created"`
+	Expires     time.Time     `json:"expires"`
+	Timeout     time.Duration `json:"timeout"`
 
-	// primary delivers the primary summary later (inline concurrent mode).
-	primary <-chan telemetry.ShadowSummary
+	// primary delivers the primary result later (inline concurrent mode).
+	primary <-chan primaryResult
+}
+
+// primaryResult is the primary side handed to a concurrent shadow call.
+type primaryResult struct {
+	sum  telemetry.ShadowSummary
+	text string
 }
 
 // ID is the deterministic shadow id: downstream systems can deduplicate on
@@ -160,19 +170,20 @@ func (r *Runner) Run(ctx context.Context, job Job) telemetry.ShadowSummary {
 		Commit:       func(http.Header) {},
 	}, w)
 	end := r.Now()
-	sum = Summarize(res.Class == outcome.OK, string(res.Class), w.Status, w.Bytes(), false, job.JSON)
+	var shadowText string
+	sum, shadowText = summarize(res.Class == outcome.OK, string(res.Class), w.Status, w.Bytes(), false, job.JSON)
 	sum.Target, sum.MS = job.Target, end.Sub(now).Milliseconds()
 	r.count(job, sum.Class)
 	if r.Metrics != nil {
 		r.Metrics.ShadowDur.WithLabelValues(job.Scene, job.Rule, job.Target).Observe(end.Sub(now).Seconds())
 	}
 
-	primary := job.Primary
+	primary, primaryText := job.Primary, job.PrimaryText
 	if primary == nil && job.primary != nil {
 		select {
 		case p, ok := <-job.primary:
 			if ok {
-				primary = &p
+				primary, primaryText = &p.sum, p.text
 			}
 		case <-ctx.Done():
 		case <-time.After(time.Until(job.Expires)):
@@ -181,6 +192,9 @@ func (r *Runner) Run(ctx context.Context, job Job) telemetry.ShadowSummary {
 	info := &telemetry.ShadowInfo{Rule: job.Rule, ID: job.ID, Generation: job.Generation, Delivery: job.Delivery, Primary: primary, Result: sum}
 	if primary != nil {
 		info.Agreement = r.compare(job, *primary, sum)
+		if info.Agreement == "both_ok" {
+			r.compareOutputs(ctx, job, ruleOf(scene, job.Rule), primaryText, shadowText, info)
+		}
 	}
 	if r.Traces != nil {
 		r.Traces.Add(telemetry.Trace{
@@ -228,15 +242,163 @@ func (r *Runner) compare(job Job, p, s telemetry.ShadowSummary) string {
 	return kind
 }
 
+func ruleOf(scene *config.CScene, name string) *config.CShadow {
+	for _, r := range scene.Shadow {
+		if r.Name == name {
+			return r
+		}
+	}
+	return nil
+}
+
+// compareOutputs runs the rule's field and similarity comparisons.
+func (r *Runner) compareOutputs(ctx context.Context, job Job, rule *config.CShadow, p, s string, info *telemetry.ShadowInfo) {
+	if rule == nil || !rule.Compares() {
+		return
+	}
+	labels := []string{job.Scene, job.Rule, job.Target}
+	if len(rule.Fields) > 0 {
+		info.Fields = CompareFields(rule.Fields, p, s)
+		if r.Metrics != nil {
+			for _, f := range rule.Fields {
+				r.Metrics.ShadowFields.WithLabelValues(append(labels, f.Name, info.Fields[f.Name])...).Inc()
+			}
+		}
+	}
+	if sim := rule.Similarity; sim != nil {
+		v, err := r.similarity(ctx, sim, p, s)
+		if err != nil {
+			r.count(job, "similarity_failed")
+			if r.Log != nil {
+				r.Log.Warn("shadow similarity failed", "scene", job.Scene, "rule", job.Rule, "error", err)
+			}
+			return
+		}
+		info.Similarity = &v
+		if r.Metrics != nil {
+			r.Metrics.ShadowSimilar.WithLabelValues(labels...).Observe(v)
+		}
+	}
+}
+
+// CompareFields compares each JSON path in the two outputs: match when
+// both hold equal values, mismatch when they differ, missing when either
+// lacks the path, not_json when either output is not JSON.
+func CompareFields(fields []config.CShadowField, p, s string) map[string]string {
+	out := make(map[string]string, len(fields))
+	pd, perr := parseOutput(p)
+	sd, serr := parseOutput(s)
+	for _, f := range fields {
+		if perr != nil || serr != nil {
+			out[f.Name] = "not_json"
+			continue
+		}
+		pv, sv := f.Path.All(pd), f.Path.All(sd)
+		switch {
+		case len(pv) == 0 || len(sv) == 0:
+			out[f.Name] = "missing"
+		case reflect.DeepEqual(pv, sv):
+			out[f.Name] = "match"
+		default:
+			out[f.Name] = "mismatch"
+		}
+	}
+	return out
+}
+
+// parseOutput reads a model output as JSON, tolerating a ```json fence.
+func parseOutput(text string) (any, error) {
+	t := strings.TrimSpace(text)
+	if strings.HasPrefix(t, "```") && strings.HasSuffix(t, "```") && len(t) >= 6 {
+		t = strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(strings.TrimPrefix(t, "```"), "```"), "json"))
+	}
+	var v any
+	if err := json.Unmarshal([]byte(t), &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// similarity embeds both outputs in one call and returns their cosine.
+func (r *Runner) similarity(ctx context.Context, sim *config.CShadowSimilarity, p, s string) (float64, error) {
+	clip := func(t string) string {
+		if rs := []rune(t); len(rs) > sim.MaxChars {
+			return string(rs[:sim.MaxChars])
+		}
+		return t
+	}
+	p, s = clip(p), clip(s)
+	if strings.TrimSpace(p) == "" || strings.TrimSpace(s) == "" {
+		return 0, fmt.Errorf("empty output")
+	}
+	body, _ := json.Marshal(map[string]any{"input": []string{p, s}})
+	req, err := request.ParseEmbeddings(body)
+	if err != nil {
+		return 0, err
+	}
+	t := sim.Target
+	key, err := r.Keys.Pick(t.Provider, nil, r.Now())
+	if err != nil {
+		return 0, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, sim.Timeout)
+	defer cancel()
+	w := &Buffer{H: http.Header{}, Limit: maxCapture * 4}
+	res := r.Client.Do(ctx, cctx, dialect.Call{Target: t, Key: key, Req: req, Commit: func(http.Header) {}}, w)
+	if res.Class != outcome.OK {
+		return 0, fmt.Errorf("embedding target %s: %s %s", t.Name, res.Class, res.Detail)
+	}
+	var out struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Bytes(), &out); err != nil || len(out.Data) != 2 {
+		return 0, fmt.Errorf("embedding target %s: unexpected response", t.Name)
+	}
+	vecs := [2][]float64{}
+	for _, d := range out.Data {
+		if d.Index < 0 || d.Index > 1 {
+			return 0, fmt.Errorf("embedding target %s: bad index %d", t.Name, d.Index)
+		}
+		vecs[d.Index] = d.Embedding
+	}
+	return Cosine(vecs[0], vecs[1])
+}
+
+// Cosine is the cosine similarity of two vectors of equal length.
+func Cosine(a, b []float64) (float64, error) {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0, fmt.Errorf("vectors of length %d and %d", len(a), len(b))
+	}
+	var dot, na, nb float64
+	for i := range a {
+		dot += a[i] * b[i]
+		na += a[i] * a[i]
+		nb += b[i] * b[i]
+	}
+	if na == 0 || nb == 0 {
+		return 0, fmt.Errorf("zero vector")
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb)), nil
+}
+
 // maxCapture bounds how much of a response is kept for comparison.
 const maxCapture = 1 << 20
 
 // Summarize reads an OpenAI chat response (buffered JSON or SSE) for the
 // comparison: output length and, when wantJSON, whether the output parses.
 func Summarize(ok bool, class string, status int, body []byte, stream, wantJSON bool) telemetry.ShadowSummary {
+	s, _ := summarize(ok, class, status, body, stream, wantJSON)
+	return s
+}
+
+// summarize is Summarize that also returns the output text.
+func summarize(ok bool, class string, status int, body []byte, stream, wantJSON bool) (telemetry.ShadowSummary, string) {
 	s := telemetry.ShadowSummary{OK: ok, Class: class, Status: status}
 	if !ok {
-		return s
+		return s, ""
 	}
 	var text string
 	if stream {
@@ -267,7 +429,7 @@ func Summarize(ok bool, class string, status int, body []byte, stream, wantJSON 
 		v := json.Valid([]byte(strings.TrimSpace(text)))
 		s.JSONValid = &v
 	}
-	return s
+	return s, text
 }
 
 func streamText(body []byte) string {

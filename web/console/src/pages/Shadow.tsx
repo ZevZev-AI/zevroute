@@ -9,6 +9,7 @@ interface ShadowRow {
   samples: number; results: Record<string, number>; agreement: Record<string, number>;
   shadow_success_rate: number; primary_success_rate: number; shadow_p50_ms: number; shadow_p95_ms: number;
   primary_p50_ms: number; primary_p95_ms: number; length_ratio_p50: number; length_ratio_p90: number; json_valid_rate: Record<string, number>;
+  field_match_rate?: Record<string, number>; similarity_p50?: number; similarity_p10?: number;
 }
 
 export function Shadow() {
@@ -18,7 +19,7 @@ export function Shadow() {
   return (
     <div>
       <h2>影子流量</h2>
-      <p className="sub">把一部分真实请求复制给候选 Target，只记录结果，不返回给调用方。用来在切流前比较质量。</p>
+      <p className="sub">把一部分真实请求复制给候选 Target，只记录结果，不返回给调用方。用来在切流前比较质量。字段一致率是两边都成功时，按 JSON 路径比较输出、取值相同的比例（缺失和非 JSON 也计入分母）。</p>
       <PromNote prom={d.prometheus} />
       <FleetErrors errors={d.fleet_errors} />
       {d.rules.length ? (
@@ -27,7 +28,7 @@ export function Shadow() {
             <thead>
               <tr>
                 <th>场景 / 规则</th><th>影子 Target</th><th className="num">比例</th><th>投递</th><th className="num">样本</th>
-                <th className="num">成功率 影子 / 主</th><th className="num">P95 影子 / 主</th><th className="num">长度比 P50 / P90</th><th className="num">JSON 合法</th><th>一致性</th>
+                <th className="num">成功率 影子 / 主</th><th className="num">P95 影子 / 主</th><th className="num">长度比 P50 / P90</th><th className="num">JSON 合法</th><th>字段一致率</th><th className="num">相似度 P50 / P10</th><th>一致性</th>
               </tr>
             </thead>
             <tbody>
@@ -47,6 +48,8 @@ export function Shadow() {
                     <td className="num">{ms(r.shadow_p95_ms)} / {ms(r.primary_p95_ms)}</td>
                     <td className="num">{r.length_ratio_p50 ? r.length_ratio_p50.toFixed(2) : '–'} / {r.length_ratio_p90 ? r.length_ratio_p90.toFixed(2) : '–'}</td>
                     <td className="num">{Object.keys(r.json_valid_rate).length ? Object.entries(r.json_valid_rate).map(([k, v]) => `${k} ${pct(v)}`).join(' · ') : '–'}</td>
+                    <td className="mono hint">{r.field_match_rate && Object.keys(r.field_match_rate).length ? Object.entries(r.field_match_rate).sort().map(([k, v]) => `${k} ${pct(v)}`).join(' · ') : '–'}</td>
+                    <td className="num">{r.similarity_p50 ? `${r.similarity_p50.toFixed(3)} / ${(r.similarity_p10 || 0).toFixed(3)}` : '–'}</td>
                     <td className="hint">{agreeTotal ? Object.entries(r.agreement).map(([k, v]) => `${k} ${pct(v / agreeTotal)}`).join(' · ') : '–'}</td>
                   </tr>
                 );

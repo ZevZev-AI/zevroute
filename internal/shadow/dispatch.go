@@ -107,8 +107,8 @@ type Pending struct {
 	f       request.Features
 	body    []byte
 	json    bool
-	started map[string]chan telemetry.ShadowSummary // concurrent rules
-	queued  map[string]bool                         // before_primary rules
+	started map[string]chan primaryResult // concurrent rules
+	queued  map[string]bool               // before_primary rules
 	tee     *Tee
 }
 
@@ -119,11 +119,11 @@ type Pending struct {
 func (d *Dispatcher) Start(ctx context.Context, scene *config.CScene, rules []*config.CShadow, f request.Features, body []byte, deadline time.Time, w http.ResponseWriter) (*Pending, http.ResponseWriter) {
 	p := &Pending{d: d, scene: scene, rules: rules, f: f, body: body,
 		json:    f.JSON || scene.Spec.Contract.JSONOutput,
-		started: map[string]chan telemetry.ShadowSummary{}, queued: map[string]bool{}}
+		started: map[string]chan primaryResult{}, queued: map[string]bool{}}
 	for _, r := range rules {
 		switch {
 		case r.Delivery == config.ShadowInline && r.Mode == config.ShadowConcurrent:
-			ch := make(chan telemetry.ShadowSummary, 1)
+			ch := make(chan primaryResult, 1)
 			job := p.job(r, nil)
 			job.primary = ch
 			// The comparison waits at most for the primary's deadline.
@@ -149,19 +149,28 @@ func (d *Dispatcher) Start(ctx context.Context, scene *config.CScene, rules []*c
 // Finish is called after the primary response with how it went.
 func (p *Pending) Finish(ctx context.Context, primary telemetry.ShadowSummary) {
 	primary.OutputChars, primary.JSONValid = 0, nil
+	var text string
 	if primary.OK {
-		s := Summarize(true, primary.Class, primary.Status, p.tee.Bytes(), p.f.Stream, p.json)
+		var s telemetry.ShadowSummary
+		s, text = summarize(true, primary.Class, primary.Status, p.tee.Bytes(), p.f.Stream, p.json)
 		primary.OutputChars, primary.JSONValid = s.OutputChars, s.JSONValid
 	}
 	for _, r := range p.rules {
 		if ch, ok := p.started[r.Name]; ok {
-			ch <- primary
+			pr := primaryResult{sum: primary}
+			if r.Compares() {
+				pr.text = text
+			}
+			ch <- pr
 			continue
 		}
 		if p.queued[r.Name] || (r.Delivery == config.ShadowDurable && r.Enqueue == config.ShadowBeforePrimary) {
 			continue
 		}
 		job := p.job(r, &primary)
+		if r.Compares() {
+			job.PrimaryText = text
+		}
 		if r.ExcludeIfPrimary && primary.Target == r.Target.Name {
 			p.d.Runner.count(job, "excluded")
 			continue
@@ -195,7 +204,7 @@ func (d *Dispatcher) enqueue(ctx context.Context, job Job) bool {
 	if max <= 0 {
 		max = 1 << 20
 	}
-	if len(job.Body) > max {
+	if len(job.Body)+len(job.PrimaryText) > max {
 		d.Runner.count(job, "size_skip")
 		return false
 	}
