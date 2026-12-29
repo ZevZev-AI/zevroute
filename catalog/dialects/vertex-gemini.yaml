@@ -3,6 +3,10 @@ extends: gemini
 endpoint:
   path: "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
   stream_path: "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+  embeddings_path: "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:predict"
+  embeddings_format: predict
+  cache_path: "/v1/projects/{project}/locations/{location}/cachedContents"
+  cache_model: "projects/{project}/locations/{location}/publishers/google/models/{model}"
 auth: {type: service_account, scope: "https://www.googleapis.com/auth/cloud-platform"}
 vars: {location: us-central1}
 # The publisher model list is not the generateContent naming.

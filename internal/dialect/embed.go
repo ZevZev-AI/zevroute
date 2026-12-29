@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 )
@@ -157,11 +158,33 @@ func (openaiFamily) normalizeEmbed(data []byte, _ string, in *request.Embed) ([]
 	return data, r
 }
 
-// Gemini serves embeddings through batchEmbedContents, text only.
+// Gemini serves embeddings through batchEmbedContents, text only; on the
+// cloud platform (embeddings_format: predict) through :predict.
 func (geminiFamily) buildEmbed(call Call) (string, []byte, error) {
 	in := call.Req.Embed
 	if in.Texts == nil {
 		return "", nil, fmt.Errorf("gemini embeddings need text input, not token arrays")
+	}
+	native := func(set func(k string, v json.RawMessage)) {
+		for _, k := range []string{"task_type", "title"} {
+			if v, ok := call.Req.Native[k]; ok && call.Target.AllowsNative(k, call.Req.Features.Native[k]) {
+				set(k, v)
+			}
+		}
+	}
+	if d := call.Target.Provider.Dialect; d != nil && d.EmbedFormat == config.EmbedPredict {
+		instances := make([]map[string]any, len(in.Texts))
+		for i, t := range in.Texts {
+			inst := map[string]any{"content": t}
+			native(func(k string, v json.RawMessage) { inst[k] = v })
+			instances[i] = inst
+		}
+		body := map[string]any{"instances": instances}
+		if in.Dimensions > 0 {
+			body["parameters"] = map[string]any{"outputDimensionality": in.Dimensions}
+		}
+		data, err := json.Marshal(body)
+		return "/models/" + escapeModel(call.Model) + ":predict", data, err
 	}
 	reqs := make([]map[string]any, len(in.Texts))
 	for i, t := range in.Texts {
@@ -172,11 +195,9 @@ func (geminiFamily) buildEmbed(call Call) (string, []byte, error) {
 		if in.Dimensions > 0 {
 			r["outputDimensionality"] = in.Dimensions
 		}
-		for _, k := range []string{"task_type", "title"} {
-			if v, ok := call.Req.Native[k]; ok && call.Target.AllowsNative(k, call.Req.Features.Native[k]) {
-				r[map[string]string{"task_type": "taskType", "title": "title"}[k]] = v
-			}
-		}
+		native(func(k string, v json.RawMessage) {
+			r[map[string]string{"task_type": "taskType", "title": "title"}[k]] = v
+		})
 		reqs[i] = r
 	}
 	body, err := json.Marshal(map[string]any{"requests": reqs})
@@ -188,20 +209,36 @@ func (geminiFamily) normalizeEmbed(data []byte, model string, in *request.Embed)
 		Embeddings []struct {
 			Values []float64 `json:"values"`
 		} `json:"embeddings"`
+		// Predictions answer :predict.
+		Predictions []struct {
+			Embeddings struct {
+				Values     []float64 `json:"values"`
+				Statistics struct {
+					TokenCount float64 `json:"token_count"`
+				} `json:"statistics"`
+			} `json:"embeddings"`
+		} `json:"predictions"`
 		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, Result{Class: outcome.InvalidOutput, Detail: "malformed_json"}
 	}
-	if len(r.Embeddings) == 0 && len(r.Error) > 0 && string(r.Error) != "null" {
+	if len(r.Embeddings) == 0 && len(r.Predictions) == 0 && len(r.Error) > 0 && string(r.Error) != "null" {
 		return nil, Result{Class: outcome.Unavailable, Detail: "embedded_error"}
 	}
-	vectors := make([][]float64, len(r.Embeddings))
-	for i, e := range r.Embeddings {
-		vectors[i] = e.Values
+	var vectors [][]float64
+	tokens := 0
+	for _, e := range r.Embeddings {
+		vectors = append(vectors, e.Values)
 	}
-	out := embedList(model, vectors, in, 0)
+	for _, p := range r.Predictions {
+		vectors = append(vectors, p.Embeddings.Values)
+		tokens += int(p.Embeddings.Statistics.TokenCount)
+	}
+	out := embedList(model, vectors, in, tokens)
 	var l oaEmbedList
 	_ = json.Unmarshal(out, &l)
-	return out, checkEmbeddings(l.Data, in)
+	res := checkEmbeddings(l.Data, in)
+	res.Usage.Input = tokens
+	return out, res
 }

@@ -138,6 +138,9 @@ func TestDialectRejections(t *testing.T) {
 		"stream path":   {`d: {family: generic_json, endpoint: {path: /g, stream_path: /s}, response: {text: "$.t"}}`, "streams only with stream.text"},
 		"done when":     {`d: {family: generic_json, endpoint: {path: /g}, response: {text: "$.t"}, stream: {text: "$.t", done_when: "event.done +"}}`, "stream.done_when"},
 		"bad op":        {`d: {extends: openai, request: [{op: set, path: "$.a"}]}`, "value is required"},
+		"embed format":  {`d: {extends: openai, endpoint: {embeddings_format: predict}}`, "are for the gemini family"},
+		"embed value":   {`d: {extends: gemini, endpoint: {embeddings_format: rest}}`, "batch_embed or predict"},
+		"cache var":     {`d: {extends: gemini, endpoint: {cache_model: "projects/{project}/models/{model}"}}`, "undefined variables [project]"},
 		"bad path":      {`d: {extends: openai, response: {usage: {input: "usage.in"}}}`, "must start with $"},
 	}
 	for name, c := range cases {

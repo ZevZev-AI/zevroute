@@ -456,7 +456,7 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
 
 - 场景声明 `contract.operation: embeddings`（默认 `chat`），Target 声明 `capabilities.embedding: true`。发布校验要求 Embedding 场景能到达的目标都是 Embedding 模型，聊天场景反之（选择器选出的候选由 planner 按请求过滤，跳过原因 `ineligible:embeddings` / `ineligible:chat`）。端点与场景不符时返回 400 `operation_mismatch`。
 - Embedding 场景不允许 `json_output`、`prompt_variants`、`shadow`、`context_cache` 和带预处理器的目标；不流式。
-- 协议族：`openai` 原样转发到 `{base_url}/embeddings`；`gemini` 转成 `:batchEmbedContents`（仅文本输入，token 数组跳过该目标），`zr_native.task_type` / `title` 经白名单映射；`anthropic` 没有 Embedding，跳过该目标。方言 `endpoint.embeddings_path` 可改路径；方言 `request` 映射操作描述的是聊天请求体，Embedding 请求不执行；错误规则照常生效。
+- 协议族：`openai` 原样转发到 `{base_url}/embeddings`；`gemini` 转成 `:batchEmbedContents`（仅文本输入，token 数组跳过该目标），`zr_native.task_type` / `title` 经白名单映射；`anthropic` 没有 Embedding，跳过该目标。方言 `endpoint.embeddings_path` 可改路径，`gemini` 协议族的 `endpoint.embeddings_format: predict` 改用云平台的 `:predict`（`instances` / `predictions`，用量取 `statistics.token_count`；M15，内置 `vertex-gemini` 使用）；方言 `request` 映射操作描述的是聊天请求体，Embedding 请求不执行；错误规则照常生效。
 - 响应校验：向量个数等于输入个数、每个下标恰好一次、向量非空，请求了 `dimensions` 时维度一致；否则记 `invalid_output` 并兜底。跨协议兜底时按调用方的 `encoding_format` 输出（base64 为小端 float32）。
 - 一致性探测对 Embedding 模型执行 `auth`、`embed`、`latency`，聊天专属项跳过。
 
@@ -892,7 +892,7 @@ scenes:
 
 ### 8.2 显式上下文缓存 `ContextCache`
 
-部分上游支持"先创建缓存内容、再用缓存引用发请求"，对长系统提示/长上下文场景能显著降低成本与延迟。网关把它作为**场景级可选能力**：
+部分上游支持"先创建缓存内容、再用缓存引用发请求"，对长系统提示/长上下文场景能显著降低成本与延迟。网关把它作为**场景级可选能力**。实现说明（M15）：`gemini` 协议族的方言可用 `endpoint.cache_path`（缓存创建路径，默认 `/cachedContents`）与 `endpoint.cache_model`（缓存中的模型资源名，默认 `models/{model}`）把缓存放到云平台的项目与区域下；内置 `vertex-gemini` 已声明，请求引用创建时返回的完整缓存名。自定义了 `path` 又未声明 `cache_path` 的方言不使用显式缓存。
 
 ```yaml
 scenes:
@@ -1188,6 +1188,7 @@ zevroute/
 | **M12 Key 自动禁用** | 运维开关 `disable_key`；网关按渠道 `key_auto_disable` 阈值自动写开关（审计、无 TTL、多实例同 id）；最后一把可用 Key 保留；指标 `zevroute_key_auto_disabled_total` | 连续 `upstream_auth` 达到阈值的 Key 被停用并进审计，其后请求不再使用它；成功或超出窗口后重新计数；长冷却不阻断累计；最后一把 Key 不被停用；写开关失败时 Key 恢复可用；删除开关后 Key 立即恢复 |
 | **M13 全局模型规则** | `model_rules`（按请求模型 glob 限定 Target）与 `unknown_model`；剔除原因 `ineligible:model_rule` / `ineligible:unknown_model` | 第一条命中的规则生效；未知模型只走 `unknown_model` 列出的 Target；不带模型名或未配置时不受限；目标列表拼写错误、重复规则在发布校验时被拒 |
 | **M14 影子输出对比** | 影子规则 `compare.fields`（JSON 路径一致率）与 `compare.similarity`（embedding 余弦相似度）；主请求输出随任务传递；Console 影子页展示 | 字段比较区分 match / mismatch / missing / not_json；相似度与 mock 嵌入的期望值一致；embedding 失败计数且不影响其他比较；concurrent 模式同样比较；任一侧失败时不比较 |
+| **M15 Vertex 补全** | `gemini` 方言 `endpoint.embeddings_format: predict`、`cache_path`、`cache_model`；内置 `vertex-gemini` 支持 Embedding 与显式上下文缓存 | Vertex 形状的 `:predict` 请求（instances、维度、task_type）与响应（向量、用量）正确转换；缓存建在项目与区域下并以完整模型资源名创建，后续请求引用完整缓存名；均使用服务账号 token |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

@@ -78,6 +78,8 @@ const (
 	openai protocol = iota
 	anthropic
 	gemini
+	// vertexPredict is the cloud platform's :predict embeddings.
+	vertexPredict
 )
 
 // New creates a mock with no behaviors (every model answers 200 "ok").
@@ -201,6 +203,10 @@ func (s *Server) Handler() http.Handler {
 			s.embed(w, r, gemini, model)
 			return
 		}
+		if ok && method == "predict" && r.PathValue("project") != "" {
+			s.embed(w, r, vertexPredict, model)
+			return
+		}
 		if !ok || (method != "generateContent" && method != "streamGenerateContent") {
 			http.NotFound(w, r)
 			return
@@ -215,8 +221,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1beta/models/{call}", geminiCall)
 	// The same API on a cloud platform: project and location in the path.
 	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/google/models/{call}", geminiCall)
-	// Gemini explicit context caches.
-	mux.HandleFunc("POST /v1beta/cachedContents", func(w http.ResponseWriter, r *http.Request) {
+	// Gemini explicit context caches; on the cloud platform they live under
+	// the project and location and name the full model resource.
+	createCache := func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body struct {
 			Model string `json:"model"`
@@ -226,6 +233,13 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, `{"error":{"message":"model is required"}}`, http.StatusBadRequest)
 			return
 		}
+		if p := r.PathValue("project"); p != "" {
+			want := fmt.Sprintf("projects/%s/locations/%s/publishers/google/models/", p, r.PathValue("location"))
+			if !strings.HasPrefix(body.Model, want) {
+				http.Error(w, `{"error":{"message":"model must be a full publisher model resource"}}`, http.StatusBadRequest)
+				return
+			}
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.cacheFails {
@@ -234,10 +248,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.cacheSeq++
 		name := fmt.Sprintf("cachedContents/c%d", s.cacheSeq)
+		if p := r.PathValue("project"); p != "" {
+			name = fmt.Sprintf("projects/%s/locations/%s/%s", p, r.PathValue("location"), name)
+		}
 		s.caches[name] = raw
 		ttl, _ := time.ParseDuration(body.TTL)
 		_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "model": body.Model, "expireTime": time.Now().Add(ttl).UTC()})
-	})
+	}
+	mux.HandleFunc("POST /v1beta/cachedContents", createCache)
+	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/cachedContents", createCache)
 	mux.HandleFunc("PUT /_mock/behaviors/{model}", func(w http.ResponseWriter, r *http.Request) {
 		var b Behavior
 		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
@@ -553,6 +572,26 @@ func (s *Server) embed(w http.ResponseWriter, r *http.Request, proto protocol, p
 				dims = q.OutputDimensionality
 			}
 		}
+	case vertexPredict:
+		var body struct {
+			Instances []struct {
+				Content  string `json:"content"`
+				TaskType string `json:"task_type"`
+			} `json:"instances"`
+			Parameters struct {
+				OutputDimensionality int `json:"outputDimensionality"`
+			} `json:"parameters"`
+		}
+		if json.Unmarshal(raw, &body) != nil || len(body.Instances) == 0 {
+			http.Error(w, `{"error":{"code":400,"message":"instances is required"}}`, http.StatusBadRequest)
+			return
+		}
+		for _, q := range body.Instances {
+			texts = append(texts, q.Content)
+		}
+		if body.Parameters.OutputDimensionality > 0 {
+			dims = body.Parameters.OutputDimensionality
+		}
 	}
 	s.mu.Lock()
 	b := s.behaviors[model]
@@ -594,6 +633,15 @@ func (s *Server) embed(w http.ResponseWriter, r *http.Request, proto protocol, p
 			v[k] = 0.5
 		}
 		return v
+	}
+	if proto == vertexPredict {
+		preds := []any{}
+		for i, t := range texts {
+			preds = append(preds, map[string]any{"embeddings": map[string]any{"values": vec(i, t),
+				"statistics": map[string]any{"token_count": len(strings.Fields(t)), "truncated": false}}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"predictions": preds})
+		return
 	}
 	if proto == gemini {
 		out := struct {

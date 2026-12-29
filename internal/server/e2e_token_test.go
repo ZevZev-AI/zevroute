@@ -33,12 +33,22 @@ providers:
   pd: {dialect: entra, base_url: "{{MOCK}}/v1", dialect_vars: {tenant: down}, credentials: [{ref: "env://ZR_T_CC", alias: good}]}
 targets:
   v: {provider: pv, model: gem-v}
+  ve: {provider: pv, model: emb-v, capabilities: {embedding: true}, native: {task_type: []}}
+  vc: {provider: pv, model: gem-vc}
   c: {provider: pc, model: m-cc}
   d: {provider: pd, model: m-cd}
 scenes:
   sa:
     budget_ms: 3000
     chain: [{name: s1, candidates: [{target: v}]}]
+  sa-embed:
+    budget_ms: 3000
+    contract: {operation: embeddings}
+    chain: [{name: s1, candidates: [{target: ve}]}]
+  sa-cached:
+    budget_ms: 3000
+    context_cache: {targets: [vc], key: system_and_prefix, min_tokens: 20}
+    chain: [{name: s1, candidates: [{target: vc}]}]
   cc:
     budget_ms: 3000
     chain: [{name: s1, candidates: [{target: c}]}]
