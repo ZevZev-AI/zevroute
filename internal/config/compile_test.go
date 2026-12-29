@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -295,6 +296,55 @@ func TestShadowCompareConfig(t *testing.T) {
 	} {
 		if _, err := Load([]byte(strings.Replace(base, "COMPARE", c, 1)), "r", 1, "test"); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, want %q", c, err, want)
+		}
+	}
+}
+
+func TestOutputSchemaConfig(t *testing.T) {
+	doc := strings.Replace(valid, "budget_ms: 1000", "budget_ms: 1000\n    output: {schema: enforce, max_errors: 5}", 1)
+	snap, err := Load([]byte(doc), "r1", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc := snap.Scenes["s"]; sc.SchemaMode != "enforce" || sc.SchemaMaxErrors != 5 {
+		t.Fatalf("scene = %s %d", sc.SchemaMode, sc.SchemaMaxErrors)
+	}
+	if !snap.Scenes["s"].Chain[0].EnterOn["schema_mismatch"] {
+		t.Fatal("schema_mismatch is not in the default enter_on")
+	}
+	if snap, _ = Load([]byte(valid), "r1", 1, "test"); snap.Scenes["s"].SchemaMode != "off" {
+		t.Fatal("default mode is not off")
+	}
+	lowering := `
+dialects:
+  low:
+    extends: %s
+    schema_lowering: %s
+`
+	cases := map[string]struct{ output, family, lowering, want string }{
+		"bad mode":       {"{schema: strict}", "", "", "output.schema must be"},
+		"max errors":     {"{schema: observe, max_errors: 50}", "", "", "max_errors"},
+		"bad op":         {"", "openai", "{ops: [compress]}", "unknown op"},
+		"drop type":      {"", "openai", "{drop_keywords: [type]}", "cannot remove"},
+		"field openai":   {"", "openai", "{field: responseSchema}", "field is for the gemini family"},
+		"bad field":      {"", "gemini", "{field: schema}", "field must be"},
+		"anthropic":      {"", "anthropic", "{ops: [drop_unique_items]}", "openai and gemini families"},
+		"gemini lowered": {"", "gemini", "{field: responseSchema, ops: [nullable_union]}", ""},
+	}
+	for name, c := range cases {
+		d := valid
+		if c.output != "" {
+			d = strings.Replace(d, "budget_ms: 1000", "budget_ms: 1000\n    output: "+c.output, 1)
+		}
+		if c.family != "" {
+			d = strings.Replace(d, "dialect: openai", "dialect: low", 1) + fmt.Sprintf(lowering, c.family, c.lowering)
+		}
+		_, err := Load([]byte(d), "r1", 1, "test")
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
 	}
 }

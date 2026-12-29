@@ -21,6 +21,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
@@ -42,6 +43,8 @@ type Executor struct {
 	// Preprocess runs target preprocessors (nil: targets that need one
 	// are skipped).
 	Preprocess *preprocess.Registry
+	// Schemas caches compiled output schemas (nil: a shared default).
+	Schemas *schema.Cache
 
 	hedgeMu sync.Mutex
 	hedges  map[string]*hedgeShare
@@ -96,6 +99,11 @@ type run struct {
 	start time.Time
 	// prep holds this request's preprocessing results.
 	prep *preprocess.Cache
+	// output is the request's output schema check; outputSkip, when set,
+	// is recorded on successful attempts instead (streams, schemas the
+	// gateway cannot compile).
+	output     *dialect.OutputCheck
+	outputSkip *schema.Report
 }
 
 // enterStage records that the request left its current stage for name.
@@ -160,11 +168,18 @@ func (h HealthView) Factor(t *config.CTarget, now time.Time) float64 {
 func (e *Executor) Execute(ctx context.Context, in Input, w http.ResponseWriter) Output {
 	r := &run{e: e, in: in, w: w, scene: in.Plan.Scene.Name, start: e.Now()}
 	r.out.Class = outcome.Skipped
+	r.output, r.outputSkip = e.outputCheck(in)
 	// Every attempt (hedges included) has returned by now: spooled media
 	// can go.
 	defer func() { r.prep.Close() }()
 	r.execute(ctx)
 	return r.out
+}
+
+// outputCheck prepares the scene's output schema check for the request.
+func (e *Executor) outputCheck(in Input) (*dialect.OutputCheck, *schema.Report) {
+	sc := in.Plan.Scene
+	return dialect.NewOutputCheck(sc.SchemaMode, sc.SchemaMaxErrors, in.Req, e.Schemas)
 }
 
 func (r *run) execute(ctx context.Context) {
@@ -514,6 +529,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		JSONRequired: r.in.Plan.Scene.Spec.Contract.JSONOutput,
 		Prompt:       r.in.Plan.Scene.Prompts[t.Name],
 		TTFT:         st.TTFTTimeout,
+		Output:       r.output,
 		Commit: func(h http.Header) {
 			r.mu.Lock()
 			n, resends := len(r.out.Attempts), r.cacheResends
@@ -564,7 +580,10 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, StartMS: now.Sub(r.start).Milliseconds(),
 		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
-		Hedge: hedge,
+		Hedge: hedge, Schema: res.Schema,
+	}
+	if att.Schema == nil && res.Class == outcome.OK && r.outputSkip != nil {
+		att.Schema = r.outputSkip
 	}
 	if res.Class != outcome.OK && !res.Committed && outcome.SubmissionOf(res.Class) == outcome.Unknown {
 		att.AbandonedAfterSubmit = true
@@ -575,6 +594,9 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		m.AttemptDur.WithLabelValues(t.Name, string(res.Class)).Observe(end.Sub(now).Seconds())
 		if res.TTFT > 0 {
 			m.TTFT.WithLabelValues(r.scene, t.Name).Observe(res.TTFT.Seconds())
+		}
+		if att.Schema != nil {
+			m.OutputSchema.WithLabelValues(r.scene, t.Name, att.Schema.Result).Inc()
 		}
 		if res.Usage.Input > 0 {
 			m.Tokens.WithLabelValues(r.scene, t.Name, "input").Add(float64(res.Usage.Input))

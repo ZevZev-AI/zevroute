@@ -26,6 +26,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 	"github.com/ZevZev-AI/zevroute/internal/spool"
 )
 
@@ -53,6 +54,43 @@ type Call struct {
 	Headers http.Header
 	// Cache, when set, uses the context cache for this attempt.
 	Cache *CacheUse
+	// Output, when set, checks a buffered answer against the caller's
+	// schema (scene output.schema).
+	Output *OutputCheck
+}
+
+// OutputCheck is the scene's output schema check for one request.
+type OutputCheck struct {
+	Schema    *schema.Schema
+	Enforce   bool
+	MaxErrors int
+}
+
+var sharedSchemas = schema.NewCache(0)
+
+// NewOutputCheck prepares the check of a scene in mode (output.schema) for
+// req. It returns nil when nothing is checked; skip, when set, is the report
+// to record on successful attempts instead (streams, schemas the gateway
+// cannot compile). cache nil uses a process-wide cache.
+func NewOutputCheck(mode string, maxErrors int, req *request.Request, cache *schema.Cache) (oc *OutputCheck, skip *schema.Report) {
+	if mode != schema.ModeObserve && mode != schema.ModeEnforce || req == nil || req.Embed != nil {
+		return nil, nil
+	}
+	raw := req.OutputSchema()
+	if raw == nil {
+		return nil, nil
+	}
+	if req.Features.Stream {
+		return nil, &schema.Report{Result: schema.Skipped, Reason: "stream"}
+	}
+	if cache == nil {
+		cache = sharedSchemas
+	}
+	s, err := cache.Get(raw)
+	if err != nil {
+		return nil, &schema.Report{Result: schema.Unsupported, Reason: "compile"}
+	}
+	return &OutputCheck{Schema: s, Enforce: mode == schema.ModeEnforce, MaxErrors: maxErrors}, nil
 }
 
 // Usage reports tokens when the upstream returns them.
@@ -74,6 +112,8 @@ type Result struct {
 	KeyCooldown time.Duration
 	// UpstreamID is the upstream's request id (dialect request_id_header).
 	UpstreamID string
+	// Schema is the output schema check, when one ran.
+	Schema *schema.Report
 }
 
 // family adapts one upstream protocol.
@@ -284,6 +324,12 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 			return nr
 		}
 		r = validate(normalized, call.JSONRequired)
+		if r.Class == outcome.OK && call.Output != nil {
+			r.Schema = checkOutput(normalized, call.Output)
+			if call.Output.Enforce && (r.Schema.Result == schema.Mismatch || r.Schema.Result == schema.NotJSON) {
+				r.Class, r.Detail = outcome.SchemaMismatch, "schema_"+r.Schema.Result
+			}
+		}
 	}
 	r.TTFT, r.UpstreamID = ttft, upstreamID
 	if r.Class != outcome.OK {
@@ -412,13 +458,23 @@ func validate(data []byte, jsonRequired bool) Result {
 }
 
 // stripFence tolerates a single surrounding ```json fence.
-func stripFence(s string) string {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "```") && strings.HasSuffix(s, "```") && len(s) >= 6 {
-		s = strings.TrimSuffix(strings.TrimPrefix(s, "```"), "```")
-		s = strings.TrimPrefix(s, "json")
+func stripFence(s string) string { return schema.StripFence(s) }
+
+// checkOutput checks the first choice of a normalized chat.completion.
+// Answers given as tool calls are not checked.
+func checkOutput(normalized []byte, oc *OutputCheck) *schema.Report {
+	var c completion
+	if json.Unmarshal(normalized, &c) != nil || len(c.Choices) == 0 {
+		return &schema.Report{Result: schema.NotJSON}
 	}
-	return strings.TrimSpace(s)
+	first := c.Choices[0]
+	if len(first.Message.ToolCalls) > 0 {
+		return &schema.Report{Result: schema.Skipped, Reason: "tool_calls"}
+	}
+	var text string
+	_ = json.Unmarshal(first.Message.Content, &text)
+	rep := oc.Schema.Check(text, oc.MaxErrors)
+	return &rep
 }
 
 func (c *Client) stream(parent context.Context, resp *http.Response, tr translator, call Call, w http.ResponseWriter, firstByte func() time.Duration) Result {

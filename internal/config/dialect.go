@@ -10,6 +10,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/catalog"
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 )
 
 // Families are the protocol families implemented in code.
@@ -64,6 +65,11 @@ type CDialect struct {
 	StreamUsageIn  mapping.Path
 	StreamUsageOut mapping.Path
 	StreamDone     *mapping.Condition
+	// SchemaField is where the gemini family puts the response schema
+	// (responseJsonSchema or responseSchema) and Lowering what it does to
+	// it first (nil: sent as given).
+	SchemaField string
+	Lowering    *schema.Lowering
 }
 
 // Streams reports whether the dialect can carry streamed requests.
@@ -214,6 +220,9 @@ func mergeDialect(p, c Dialect) Dialect {
 	if c.Stream != nil {
 		out.Stream = c.Stream
 	}
+	if c.SchemaLowering != nil {
+		out.SchemaLowering = c.SchemaLowering
+	}
 	return out
 }
 
@@ -264,6 +273,26 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		e.add("%s: family must be one of openai, anthropic, gemini, generic_json (got %q)", where, s.Family)
 	}
 	d.Family = fam
+	if sl := s.SchemaLowering; sl != nil {
+		if fam != "openai" && fam != "gemini" {
+			e.add("%s: schema_lowering is for the openai and gemini families", where)
+		}
+		switch sl.Field {
+		case "", "responseJsonSchema", "responseSchema":
+			if sl.Field != "" && fam != "gemini" {
+				e.add("%s: schema_lowering.field is for the gemini family", where)
+			}
+			d.SchemaField = sl.Field
+		default:
+			e.add("%s: schema_lowering.field must be responseJsonSchema or responseSchema", where)
+		}
+		l, err := schema.NewLowering(sl.Ops, sl.DropKeywords)
+		if err != nil {
+			e.add("%s: schema_lowering: %v", where, err)
+		} else if !l.Empty() {
+			d.Lowering = l
+		}
+	}
 	if s.Endpoint != nil {
 		d.Path, d.StreamPath, d.EmbedPath = s.Endpoint.Path, s.Endpoint.StreamPath, s.Endpoint.EmbeddingsPath
 		d.EmbedFormat, d.CachePath, d.CacheModel = s.Endpoint.EmbeddingsFormat, s.Endpoint.CachePath, s.Endpoint.CacheModel

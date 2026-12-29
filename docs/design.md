@@ -154,6 +154,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `on_content_filter` | 上游安全拦截时 `terminal`（默认）或 `next` |
 | `on_exhausted` | 终局兜底，见 §4.2 L6 |
 | `shadow` | 影子流量规则，见 §7 |
+| `output` | 输出校验：`{schema: off \| observe \| enforce, max_errors}`。实现说明（M16）：请求带 `response_format: {type: json_schema}` 时，按其中的 `schema`（JSON Schema 2020-12，`$schema` 可另指草案；不加载外部 `$ref`，单个 schema 上限 256KiB，编译结果按内容哈希缓存）校验第一个 choice 的文本（容忍一层 ```json 代码块；以工具调用作答的不校验）。`observe` 只记录；`enforce` 下不符合或不是 JSON 记为 `schema_mismatch` 并兜底。流式请求不校验（记 `skipped`，原因 `stream`），无法编译的 schema 记 `unsupported` 且不影响结果。每次尝试的结果写进 trace（`schema: {result, errors: [{schema_path, keyword, missing}]}`，最多 `max_errors` 条，默认 3、上限 20；不含输出内容）并计入 `zevroute_output_schema_total{scene,target,result}` |
 
 ### 2.4 Chain / Stage（兜底链）
 
@@ -172,7 +173,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `min_start_ms` | 剩余预算低于此值则不在本 Stage 发起新尝试 |
 | `guarantee_ms` | 本 Stage 需要为自己保留的最少时间；**前序 Stage 的预留由后续 Stage 的 `guarantee_ms` 自动推导**，见 §4.3 |
 | `max_attempts` | 本 Stage 最多实际发出的请求数（默认 = 候选数，上限 4） |
-| `enter_on` | 从上一 Stage 进入本 Stage 的条件，默认 `{outcomes: [connect_failed, overloaded, unavailable, timeout, broken, invalid_output, upstream_auth]}`；可细化到状态码，见下 |
+| `enter_on` | 从上一 Stage 进入本 Stage 的条件，默认 `{outcomes: [connect_failed, overloaded, unavailable, timeout, broken, invalid_output, schema_mismatch, upstream_auth]}`；可细化到状态码，见下 |
 | `max_attempts_per_target` | 同一目标最多尝试次数，默认 1。>1 时按 `retry_on` 在预算内重试同一目标（仍受重放策略约束） |
 | `retry_on` | 同目标重试条件，默认 `[connect_failed, overloaded]`；可加入 `timeout` 以兼容"超时后同渠道再试一次"的既有行为 |
 
@@ -279,6 +280,7 @@ dialects:
 | `model` | 模型名模板（加前缀、换命名空间） |
 | `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件 |
 | `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置。实现说明（M9）：`format: aws_eventstream` 读取 AWS 二进制事件流（校验 prelude 与消息 CRC32，事件载荷直接或经 `bytes` 字段 base64 携带协议族事件，异常转换为协议族错误事件：限流类为 `overloaded`，其余为 `unavailable`）；M11 实现 `format: ndjson`（每个非空行一个 JSON 事件，单行上限 16MiB；三大协议族每行是该协议族的事件，`generic_json` 每行是一个流事件），以及 `generic_json` 的流字段位置：`text`（增量文本，必填）、`finish_reason`（经 `response.finish_map`）、`usage`（取最后值）、`done_when`（CEL，变量 `event` 为当前事件，缺字段视为未结束）。结束判定依次为 `done_when`、结束原因、EOF；声明了结束标记却先到 EOF 记断流。首个文本前的 `error` 事件按内容分为 `overloaded` / `content_filtered` / `unavailable` 并兜底 |
+| `schema_lowering` | 发往上游前改写调用方的响应 schema（`openai` / `gemini` 协议族）。实现说明（M16）：`ops` 可选 `drop_unique_items`、`nullable_union`（`type: [T, "null"]` 与 `anyOf/oneOf [S, {type: null}]` → `T` + `nullable: true`）、`strip_null_enum`、`numeric_enum_to_range`（全数字 `enum` → `minimum` / `maximum`），`drop_keywords` 删除任意关键字（不能删 `type` / `properties` / `items`）；只沿子 schema 递归，属性名与 `enum` / `const` 的值不会被当成关键字。`gemini` 协议族可设 `field: responseSchema`（默认 `responseJsonSchema`），降级后仍含 `additionalProperties` 的 schema 一律放进 `responseJsonSchema`。输出校验始终用原 schema。内置方言不带默认降级 |
 | `errors` | 状态码 + 响应头 + 响应体 → Outcome 的有序规则（含"HTTP 200 但响应体里是错误"的识别），`retry_after` 来源 |
 | `rate_limit_headers` | 解析剩余额度头，提前冷却（可选） |
 | `media` | 渠道接受的媒体形式与大小上限，决定预处理输出（§8.3） |
@@ -469,7 +471,7 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
 4 features        抽取请求特征；对照 scene.contract 校验（不符 → 400 request_invalid）
 5 plan            planner(snapshot, scene, features, switches, health, now) → AttemptPlan
 6 execute         executor 逐 stage、逐候选尝试；统一 outcome 分类 → 决定 next/stop
-7 validate output 若 contract 要求 json_schema：校验失败 → outcome=invalid_output，可进入下一候选
+7 validate output 不是合法 JSON（contract.json_output）→ invalid_output；不符合调用方 schema（output.schema: enforce）→ schema_mismatch；均可进入下一候选
 8 respond         非流式：完整写回；流式：首字节后即"提交"，之后不再切换
 9 record          attempt trace → ring buffer + 结构化日志 + 指标；影子流量异步派发
 ```
@@ -599,7 +601,8 @@ type Budget struct {
 | `unavailable` | 收到 5xx 响应 | 已提交，**确定失败** | 按重放策略 | 按重放策略 | 是 | 502 |
 | `timeout` | 我方计时器触发（TTFT 或总时长） | 已提交，**结果不明** | 按重放策略 | 按重放策略 | 是 | 504 |
 | `broken` | 写入请求后连接中断、响应体截断 | 已提交，**结果不明** | 按重放策略 | 按重放策略 | 是 | 502 |
-| `invalid_output` | 2xx 但空 choices / JSON 不合法 / schema 不符 / 截断 | 已提交，确定"无可用结果" | 是 | 是 | 是 | 502 |
+| `invalid_output` | 2xx 但空 choices / JSON 不合法 / 截断 | 已提交，确定"无可用结果" | 是 | 是 | 是 | 502 |
+| `schema_mismatch` | 2xx 且解析成功，但不符合调用方的 JSON Schema（仅 `output.schema: enforce`） | 已提交，确定"无可用结果" | 是 | 是 | 是 | 502 |
 | `upstream_auth` | 上游 401/403 | 已拒绝 | 是（Key 冷却） | 是 | 是（配置错误要尽快暴露） | 502 |
 | `key_exhausted` | 方言规则识别的余额不足 / 额度用尽 | 已拒绝 | 是（该 Key 自动禁用，§2.9.5） | 是 | 否（Key 问题，不是渠道健康问题） | 502 |
 | `cache_invalid` | 方言规则识别的缓存引用失效 | 已拒绝，确定未生成 | 同目标用完整提示重发一次（§8.2） | — | 否 | — |
@@ -842,7 +845,7 @@ scenes:
 - 场景级 `shadow: [{name, target, percent, timeout_ms, delivery, mode, enqueue, exclude_if_primary, hash}]`；每条规则用独立的 `shadow:<rule>` 分桶，也可用 `hash: {mode: compat, ...}` 复现既有系统的采样。
 - **v1 进程内异步**：主请求完成后（或与主请求并发，场景可选 `mode: concurrent`，用于主请求会耗尽预算的长任务），投递到有界队列（默认 1000），满了直接丢弃并计数 `shadow_dropped`。
 - 影子请求：单次尝试、不兜底、始终非流式，不影响主响应，也不计入主指标（有单独的 `zevroute_shadow_*` 指标）。**不进入目标的熔断样本**：评估中的渠道失败再多，也不会影响真实流量的选路。会遵守运维开关、渠道并发上限和窗口配额。`status: shadow` 的渠道可以作为影子目标，但不接真实流量。
-- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。实现说明（M14）：影子规则的 `compare` 提供两种比较，只在两侧都成功时进行。`fields` 按 JSON 路径比较输出（`match` / `mismatch` / `missing` / `not_json`，指标 `zevroute_shadow_field_total`）。`similarity: {target}` 用一个 embedding Target 嵌入两侧输出并记录余弦相似度（`zevroute_shadow_similarity`）。配置了比较的规则会让主请求输出随任务传递（durable 时写进队列）。trace 只记比较结果，不记输出。
+- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。实现说明（M14）：影子规则的 `compare` 提供两种比较，只在两侧都成功时进行。`fields` 按 JSON 路径比较输出（`match` / `mismatch` / `missing` / `not_json`，指标 `zevroute_shadow_field_total`）。`similarity: {target}` 用一个 embedding Target 嵌入两侧输出并记录余弦相似度（`zevroute_shadow_similarity`）。配置了比较的规则会让主请求输出随任务传递（durable 时写进队列）。trace 只记比较结果，不记输出。M16 起影子目标按场景的 `output.schema` 校验：`enforce` 下不符合即影子侧失败（`schema_mismatch`，体现在 `primary_only` 等一致性里），`observe` 下只把结果写进影子 trace。
 - 场景配置 `shadow_generation`：变更对比语义时递增，旧代次结果不再参与统计，队列中旧代次的任务直接丢弃。
 - 影子规则可指定**不同模型**（`target` 指向另一模型的目标），用于跨模型评估。
 - 影子请求带确定性 `shadow_id = sha256(generation, rule, request_id)`，下游可据此去重。
@@ -1009,6 +1012,7 @@ targets:
 | `zevroute_tokens_total` | `scene, target, direction` |
 | `zevroute_cost_estimated_total` | `scene, target` |
 | `zevroute_shadow_total` | `scene, target, outcome` |
+| `zevroute_output_schema_total` | `scene, target, result(ok\|mismatch\|not_json\|unsupported\|skipped)`：输出 schema 校验（M16） |
 | `zevroute_config_release_info` (gauge=1) | `release, source(etcd|lkg|bootstrap)` |
 | `zevroute_rule_matches_total` | `scene, rule` |
 | `zevroute_adaptive_factor` (gauge) | `target, scene, state` |

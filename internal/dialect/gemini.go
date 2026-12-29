@@ -9,6 +9,7 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	jsonschema "github.com/ZevZev-AI/zevroute/internal/schema"
 )
 
 // geminiFamily translates to the Gemini generateContent API.
@@ -71,7 +72,7 @@ func (geminiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 	if want, schema := req.wantsJSON(); want {
 		gen["responseMimeType"] = "application/json"
 		if len(schema) > 0 && string(schema) != "null" {
-			gen["responseJsonSchema"] = schema
+			gen[schemaField(call, schema)] = schema
 		}
 	} else if call.JSONRequired && len(req.Tools) == 0 {
 		gen["responseMimeType"] = "application/json"
@@ -427,4 +428,14 @@ func geminiContents(msgs []oaMessage) ([]string, []gmContent, error) {
 		}
 	}
 	return system, contents, nil
+}
+
+// schemaField is where the response schema goes: responseSchema (the
+// OpenAPI subset) only when the dialect asks for it and the schema does not
+// use additionalProperties, which that field cannot carry.
+func schemaField(call Call, s json.RawMessage) string {
+	if d := call.Target.Provider.Dialect; d != nil && d.SchemaField == "responseSchema" && !jsonschema.HasKeyword(s, "additionalProperties") {
+		return "responseSchema"
+	}
+	return "responseJsonSchema"
 }

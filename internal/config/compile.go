@@ -136,6 +136,10 @@ type CScene struct {
 	// Models are the release's model rules (shared by every scene; nil:
 	// none).
 	Models *CModelRules
+	// SchemaMode is output.schema (off, observe or enforce) and
+	// SchemaMaxErrors its error cap.
+	SchemaMode      string
+	SchemaMaxErrors int
 }
 
 // CModelRules are the compiled model_rules and unknown_model.
@@ -305,7 +309,7 @@ type CCandidate struct {
 
 var defaultEnterOn = []outcome.Class{
 	outcome.ConnectFailed, outcome.Overloaded, outcome.Unavailable, outcome.Timeout,
-	outcome.Broken, outcome.InvalidOutput, outcome.UpstreamAuth, outcome.Skipped,
+	outcome.Broken, outcome.InvalidOutput, outcome.SchemaMismatch, outcome.UpstreamAuth, outcome.Skipped,
 	outcome.ContentFiltered,
 }
 
@@ -1147,6 +1151,22 @@ const (
 // embeddings scene can reach is an embedding model and vice versa, and
 // chat-only features are refused on embeddings scenes.
 func checkOperation(e *errs, where string, cs *CScene) {
+	cs.SchemaMode, cs.SchemaMaxErrors = "off", 3
+	if o := cs.Spec.Output; o != nil {
+		switch o.Schema {
+		case "", "off":
+		case "observe", "enforce":
+			cs.SchemaMode = o.Schema
+		default:
+			e.add("%s: output.schema must be off, observe or enforce", where)
+		}
+		switch {
+		case o.MaxErrors < 0 || o.MaxErrors > 20:
+			e.add("%s: output.max_errors must be 0..20", where)
+		case o.MaxErrors > 0:
+			cs.SchemaMaxErrors = o.MaxErrors
+		}
+	}
 	cs.Operation = cs.Spec.Contract.Operation
 	if cs.Operation == "" {
 		cs.Operation = OpChat
@@ -1158,8 +1178,8 @@ func checkOperation(e *errs, where string, cs *CScene) {
 	embed := cs.Operation == OpEmbeddings
 	if embed {
 		s := cs.Spec
-		if s.Contract.JSONOutput || len(s.PromptVariants) > 0 || len(s.Shadow) > 0 || s.ContextCache != nil {
-			e.add("%s: json_output, prompt_variants, shadow and context_cache do not apply to embeddings scenes", where)
+		if s.Contract.JSONOutput || len(s.PromptVariants) > 0 || len(s.Shadow) > 0 || s.ContextCache != nil || s.Output != nil {
+			e.add("%s: json_output, output, prompt_variants, shadow and context_cache do not apply to embeddings scenes", where)
 		}
 		for _, m := range s.Contract.Modalities {
 			if m != "text" {

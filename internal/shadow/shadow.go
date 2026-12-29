@@ -30,6 +30,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
@@ -163,11 +164,14 @@ func (r *Runner) Run(ctx context.Context, job Job) telemetry.ShadowSummary {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	w := &Buffer{H: http.Header{}, Limit: maxCapture}
+	// The shadow target is held to the scene's output schema like the
+	// primary: under enforce a mismatch makes the shadow side fail.
+	output, outputSkip := dialect.NewOutputCheck(scene.SchemaMode, scene.SchemaMaxErrors, req, nil)
 	res := r.Client.Do(ctx, cctx, dialect.Call{
 		Target: t, Key: key, Req: req, Prompt: scene.Prompts[t.Name],
-		JSONRequired: scene.Spec.Contract.JSONOutput,
-		Headers:      http.Header{"X-Zr-Shadow-Id": {job.ID}},
-		Commit:       func(http.Header) {},
+		JSONRequired: scene.Spec.Contract.JSONOutput, Output: output,
+		Headers: http.Header{"X-Zr-Shadow-Id": {job.ID}},
+		Commit:  func(http.Header) {},
 	}, w)
 	end := r.Now()
 	var shadowText string
@@ -200,7 +204,7 @@ func (r *Runner) Run(ctx context.Context, job Job) telemetry.ShadowSummary {
 		r.Traces.Add(telemetry.Trace{
 			RequestID: job.RequestID, Time: now, Scene: job.Scene, Caller: job.Caller, Release: snap.Release, Mode: "shadow",
 			Modalities: req.Features.ModalityList(), Model: req.Features.Model, Result: sum.Class, FallbackLayer: "none", TotalMS: sum.MS,
-			Attempts: []telemetry.Attempt{{Stage: "shadow:" + job.Rule, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: sum.MS}},
+			Attempts: []telemetry.Attempt{{Stage: "shadow:" + job.Rule, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, Status: res.Status, MS: sum.MS, Schema: schemaReport(res, outputSkip)}},
 			Shadow:   info,
 		})
 	}
@@ -503,3 +507,10 @@ func (b *Buffer) Flush() {}
 
 // Bytes returns what was kept.
 func (b *Buffer) Bytes() []byte { return b.buf.Bytes() }
+
+func schemaReport(res dialect.Result, skip *schema.Report) *schema.Report {
+	if res.Schema == nil && res.Class == outcome.OK {
+		return skip
+	}
+	return res.Schema
+}
