@@ -179,6 +179,9 @@ func (s *Server) Handler() http.Handler {
 		s.serve(w, r, openai, r.PathValue("model"))
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, anthropic, "") })
+	// Model invocation on a cloud platform (SigV4, binary event stream).
+	mux.HandleFunc("POST /model/{model}/invoke", s.bedrock(false))
+	mux.HandleFunc("POST /model/{model}/invoke-with-response-stream", s.bedrock(true))
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) { s.listModels(w, r, openai) })
 	mux.HandleFunc("GET /v1beta/models", func(w http.ResponseWriter, r *http.Request) { s.listModels(w, r, gemini) })
 	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) { s.embed(w, r, openai, "") })

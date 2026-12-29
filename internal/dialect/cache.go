@@ -185,6 +185,9 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 	if err := c.authorizeToken(ctx, hreq.Header, rd.token); err != nil {
 		return "", time.Time{}, err
 	}
+	if err := c.signRequest(hreq, rd.token, data); err != nil {
+		return "", time.Time{}, err
+	}
 	resp, err := c.HTTP.Do(hreq)
 	if err != nil {
 		return "", time.Time{}, err

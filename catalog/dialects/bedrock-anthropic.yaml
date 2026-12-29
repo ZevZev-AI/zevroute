@@ -1,0 +1,18 @@
+description: Anthropic models through a cloud model-invocation API with SigV4 auth (Bedrock style). The credential is an access key pair (ACCESS_KEY:SECRET[:SESSION_TOKEN] or JSON); set base_url to https://bedrock-runtime.{region}.amazonaws.com and dialect_vars region. Streams arrive as the binary event stream.
+extends: anthropic
+endpoint:
+  path: "/model/{model}/invoke"
+  stream_path: "/model/{model}/invoke-with-response-stream"
+auth: {type: sigv4, service: bedrock, region: "{region}"}
+vars: {region: us-east-1}
+stream: {format: aws_eventstream}
+request:
+  # The model is in the path; the API version is a body field.
+  - {op: delete, path: "$.model"}
+  - {op: delete, path: "$.stream"}
+  - {op: set, path: "$.anthropic_version", value: "bedrock-2023-05-31"}
+errors:
+  - {when: "status == 429 || (status == 400 && body.contains('ThrottlingException'))", outcome: overloaded, detail: throttled}
+  - {when: "status == 403 || body.contains('UnrecognizedClientException') || body.contains('ExpiredTokenException')", outcome: upstream_auth, detail: aws_auth}
+# The control-plane model list is a different service.
+models_endpoint: {disabled: true}

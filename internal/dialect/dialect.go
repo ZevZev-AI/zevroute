@@ -209,6 +209,13 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	req.ContentLength = size
 	req.GetBody = nil
 	req.Header = rd.Header
+	if err := c.signRequest(req, rd.token, rd.Body); err != nil {
+		var te *TokenError
+		if errors.As(err, &te) {
+			return Result{Class: te.Class, Detail: "sigv4: " + te.Detail}
+		}
+		return Result{Class: outcome.Skipped, Detail: "sigv4: " + err.Error()}
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -416,10 +423,18 @@ func stripFence(s string) string {
 
 func (c *Client) stream(parent context.Context, resp *http.Response, tr translator, call Call, w http.ResponseWriter, firstByte func() time.Duration) Result {
 	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if media != "text/event-stream" {
-		return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
+	var reader eventReader
+	if d := call.Target.Provider.Dialect; d != nil && d.StreamFormat == config.StreamAWSEventStream {
+		if media != "application/vnd.amazon.eventstream" {
+			return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
+		}
+		reader = &awsEventReader{r: bufio.NewReaderSize(resp.Body, 32<<10)}
+	} else {
+		if media != "text/event-stream" {
+			return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
+		}
+		reader = newSSEReader(bufio.NewReaderSize(resp.Body, 32<<10))
 	}
-	reader := newSSEReader(bufio.NewReaderSize(resp.Body, 32<<10))
 	var pending [][]byte
 	pendingBytes := 0
 	var ttft time.Duration

@@ -275,10 +275,10 @@ dialects:
 | 方言能力 | 说明 |
 |---|---|
 | `endpoint` | 路径模板（非流式 / 流式分别声明），可用 `{model}`、`{api_version}` 等变量 |
-| `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池。实现说明（M7）：服务账号为 `service_account`（JSON 密钥文件 → RS256 JWT bearer 断言，RFC 7523）与 `client_credentials`（client id + secret，`client_auth: body` 或 `basic`），可配 `token_url`（可用方言变量）、`scope`、`audience`；token 按"凭据 + token 地址 + scope"缓存，同一份凭据同时只有一次换取，剩余寿命 1/5（10 秒 ~ 5 分钟）时提前刷新，刷新失败而旧 token 未过期时继续使用。换取被拒（4xx）记 `upstream_auth`（冷却凭据并换 Key，30 秒内不重试），授权服务器 429 记 `overloaded`，不可达或 5xx 记 `connect_failed`（请求未发往模型上游）；trace 只记 OAuth 错误码。SigV4 尚未内置（可用 `sign` 插件钩子实现） |
+| `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池。实现说明（M7）：服务账号为 `service_account`（JSON 密钥文件 → RS256 JWT bearer 断言，RFC 7523）与 `client_credentials`（client id + secret，`client_auth: body` 或 `basic`），可配 `token_url`（可用方言变量）、`scope`、`audience`；token 按"凭据 + token 地址 + scope"缓存，同一份凭据同时只有一次换取，剩余寿命 1/5（10 秒 ~ 5 分钟）时提前刷新，刷新失败而旧 token 未过期时继续使用。换取被拒（4xx）记 `upstream_auth`（冷却凭据并换 Key，30 秒内不重试），授权服务器 429 记 `overloaded`，不可达或 5xx 记 `connect_failed`（请求未发往模型上游）；trace 只记 OAuth 错误码。M9 内置 `sigv4`（`service`、`region` 可用方言变量；凭据为访问密钥对，可带会话令牌）：在插件钩子之后对最终请求签名，请求体含暂存媒体时流式计算 SHA-256；非 S3 服务按 AWS 规则对路径段严格编码后二次编码签名；凭据格式错误记 `upstream_auth` 且不发出。与对象存储共用 `internal/sigv4` |
 | `model` | 模型名模板（加前缀、换命名空间） |
 | `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件 |
-| `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置 |
+| `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置。实现说明（M9）：`format: aws_eventstream` 读取 AWS 二进制事件流（校验 prelude 与消息 CRC32，事件载荷直接或经 `bytes` 字段 base64 携带协议族事件，异常转换为协议族错误事件：限流类为 `overloaded`，其余为 `unavailable`）；`ndjson` 与位置声明尚未实现 |
 | `errors` | 状态码 + 响应头 + 响应体 → Outcome 的有序规则（含"HTTP 200 但响应体里是错误"的识别），`retry_after` 来源 |
 | `rate_limit_headers` | 解析剩余额度头，提前冷却（可选） |
 | `media` | 渠道接受的媒体形式与大小上限，决定预处理输出（§8.3） |
@@ -1178,6 +1178,7 @@ zevroute/
 | **M6 接入面** | Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`，无状态子集）；上架时经网关拉取上游模型列表并按模型添加 Target；`image` / `native` 探测项 | 两种 SDK 形状的请求在跨协议兜底下返回各自格式（含流式与错误）；`zrctl provider models` 与 Console 能列出并添加模型 |
 | **M7 部署与鉴权** | `serve --with-console` 单进程模式；方言 `service_account` / `client_credentials` 鉴权（token 换取、缓存、提前刷新、失败分类）；内置 `vertex-gemini` 方言 | 单进程下调用与 Console 操作（含经网关的模型列表）正常；两种换取方式端到端通过，token 复用、错误凭据换 Key、授权服务器不可用时兜底均有用例 |
 | **M8 大媒体** | 媒体磁盘暂存区；`inline_base64` 请求体流式 base64；对象存储流式上传；上传中断记 `broken` | 大媒体在 OpenAI 与 Gemini 协议下逐字节正确送达；对象存储内容与 SHA-256 一致；上传中断记为 `broken`；请求结束后暂存区清空；48MiB 媒体经 inline_base64 发送时进程峰值内存远低于媒体大小 |
+| **M9 SigV4** | 方言 `sigv4` 鉴权（会话令牌、暂存媒体流式哈希、非 S3 路径编码）；`stream.format: aws_eventstream`；内置 `bedrock-anthropic`；SigV4 签名器抽到 `internal/sigv4` 与对象存储共用 | 签名通过 AWS 官方测试向量；网关发出的非流式、流式与含暂存媒体的请求，上游按收到的内容重新签名结果一致；事件流 CRC 校验、截断与异常映射有用例；凭据格式错误时不发出并兜底 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

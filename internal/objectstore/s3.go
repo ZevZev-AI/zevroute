@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/sigv4"
 )
 
 // Store holds objects.
@@ -43,20 +44,20 @@ func NewS3(c *config.CObjectStore, resolve Resolver) *S3 {
 	return &S3{spec: c.Spec, base: c.Endpoint, resolve: resolve, HTTP: &http.Client{Timeout: 60 * time.Second}, Now: time.Now}
 }
 
-func (s *S3) signer() (Signer, error) {
+func (s *S3) signer() (sigv4.Signer, error) {
 	ak, err := s.resolve(s.spec.AccessKey.Ref)
 	if err != nil {
-		return Signer{}, fmt.Errorf("object store access key: %w", err)
+		return sigv4.Signer{}, fmt.Errorf("object store access key: %w", err)
 	}
 	sk, err := s.resolve(s.spec.SecretKey.Ref)
 	if err != nil {
-		return Signer{}, fmt.Errorf("object store secret key: %w", err)
+		return sigv4.Signer{}, fmt.Errorf("object store secret key: %w", err)
 	}
 	region := s.spec.Region
 	if region == "" {
 		region = "us-east-1"
 	}
-	return Signer{AccessKey: ak, SecretKey: sk, Region: region, Service: "s3"}, nil
+	return sigv4.Signer{AccessKey: ak, SecretKey: sk, Region: region, Service: "s3"}, nil
 }
 
 func (s *S3) fullKey(key string) string { return strings.TrimPrefix(s.spec.Prefix+key, "/") }

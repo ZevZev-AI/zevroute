@@ -127,6 +127,11 @@ func TestDialectRejections(t *testing.T) {
 		"token fields":  {`d: {extends: openai, auth: {type: bearer, scope: x}}`, "are for service_account"},
 		"client auth":   {`d: {extends: openai, auth: {type: client_credentials, token_url: "https://t", client_auth: jwt}}`, "client_auth is body or basic"},
 		"token scheme":  {`d: {extends: openai, auth: {type: client_credentials, token_url: "ftp://t"}}`, "http(s) URL"},
+		"sigv4 scope":   {`d: {extends: openai, auth: {type: sigv4, service: bedrock}}`, "needs service and region"},
+		"sigv4 name":    {`d: {extends: openai, auth: {type: sigv4, service: s, region: r, name: X-Key}}`, "no name or prefix"},
+		"region misuse": {`d: {extends: openai, auth: {type: bearer, region: r}}`, "are for auth sigv4"},
+		"sigv4 var":     {`d: {extends: openai, auth: {type: sigv4, service: s, region: "{zone}"}}`, "undefined variables [zone]"},
+		"stream format": {`d: {extends: openai, stream: {format: ndjson}}`, "sse or aws_eventstream"},
 		"bad op":        {`d: {extends: openai, request: [{op: set, path: "$.a"}]}`, "value is required"},
 		"bad path":      {`d: {extends: openai, response: {usage: {input: "usage.in"}}}`, "must start with $"},
 	}
