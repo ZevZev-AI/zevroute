@@ -672,7 +672,22 @@ type DialectEndpoint struct {
 	StreamPath string `json:"stream_path,omitempty"`
 	// EmbeddingsPath is where embedding requests go.
 	EmbeddingsPath string `json:"embeddings_path,omitempty"`
+	// EmbeddingsFormat (gemini family) is batch_embed (default,
+	// batchEmbedContents) or predict (the cloud platform's :predict with
+	// instances / predictions).
+	EmbeddingsFormat string `json:"embeddings_format,omitempty"`
+	// CachePath (gemini family) is where explicit context caches are
+	// created (default /cachedContents next to the standard paths), and
+	// CacheModel the model resource named in them (default models/{model}).
+	CachePath  string `json:"cache_path,omitempty"`
+	CacheModel string `json:"cache_model,omitempty"`
 }
+
+// Gemini embedding formats.
+const (
+	EmbedBatch   = "batch_embed"
+	EmbedPredict = "predict"
+)
 
 // DialectStream describes how the upstream frames streamed responses.
 type DialectStream struct {

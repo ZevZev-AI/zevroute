@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/spool"
 )
 
@@ -52,8 +53,8 @@ func CacheMode(t *config.CTarget) string {
 		return CacheMarker
 	case "gemini":
 		// Explicit caches live next to the standard paths; a dialect with
-		// custom endpoints may not have them.
-		if d != nil && (d.Path != "" || d.StreamPath != "") {
+		// custom endpoints has them only where it says (cache_path).
+		if d != nil && (d.Path != "" || d.StreamPath != "") && d.CachePath == "" {
 			return ""
 		}
 		return CacheExplicit
@@ -153,7 +154,22 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	body := map[string]any{"model": "models/" + strings.TrimPrefix(rd.Model, "models/"), "ttl": fmt.Sprintf("%ds", int(ttl.Seconds()))}
+	model := "models/" + strings.TrimPrefix(rd.Model, "models/")
+	cachePath := "/cachedContents"
+	if d := call.Target.Provider.Dialect; d != nil {
+		vars := withVar(call.Target.Provider.Vars, "model", strings.TrimPrefix(rd.Model, "models/"))
+		if d.CacheModel != "" {
+			if model, err = mapping.Template(d.CacheModel, vars); err != nil {
+				return "", time.Time{}, err
+			}
+		}
+		if d.CachePath != "" {
+			if cachePath, err = mapping.Template(d.CachePath, vars); err != nil {
+				return "", time.Time{}, err
+			}
+		}
+	}
+	body := map[string]any{"model": model, "ttl": fmt.Sprintf("%ds", int(ttl.Seconds()))}
 	if len(system) > 0 {
 		body["systemInstruction"] = map[string]any{"parts": []gmPart{{"text": strings.Join(system, "\n\n")}}}
 	}
@@ -165,7 +181,7 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	base, err := url.Parse(strings.TrimRight(call.Target.Provider.Spec.BaseURL, "/") + "/cachedContents")
+	base, err := url.Parse(strings.TrimRight(call.Target.Provider.Spec.BaseURL, "/") + cachePath)
 	if err != nil {
 		return "", time.Time{}, err
 	}

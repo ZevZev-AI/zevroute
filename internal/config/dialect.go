@@ -33,6 +33,11 @@ type CDialect struct {
 	Path        string // "" = family default
 	StreamPath  string
 	EmbedPath   string
+	// EmbedFormat, CachePath and CacheModel are the gemini family's
+	// embedding body format and explicit cache endpoint.
+	EmbedFormat string
+	CachePath   string
+	CacheModel  string
 	Auth        *DialectAuth // nil = family default
 	Headers     map[string]string
 	Vars        map[string]string
@@ -175,6 +180,15 @@ func mergeDialect(p, c Dialect) Dialect {
 		if c.Endpoint.EmbeddingsPath != "" {
 			e.EmbeddingsPath = c.Endpoint.EmbeddingsPath
 		}
+		if c.Endpoint.EmbeddingsFormat != "" {
+			e.EmbeddingsFormat = c.Endpoint.EmbeddingsFormat
+		}
+		if c.Endpoint.CachePath != "" {
+			e.CachePath = c.Endpoint.CachePath
+		}
+		if c.Endpoint.CacheModel != "" {
+			e.CacheModel = c.Endpoint.CacheModel
+		}
 		out.Endpoint = &e
 	}
 	if c.Auth != nil {
@@ -252,10 +266,17 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	d.Family = fam
 	if s.Endpoint != nil {
 		d.Path, d.StreamPath, d.EmbedPath = s.Endpoint.Path, s.Endpoint.StreamPath, s.Endpoint.EmbeddingsPath
-		for _, p := range []string{d.Path, d.StreamPath, d.EmbedPath} {
+		d.EmbedFormat, d.CachePath, d.CacheModel = s.Endpoint.EmbeddingsFormat, s.Endpoint.CachePath, s.Endpoint.CacheModel
+		for _, p := range []string{d.Path, d.StreamPath, d.EmbedPath, d.CachePath} {
 			if p != "" && !strings.HasPrefix(p, "/") {
 				e.add("%s: endpoint paths must start with /", where)
 			}
+		}
+		if (d.EmbedFormat != "" || d.CachePath != "" || d.CacheModel != "") && fam != "gemini" {
+			e.add("%s: embeddings_format, cache_path and cache_model are for the gemini family", where)
+		}
+		if d.EmbedFormat != "" && d.EmbedFormat != EmbedBatch && d.EmbedFormat != EmbedPredict {
+			e.add("%s: embeddings_format must be batch_embed or predict", where)
 		}
 	}
 	if s.Auth != nil {
@@ -442,7 +463,7 @@ func checkDialectVars(e *errs, where string, d *CDialect, vars map[string]string
 		known[k] = true
 	}
 	var missing []string
-	for _, t := range []string{d.Path, d.StreamPath, d.EmbedPath, d.ModelTmpl} {
+	for _, t := range []string{d.Path, d.StreamPath, d.EmbedPath, d.CachePath, d.CacheModel, d.ModelTmpl} {
 		for _, v := range mapping.TemplateVars(t) {
 			if !known[v] {
 				missing = append(missing, v)
