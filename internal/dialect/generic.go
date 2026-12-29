@@ -1,6 +1,7 @@
 package dialect
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,7 +15,8 @@ import (
 // genericFamily speaks any "JSON in, JSON out" HTTP API (design §2.8): the
 // upstream body starts empty and the dialect's request operations build it
 // from the neutral request view ($.zr_input); the answer is read through
-// the dialect's response paths. It does not stream and has no embeddings.
+// the dialect's response paths. It streams when the dialect declares
+// stream.text (events read through the stream paths) and has no embeddings.
 type genericFamily struct{ d *config.CDialect }
 
 // inputView is the neutral request generic_json dialects copy from.
@@ -79,9 +81,9 @@ func inputView(call Call) (map[string]any, error) {
 	return out, nil
 }
 
-func (genericFamily) build(_ Call, stream bool) (string, []byte, http.Header, error) {
-	if stream {
-		return "", nil, nil, fmt.Errorf("generic_json does not stream")
+func (g genericFamily) build(_ Call, stream bool) (string, []byte, http.Header, error) {
+	if stream && !g.d.Streams() {
+		return "", nil, nil, fmt.Errorf("generic_json streams only with stream.text")
 	}
 	return "", []byte("{}"), http.Header{}, nil
 }
@@ -146,7 +148,119 @@ func scalarString(v any) (string, bool) {
 	return "", false
 }
 
-func (genericFamily) newStream(string) translator { return nil }
+func (g genericFamily) newStream(model string) translator {
+	return &genericStream{d: g.d, ch: newChunker("", model)}
+}
+
+// overloadHints mark an in-stream error as rate limiting or overload.
+var overloadHints = []string{"rate limit", "rate_limit", "ratelimit", "overloaded", "throttl", "too many requests", "resource_exhausted", "capacity"}
+
+// genericStream turns generic_json stream events into chat.completion
+// chunks through the dialect's stream paths. The finish chunk, carrying
+// the last usage seen, is sent when the stream is complete: at done_when,
+// else at a finish reason, else (neither declared) at EOF.
+type genericStream struct {
+	d        *config.CDialect
+	ch       *chunker
+	begun    bool
+	refused  bool
+	finished bool
+	reason   string
+	usage    Usage
+}
+
+func (s *genericStream) event(ev sseEvent) ([][]byte, *Result, bool) {
+	if s.finished {
+		return nil, nil, false
+	}
+	data := bytes.TrimSpace(ev.data)
+	if string(data) == "[DONE]" {
+		return s.end(), nil, true
+	}
+	doc, err := mapping.DecodeObject(data)
+	if err != nil {
+		return nil, &Result{Class: outcome.InvalidOutput, Detail: "malformed_event"}, false
+	}
+	var frames [][]byte
+	var parts []string
+	for _, v := range s.d.StreamText.All(doc) {
+		t, ok := v.(string)
+		if !ok {
+			return nil, &Result{Class: outcome.InvalidOutput, Detail: "text_not_string"}, false
+		}
+		parts = append(parts, t)
+	}
+	if t := strings.Join(parts, ""); t != "" {
+		frames = append(frames, s.ch.text(t))
+		s.begun = true
+	} else if e, ok := doc["error"]; ok && e != nil {
+		res := Result{Class: outcome.Unavailable, Detail: "stream_error_event"}
+		raw, _ := json.Marshal(e)
+		switch {
+		case hasAny(string(raw), contentFilterHints):
+			res.Class = outcome.ContentFiltered
+		case hasAny(string(raw), overloadHints):
+			res.Class = outcome.Overloaded
+		}
+		return nil, &res, false
+	}
+	s.usage = usageAt(doc, s.d.StreamUsageIn, s.d.StreamUsageOut, s.usage)
+	if s.d.StreamFinish != nil {
+		if v, ok := s.d.StreamFinish.Get(doc); ok {
+			if k, ok := scalarString(v); ok && k != "" {
+				s.reason = k
+				if m, ok := s.d.FinishMap[k]; ok {
+					s.reason = m
+				}
+			}
+		}
+	}
+	done := false
+	if s.d.StreamDone != nil {
+		var plain any
+		if json.Unmarshal(data, &plain) == nil {
+			// A field the event lacks means "not done".
+			done, _ = s.d.StreamDone.EvalEvent(plain)
+		}
+	} else {
+		done = s.reason != ""
+	}
+	if done {
+		return append(frames, s.end()...), nil, true
+	}
+	return frames, nil, false
+}
+
+// end sends the finish chunk and [DONE].
+func (s *genericStream) end() [][]byte {
+	s.finished = true
+	finish := s.reason
+	if finish == "" {
+		finish = "stop"
+	}
+	if finish == "content_filter" && !s.begun {
+		s.refused = true
+	}
+	var usage *oaUsage
+	if s.usage.Input+s.usage.Output > 0 {
+		usage = &oaUsage{PromptTokens: s.usage.Input, CompletionTokens: s.usage.Output, TotalTokens: s.usage.Input + s.usage.Output}
+	}
+	return [][]byte{s.ch.finish(finish, usage), doneFrame}
+}
+
+// finish: EOF is a valid end only when the dialect declares no end marker.
+func (s *genericStream) finish() ([][]byte, bool) {
+	if s.finished {
+		return nil, true
+	}
+	if s.d.StreamDone != nil || s.d.StreamFinish != nil {
+		return nil, false
+	}
+	return s.end(), true
+}
+
+func (s *genericStream) started() bool  { return s.begun }
+func (s *genericStream) filtered() bool { return s.refused }
 
 // applyGeneric runs the dialect operations on an empty body with the
 // neutral view as $.zr_input.
@@ -155,6 +269,7 @@ func applyGeneric(call Call, d *config.CDialect, in mapping.Input) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	view["stream"] = in.Vars.Stream
 	in.Request = view
 	body := map[string]any{}
 	if err := d.Ops.Apply(body, in); err != nil {

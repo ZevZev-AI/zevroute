@@ -151,7 +151,7 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 	}
 	chat := `{"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":16}`
 	embedding := t.Spec.Capabilities.Embedding
-	// generic_json dialects neither stream nor carry tools.
+	// generic_json dialects carry no tools and stream only with stream paths.
 	generic := t.Provider.Dialect != nil && t.Provider.Dialect.Family == config.FamilyGenericJSON
 	if embedding {
 		// Embedding models: auth and latency use an embedding request, the
@@ -169,7 +169,7 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 			add(r)
 			continue
 		}
-		if (it == Stream && (generic || t.Spec.Capabilities.NoStream)) || (it == Tools && generic) {
+		if (it == Stream && (!t.Provider.Dialect.Streams() || t.Spec.Capabilities.NoStream)) || (it == Tools && generic) {
 			r.Skipped, r.Detail = true, "not supported by this target"
 			add(r)
 			continue

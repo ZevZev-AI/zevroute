@@ -33,8 +33,11 @@ type Behavior struct {
 	ErrorBody string `json:"error_body,omitempty"`
 	// Headers are added to every response.
 	Headers map[string]string `json:"headers,omitempty"`
-	// StreamRaw, when set, is written verbatim as the SSE stream body.
+	// StreamRaw, when set, is written verbatim as the stream body.
 	StreamRaw string `json:"stream_raw,omitempty"`
+	// NDJSON frames streams as newline-delimited JSON (one event per line,
+	// application/x-ndjson) instead of SSE.
+	NDJSON bool `json:"ndjson,omitempty"`
 	// KeyStatus overrides Status for a specific bearer token (key-level faults).
 	KeyStatus map[string]int `json:"key_status,omitempty"`
 	// Keys, when set, are the only accepted tokens; others get 401.
@@ -438,6 +441,7 @@ func (s *Server) generic(w http.ResponseWriter, r *http.Request) {
 			Prompt string `json:"prompt"`
 			System string `json:"system"`
 		} `json:"input"`
+		Stream bool `json:"stream"`
 	}
 	if json.Unmarshal(raw, &body) != nil || body.Input.Prompt == "" {
 		w.Header().Set("Content-Type", "application/json")
@@ -473,6 +477,10 @@ func (s *Server) generic(w http.ResponseWriter, r *http.Request) {
 	content := b.Content
 	if content == "" {
 		content = "generic " + model + ": " + body.Input.Prompt
+	}
+	if body.Stream {
+		s.genericStream(w, r, content, b)
+		return
 	}
 	half := len(content) / 2
 	out, _ := json.Marshal(map[string]any{
@@ -610,12 +618,18 @@ func (s *Server) embed(w http.ResponseWriter, r *http.Request, proto protocol, p
 		"usage": map[string]int{"prompt_tokens": 3 * len(texts), "total_tokens": 3 * len(texts)}})
 }
 
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, proto protocol, model, content string, b Behavior) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.WriteHeader(http.StatusOK)
-	rc := http.NewResponseController(w)
+func (s *Server) stream(rw http.ResponseWriter, r *http.Request, proto protocol, model, content string, b Behavior) {
+	var w io.Writer = rw
+	if b.NDJSON {
+		rw.Header().Set("Content-Type", "application/x-ndjson")
+		w = ndjsonWriter{rw}
+	} else {
+		rw.Header().Set("Content-Type", "text/event-stream")
+	}
+	rw.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(rw)
 	if b.StreamRaw != "" {
-		_, _ = io.WriteString(w, b.StreamRaw)
+		_, _ = io.WriteString(rw, b.StreamRaw)
 		return
 	}
 	if proto == anthropic {
@@ -662,6 +676,58 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, proto protocol, 
 		fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
 		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	}
+	_ = rc.Flush()
+}
+
+// ndjsonWriter turns the SSE events written to it into ndjson lines: each
+// data payload becomes one line; event names, blank lines and [DONE] go.
+type ndjsonWriter struct{ w io.Writer }
+
+func (n ndjsonWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(string(p), "\n") {
+		line = strings.TrimRight(line, "\r")
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		if _, err := io.WriteString(n.w, data+"\n"); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+// genericStream answers a generic_json request with "stream": true as
+// ndjson: {"delta":{"text":...}} lines, then {"done":true,...} with the
+// stop reason and usage.
+func (s *Server) genericStream(w http.ResponseWriter, r *http.Request, content string, b Behavior) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	if b.StreamRaw != "" {
+		_, _ = io.WriteString(w, b.StreamRaw)
+		return
+	}
+	chunks := b.StreamChunks
+	if chunks == 0 {
+		chunks = 3
+	}
+	for i := 0; i < chunks; i++ {
+		if b.BreakAfterChunks > 0 && i == b.BreakAfterChunks {
+			panic(http.ErrAbortHandler)
+		}
+		if i > 0 && b.ChunkDelayMS > 0 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Duration(b.ChunkDelayMS) * time.Millisecond):
+			}
+		}
+		line, _ := json.Marshal(map[string]any{"delta": map[string]string{"text": fmt.Sprintf("%s[%d]", content, i)}, "done": false})
+		_, _ = w.Write(append(line, '\n'))
+		_ = rc.Flush()
+	}
+	_, _ = io.WriteString(w, `{"done":true,"stop":"END","meter":{"in":7,"out":3}}`+"\n")
 	_ = rc.Flush()
 }
 

@@ -273,12 +273,13 @@ func Eligible(t *config.CTarget, f request.Features) string {
 	if f.JSON && !caps.JSON {
 		return "ineligible:json"
 	}
-	// generic_json dialects neither carry tools nor stream.
+	// generic_json dialects never carry tools and stream only when they
+	// declare stream positions.
 	generic := t.Provider.Dialect != nil && t.Provider.Dialect.Family == config.FamilyGenericJSON
 	if f.Tools && (!caps.Tools || generic) {
 		return "ineligible:tools"
 	}
-	if f.Stream && (caps.NoStream || generic) {
+	if f.Stream && (caps.NoStream || !t.Provider.Dialect.Streams()) {
 		return "ineligible:stream"
 	}
 	for k, v := range f.Native {

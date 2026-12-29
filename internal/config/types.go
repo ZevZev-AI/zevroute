@@ -620,14 +620,28 @@ type DialectEndpoint struct {
 
 // DialectStream describes how the upstream frames streamed responses.
 type DialectStream struct {
-	// Format is sse (default) or aws_eventstream (the binary event stream
-	// of AWS service APIs, each event carrying a family event as JSON).
+	// Format is sse (default), ndjson (one JSON event per line) or
+	// aws_eventstream (the binary event stream of AWS service APIs, each
+	// event carrying a family event as JSON).
 	Format string `json:"format,omitempty"`
+	// Text, FinishReason, Usage and DoneWhen locate fields within each
+	// streamed event; they are for the generic_json family, which streams
+	// only when Text is set. Text is the incremental answer text (a list of
+	// strings is joined); FinishReason is mapped through response.finish_map;
+	// Usage holds cumulative token counts (the last value wins).
+	Text         string      `json:"text,omitempty"`
+	FinishReason string      `json:"finish_reason,omitempty"`
+	Usage        *UsagePaths `json:"usage,omitempty"`
+	// DoneWhen is a condition over the parsed event (`event`) marking the
+	// last one, e.g. "event.done == true". Without it the stream ends at a
+	// finish reason, or at EOF when no finish_reason path is declared.
+	DoneWhen string `json:"done_when,omitempty"`
 }
 
 // Stream formats.
 const (
 	StreamSSE            = "sse"
+	StreamNDJSON         = "ndjson"
 	StreamAWSEventStream = "aws_eventstream"
 )
 

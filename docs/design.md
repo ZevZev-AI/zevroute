@@ -262,7 +262,7 @@ dialects:
     response:
       usage: {input: "$.usageMetadata.promptTokenCount", output: "$.usageMetadata.candidatesTokenCount"}
       request_id_header: x-request-id
-    stream: {format: sse, done_when: "event.candidates[0].finishReason != ''"}
+    stream: {format: sse}                           # 三大协议族的事件结构内置；位置声明（text / usage / done_when）只用于 generic_json
     errors:                                         # 有序规则，第一条命中生效；条件用 CEL（沙箱、有界）
       - {when: "status == 429 || body.contains('RESOURCE_EXHAUSTED')", outcome: overloaded, retry_after: header.retry-after}
       - {when: "status == 400 && body.contains('cachedContent')", outcome: cache_invalid}
@@ -278,7 +278,7 @@ dialects:
 | `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池。实现说明（M7）：服务账号为 `service_account`（JSON 密钥文件 → RS256 JWT bearer 断言，RFC 7523）与 `client_credentials`（client id + secret，`client_auth: body` 或 `basic`），可配 `token_url`（可用方言变量）、`scope`、`audience`；token 按"凭据 + token 地址 + scope"缓存，同一份凭据同时只有一次换取，剩余寿命 1/5（10 秒 ~ 5 分钟）时提前刷新，刷新失败而旧 token 未过期时继续使用。换取被拒（4xx）记 `upstream_auth`（冷却凭据并换 Key，30 秒内不重试），授权服务器 429 记 `overloaded`，不可达或 5xx 记 `connect_failed`（请求未发往模型上游）；trace 只记 OAuth 错误码。M9 内置 `sigv4`（`service`、`region` 可用方言变量；凭据为访问密钥对，可带会话令牌）：在插件钩子之后对最终请求签名，请求体含暂存媒体时流式计算 SHA-256；非 S3 服务按 AWS 规则对路径段严格编码后二次编码签名；凭据格式错误记 `upstream_auth` 且不发出。与对象存储共用 `internal/sigv4` |
 | `model` | 模型名模板（加前缀、换命名空间） |
 | `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件 |
-| `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置。实现说明（M9）：`format: aws_eventstream` 读取 AWS 二进制事件流（校验 prelude 与消息 CRC32，事件载荷直接或经 `bytes` 字段 base64 携带协议族事件，异常转换为协议族错误事件：限流类为 `overloaded`，其余为 `unavailable`）；`ndjson` 与位置声明尚未实现 |
+| `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置。实现说明（M9）：`format: aws_eventstream` 读取 AWS 二进制事件流（校验 prelude 与消息 CRC32，事件载荷直接或经 `bytes` 字段 base64 携带协议族事件，异常转换为协议族错误事件：限流类为 `overloaded`，其余为 `unavailable`）；M11 实现 `format: ndjson`（每个非空行一个 JSON 事件，单行上限 16MiB；三大协议族每行是该协议族的事件，`generic_json` 每行是一个流事件），以及 `generic_json` 的流字段位置：`text`（增量文本，必填）、`finish_reason`（经 `response.finish_map`）、`usage`（取最后值）、`done_when`（CEL，变量 `event` 为当前事件，缺字段视为未结束）。结束判定依次为 `done_when`、结束原因、EOF；声明了结束标记却先到 EOF 记断流。首个文本前的 `error` 事件按内容分为 `overloaded` / `content_filtered` / `unavailable` 并兜底 |
 | `errors` | 状态码 + 响应头 + 响应体 → Outcome 的有序规则（含"HTTP 200 但响应体里是错误"的识别），`retry_after` 来源 |
 | `rate_limit_headers` | 解析剩余额度头，提前冷却（可选） |
 | `media` | 渠道接受的媒体形式与大小上限，决定预处理输出（§8.3） |
@@ -296,7 +296,7 @@ dialects:
 - 失败语义：请求侧钩子失败记为 `skipped`，可以安全兜底；`transform_response` 失败记为 `invalid_output`；`classify_error` 失败时退回声明式错误规则。
 
 实现约定（M5）：
-- `generic_json`：上游请求体从 `{}` 开始，方言 `request` 操作从中立视图 `$.zr_input`（`model`、`system`、`prompt`、`text`、`messages`、`max_tokens`、`temperature`、`top_p`、`stop`、`json`）拷贝字段；只有该协议族可以读取 `$.zr_input`。响应用 `response.text`（多值按顺序拼接）、`finish_reason` + `finish_map`、`usage` 读取，转成 `chat.completion`。必须声明 `endpoint.path` 和 `response.text`；不流式、不带工具，规划器对流式和工具请求判为 `ineligible:stream` / `ineligible:tools`。
+- `generic_json`：上游请求体从 `{}` 开始，方言 `request` 操作从中立视图 `$.zr_input`（`model`、`system`、`prompt`、`text`、`messages`、`max_tokens`、`temperature`、`top_p`、`stop`、`json`、`stream`）拷贝字段；只有该协议族可以读取 `$.zr_input`。响应用 `response.text`（多值按顺序拼接）、`finish_reason` + `finish_map`、`usage` 读取，转成 `chat.completion`。必须声明 `endpoint.path` 和 `response.text`；不带工具（`ineligible:tools`）。声明 `stream.text` 后可流式（`$.zr_input.stream` 供映射操作设置上游的流式开关，`endpoint.stream_path` 可选），否则流式请求判为 `ineligible:stream`。
 - 内置厂商方言 `deepseek`、`dashscope`、`moonshot`、`zhipu`、`mistral` 均 `extends: openai`，只补错误规则：余额耗尽 / 欠费 → `upstream_auth` 并冷却当前 Key 1 小时，审核拒绝 → `content_filtered`，限流 / 过载 → `overloaded`。
 
 **方言不允许**：任意网络访问、读取环境变量、读取其他渠道的凭据、修改 Outcome 表以外的执行器行为。
@@ -1180,6 +1180,7 @@ zevroute/
 | **M8 大媒体** | 媒体磁盘暂存区；`inline_base64` 请求体流式 base64；对象存储流式上传；上传中断记 `broken` | 大媒体在 OpenAI 与 Gemini 协议下逐字节正确送达；对象存储内容与 SHA-256 一致；上传中断记为 `broken`；请求结束后暂存区清空；48MiB 媒体经 inline_base64 发送时进程峰值内存远低于媒体大小 |
 | **M9 SigV4** | 方言 `sigv4` 鉴权（会话令牌、暂存媒体流式哈希、非 S3 路径编码）；`stream.format: aws_eventstream`；内置 `bedrock-anthropic`；SigV4 签名器抽到 `internal/sigv4` 与对象存储共用 | 签名通过 AWS 官方测试向量；网关发出的非流式、流式与含暂存媒体的请求，上游按收到的内容重新签名结果一致；事件流 CRC 校验、截断与异常映射有用例；凭据格式错误时不发出并兜底 |
 | **M10 多模态探测** | `audio`（代码生成的 WAV）与 `video`（内嵌 1 秒 MP4）探测项；晋级时按模态去掉未通过的能力 | OpenAI 与 Gemini 形状的请求携带正确的样本与 MIME；上游拒绝某一模态时只该项失败；无法表达该模态的协议族不发出请求并注明；未声明模态的 Target 跳过 |
+| **M11 ndjson 流** | `stream.format: ndjson`；`generic_json` 流式与流字段位置（`text`、`finish_reason`、`usage`、`done_when`） | 三大协议族的事件经 ndjson 送达时转换结果与 SSE 一致；`generic_json` 流按声明的路径拼出增量文本、结束原因与用量；结束标记前 EOF 记断流；首个文本前的错误事件与非 JSON 行可兜底；未声明流字段的 `generic_json` 目标仍判 `ineligible:stream` |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

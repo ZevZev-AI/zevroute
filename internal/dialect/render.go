@@ -181,9 +181,12 @@ func Render(call Call) (Rendered, error) {
 		h.Set("Content-Type", "application/json")
 	}
 	if stream && h.Get("Accept") == "" {
-		if d != nil && d.StreamFormat == config.StreamAWSEventStream {
+		switch {
+		case d != nil && d.StreamFormat == config.StreamAWSEventStream:
 			h.Set("Accept", "application/vnd.amazon.eventstream")
-		} else {
+		case d != nil && d.StreamFormat == config.StreamNDJSON:
+			h.Set("Accept", "application/x-ndjson")
+		default:
 			h.Set("Accept", "text/event-stream")
 		}
 	}
@@ -289,6 +292,12 @@ func usageFrom(d *config.CDialect, data []byte, cur Usage) Usage {
 	if err != nil {
 		return cur
 	}
+	return usageAt(obj, d.UsageIn, d.UsageOut, cur)
+}
+
+// usageAt reads token counts at in and out (either may be nil) from a
+// document decoded with json.Number.
+func usageAt(obj any, in, out mapping.Path, cur Usage) Usage {
 	num := func(p mapping.Path) (int, bool) {
 		if p == nil {
 			return 0, false
@@ -307,10 +316,10 @@ func usageFrom(d *config.CDialect, data []byte, cur Usage) Usage {
 		}
 		return 0, false
 	}
-	if n, ok := num(d.UsageIn); ok {
+	if n, ok := num(in); ok {
 		cur.Input = n
 	}
-	if n, ok := num(d.UsageOut); ok {
+	if n, ok := num(out); ok {
 		cur.Output = n
 	}
 	return cur

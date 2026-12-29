@@ -50,8 +50,20 @@ type CDialect struct {
 	Models     *ModelsEndpoint
 	ModelsList mapping.Path
 	Plugin     *CPlugin
-	// StreamFormat is sse or aws_eventstream.
+	// StreamFormat is sse, ndjson or aws_eventstream.
 	StreamFormat string
+	// StreamText, StreamFinish, StreamUsageIn, StreamUsageOut and StreamDone
+	// read generic_json stream events; StreamText != nil means it streams.
+	StreamText     mapping.Path
+	StreamFinish   mapping.Path
+	StreamUsageIn  mapping.Path
+	StreamUsageOut mapping.Path
+	StreamDone     *mapping.Condition
+}
+
+// Streams reports whether the dialect can carry streamed requests.
+func (d *CDialect) Streams() bool {
+	return d == nil || d.Family != FamilyGenericJSON || d.StreamText != nil
 }
 
 // CErrorRule is a compiled dialect error rule.
@@ -297,10 +309,45 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	d.StreamFormat = StreamSSE
 	if s.Stream != nil && s.Stream.Format != "" {
 		switch s.Stream.Format {
-		case StreamSSE, StreamAWSEventStream:
+		case StreamSSE, StreamNDJSON, StreamAWSEventStream:
 			d.StreamFormat = s.Stream.Format
 		default:
-			e.add("%s: stream format must be sse or aws_eventstream", where)
+			e.add("%s: stream format must be sse, ndjson or aws_eventstream", where)
+		}
+	}
+	var err error
+	if st := s.Stream; st != nil && (st.Text != "" || st.FinishReason != "" || st.Usage != nil || st.DoneWhen != "") {
+		if fam != FamilyGenericJSON {
+			e.add("%s: stream text, finish_reason, usage and done_when are for the generic_json family", where)
+		} else if st.Text == "" {
+			e.add("%s: a streaming generic_json dialect needs stream.text", where)
+		}
+		if st.Text != "" {
+			if d.StreamText, err = mapping.ParsePath(st.Text, true); err != nil {
+				e.add("%s: stream.text: %v", where, err)
+			}
+		}
+		if st.FinishReason != "" {
+			if d.StreamFinish, err = mapping.ParsePath(st.FinishReason, false); err != nil {
+				e.add("%s: stream.finish_reason: %v", where, err)
+			}
+		}
+		if u := st.Usage; u != nil {
+			if u.Input != "" {
+				if d.StreamUsageIn, err = mapping.ParsePath(u.Input, false); err != nil {
+					e.add("%s: stream.usage.input: %v", where, err)
+				}
+			}
+			if u.Output != "" {
+				if d.StreamUsageOut, err = mapping.ParsePath(u.Output, false); err != nil {
+					e.add("%s: stream.usage.output: %v", where, err)
+				}
+			}
+		}
+		if st.DoneWhen != "" {
+			if d.StreamDone, err = mapping.CompileEvent(st.DoneWhen); err != nil {
+				e.add("%s: stream.done_when: %v", where, err)
+			}
 		}
 	}
 	ops, err := mapping.CompileOps(s.Request)
@@ -318,8 +365,8 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		if s.Response == nil || s.Response.Text == "" {
 			e.add("%s: generic_json needs response.text", where)
 		}
-		if d.StreamPath != "" {
-			e.add("%s: generic_json does not stream; remove endpoint.stream_path", where)
+		if d.StreamPath != "" && (s.Stream == nil || s.Stream.Text == "") {
+			e.add("%s: generic_json streams only with stream.text; remove endpoint.stream_path", where)
 		}
 	}
 	if r := s.Response; r != nil {
