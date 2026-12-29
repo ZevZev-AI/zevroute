@@ -403,3 +403,68 @@ scenes:
 		}
 	}
 }
+
+func TestMediaPrecheckConfig(t *testing.T) {
+	const doc = `
+schema_version: 1
+object_stores:
+  st: {kind: s3, endpoint: "https://s3.example.com", bucket: b, public_base_url: "https://cdn.example.com/m",
+       access_key: {ref: "env://A"}, secret_key: {ref: "env://S"}}
+preprocessors:
+  m:
+    kind: media
+    store: st
+    limits: {probe_size: range, rehost_hosts: [Media.Example.com], on_unlisted: reject, max_timeout_ms: {public_https: 2000}}
+    backends: [{name: local}]
+  g:
+    kind: media
+    backends: [{name: local}]
+providers:
+  p: {dialect: openai, base_url: "https://up.example.com/v1"}
+targets:
+  t: {provider: p, model: m, preprocess: {pipeline: m, output: public_https, timeout_ms: 5000}}
+  u: {provider: p, model: m2, preprocess: {pipeline: g, output: inline_base64, on_failure: original_refs, original_refs_hosts: [cdn.example.com]}}
+scenes:
+  s:
+    budget_ms: 1000
+    chain: [{name: s1, candidates: [{target: t}, {target: u}]}]
+`
+	snap, err := Load([]byte(doc), "r1", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := snap.Targets["t"].Preprocess
+	if tp.Timeout != 2*time.Second || !tp.Pipeline.Probe || !tp.Pipeline.Rehost["media.example.com"] || !tp.Pipeline.RejectUnlisted {
+		t.Fatalf("media limits: timeout %v %+v", tp.Timeout, tp.Pipeline)
+	}
+	if up := snap.Targets["u"].Preprocess; !up.OriginalHosts["cdn.example.com"] || len(up.OriginalHosts) != 1 {
+		t.Fatalf("original_refs_hosts: %v", up.OriginalHosts)
+	}
+	cases := map[string]struct{ from, to, want string }{
+		"probe_size":         {"probe_size: range", "probe_size: head", "probe_size must be range"},
+		"rehost glob":        {"rehost_hosts: [Media.Example.com]", "rehost_hosts: ['*.example.com']", "exact host names"},
+		"rehost port":        {"rehost_hosts: [Media.Example.com]", "rehost_hosts: ['media.example.com:443']", "exact host names"},
+		"on_unlisted":        {"on_unlisted: reject", "on_unlisted: drop", "on_unlisted must be"},
+		"on_unlisted alone":  {"rehost_hosts: [Media.Example.com], ", "", "on_unlisted needs rehost_hosts"},
+		"timeout output":     {"max_timeout_ms: {public_https: 2000}", "max_timeout_ms: {gcs: 2000}", "unknown output"},
+		"timeout range":      {"max_timeout_ms: {public_https: 2000}", "max_timeout_ms: {public_https: 50}", "within [100, 600000]"},
+		"public needs base":  {`, public_base_url: "https://cdn.example.com/m"`, "", "needs public_base_url"},
+		"public base scheme": {`public_base_url: "https://cdn.example.com/m"`, `public_base_url: "http://cdn.example.com/m"`, "public_base_url must be"},
+		"public base query":  {`public_base_url: "https://cdn.example.com/m"`, `public_base_url: "https://cdn.example.com/m?x=1"`, "public_base_url must be"},
+		"orig hosts alone":   {"on_failure: original_refs, ", "", "needs on_failure: original_refs"},
+		"orig hosts glob":    {"original_refs_hosts: [cdn.example.com]", "original_refs_hosts: ['cdn.*']", "exact host names"},
+		"text limits":        {"  g:\n    kind: media\n", "  g:\n    kind: media\n  x:\n    kind: text\n    limits: {probe_size: range}\n", "only apply to media"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			d := strings.Replace(doc, c.from, c.to, 1)
+			if d == doc {
+				t.Fatalf("replacement did not apply")
+			}
+			_, err := Load([]byte(d), "r1", 1, "test")
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}

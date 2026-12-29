@@ -25,6 +25,11 @@ type CPreprocessor struct {
 	StreamOver  int64
 	// Weights are the backends' weights, defaults applied.
 	Weights []int
+	// Probe is limits.probe_size: range; Rehost (nil: every host) holds
+	// limits.rehost_hosts, lower-cased, and RejectUnlisted on_unlisted.
+	Probe          bool
+	Rehost         map[string]bool
+	RejectUnlisted bool
 	// Local is true when some backend runs in process (and so needs the
 	// store for signed_https and object_uri output).
 	Local bool
@@ -95,7 +100,9 @@ func luhn(s string) bool {
 var textRoles = map[string]bool{"system": true, "developer": true, "user": true, "assistant": true, "tool": true}
 
 func compileText(e *errs, w string, p Preprocessor, cp *CPreprocessor) {
-	if len(p.Backends) > 0 || len(p.Overflow) > 0 || p.Store != "" || p.SignedTTLMS != 0 || p.Limits.MaxAssetBytes != 0 || p.Limits.MaxBatchBytes != 0 || p.Limits.StreamOverBytes != 0 || len(p.Limits.AllowedHosts) > 0 || p.Limits.AllowPrivate {
+	l := p.Limits
+	if len(p.Backends) > 0 || len(p.Overflow) > 0 || p.Store != "" || p.SignedTTLMS != 0 || l.MaxAssetBytes != 0 || l.MaxBatchBytes != 0 || l.StreamOverBytes != 0 || len(l.AllowedHosts) > 0 || l.AllowPrivate ||
+		l.ProbeSize != "" || len(l.RehostHosts) > 0 || l.OnUnlisted != "" || len(l.MaxTimeoutMS) > 0 {
 		e.add("%s: backends, overflow, store, signed_ttl_ms and limits only apply to media preprocessors", w)
 	}
 	if p.Redact == nil && p.Trim == nil {
@@ -175,7 +182,29 @@ type CTargetPreprocess struct {
 	Output    string
 	Timeout   time.Duration
 	OnFailure string
+	// OriginalHosts (nil: any) limits the original_refs fallback to https
+	// references on these exact hosts, lower-cased.
+	OriginalHosts map[string]bool
 }
+
+// exactHosts validates a list of exact host names and returns it as a set.
+func exactHosts(e *errs, where, field string, hosts []string) map[string]bool {
+	if len(hosts) == 0 {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, h := range hosts {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		if lh == "" || strings.ContainsAny(lh, "*?[]/: ") {
+			e.add("%s: %s needs exact host names (got %q)", where, field, h)
+			continue
+		}
+		out[lh] = true
+	}
+	return out
+}
+
+var mediaOutputs = map[string]bool{OutputInline: true, OutputSigned: true, OutputObjectURI: true, OutputPublic: true}
 
 // Overflow conditions.
 var overflowConditions = map[string]bool{"admission_full": true, "http_429": true, "unavailable": true}
@@ -200,6 +229,12 @@ func compileObjectStores(e *errs, doc *Document) map[string]*CObjectStore {
 		for what, ref := range map[string]CredentialRef{"access_key": os.AccessKey, "secret_key": os.SecretKey} {
 			if !validCredentialRef(ref.Ref) {
 				e.add("%s: %s must be env://, file:// or secret://<id>", w, what)
+			}
+		}
+		if os.PublicBaseURL != "" {
+			pu, err := url.Parse(os.PublicBaseURL)
+			if err != nil || pu.Scheme != "https" || pu.Host == "" || pu.User != nil || pu.RawQuery != "" || pu.Fragment != "" {
+				e.add("%s: public_base_url must be an https URL without credentials, query or fragment", w)
 			}
 		}
 		out[name] = &CObjectStore{Name: name, Spec: os, Endpoint: u}
@@ -249,6 +284,32 @@ func compilePreprocessors(e *errs, doc *Document, stores map[string]*CObjectStor
 		for _, h := range p.Limits.AllowedHosts {
 			if _, err := path.Match(h, ""); err != nil || h == "" {
 				e.add("%s: invalid allowed host %q", w, h)
+			}
+		}
+		switch p.Limits.ProbeSize {
+		case "":
+		case "range":
+			cp.Probe = true
+		default:
+			e.add("%s: limits.probe_size must be range", w)
+		}
+		cp.Rehost = exactHosts(e, w, "limits.rehost_hosts", p.Limits.RehostHosts)
+		switch p.Limits.OnUnlisted {
+		case "", "original":
+		case "reject":
+			cp.RejectUnlisted = true
+		default:
+			e.add("%s: limits.on_unlisted must be original or reject", w)
+		}
+		if p.Limits.OnUnlisted != "" && len(p.Limits.RehostHosts) == 0 {
+			e.add("%s: limits.on_unlisted needs rehost_hosts", w)
+		}
+		for out, v := range p.Limits.MaxTimeoutMS {
+			if !mediaOutputs[out] {
+				e.add("%s: limits.max_timeout_ms: unknown output %q", w, out)
+			}
+			if v < 100 || v > 600000 {
+				e.add("%s: limits.max_timeout_ms must be within [100, 600000]", w)
 			}
 		}
 		if p.Store != "" {
@@ -372,12 +433,15 @@ func compileTargetPreprocess(e *errs, where string, tp *TargetPreprocess, pipes 
 			e.add("%s: preprocess output only applies to media pipelines", where)
 		}
 	case tp.Output == OutputInline:
-	case tp.Output == OutputSigned || tp.Output == OutputObjectURI:
+	case tp.Output == OutputSigned || tp.Output == OutputObjectURI || tp.Output == OutputPublic:
 		if out.Pipeline.Local && out.Pipeline.Store == nil {
 			e.add("%s: preprocess output %s needs a store for the pipeline's local backends", where, tp.Output)
 		}
+		if tp.Output == OutputPublic && out.Pipeline.Local && out.Pipeline.Store != nil && out.Pipeline.Store.Spec.PublicBaseURL == "" {
+			e.add("%s: preprocess output public_https needs public_base_url on store %s", where, out.Pipeline.Store.Name)
+		}
 	default:
-		e.add("%s: preprocess output must be inline_base64, signed_https or object_uri", where)
+		e.add("%s: preprocess output must be inline_base64, signed_https, object_uri or public_https", where)
 	}
 	if out.OnFailure == "" {
 		out.OnFailure = OnFailureSkip
@@ -389,6 +453,15 @@ func compileTargetPreprocess(e *errs, where string, tp *TargetPreprocess, pipes 
 		out.Timeout = 10 * time.Second
 	} else if tp.TimeoutMS < 100 || tp.TimeoutMS > 600000 {
 		e.add("%s: preprocess timeout_ms must be within [100, 600000]", where)
+	}
+	if out.Pipeline != nil {
+		if c, ok := out.Pipeline.Spec.Limits.MaxTimeoutMS[tp.Output]; ok && ms(c) < out.Timeout {
+			out.Timeout = ms(c)
+		}
+	}
+	out.OriginalHosts = exactHosts(e, where, "preprocess original_refs_hosts", tp.OriginalRefsHosts)
+	if out.OriginalHosts != nil && out.OnFailure != OnFailureOriginal {
+		e.add("%s: preprocess original_refs_hosts needs on_failure: original_refs", where)
 	}
 	return out
 }

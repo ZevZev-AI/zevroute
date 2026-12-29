@@ -6,6 +6,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
@@ -104,6 +105,8 @@ type run struct {
 	// gateway cannot compile).
 	output     *dialect.OutputCheck
 	outputSkip *schema.Report
+	// halted is set when an attempt ended the request before sending.
+	halted bool
 }
 
 // enterStage records that the request left its current stage for name.
@@ -284,7 +287,11 @@ func (r *run) execute(ctx context.Context) {
 						r.skip(st.Spec.Name, t.Name, "budget")
 						break candidates
 					}
-					for _, h := range r.hedge(ctx, st, a, partner, limit) {
+					hs := r.hedge(ctx, st, a, partner, limit)
+					if r.halted {
+						return
+					}
+					for _, h := range hs {
 						if !h.sent {
 							continue
 						}
@@ -319,6 +326,9 @@ func (r *run) execute(ctx context.Context) {
 					break candidates
 				}
 				res, key, sent := r.attempt(ctx, st, a, now, limit, excludeKeys, r.w, false)
+				if r.halted {
+					return
+				}
 				if !sent {
 					break // skipped before sending; reason already recorded
 				}
@@ -467,9 +477,13 @@ func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, 
 // preprocess prepares the request for t. ok is false when the target must
 // be skipped; with on_failure: original_refs a failure sends the request
 // unchanged.
-func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time) (*request.Request, bool) {
+// errOriginalRefs: the original_refs fallback is not allowed for the
+// request's references (original_refs_hosts).
+var errOriginalRefs = errors.New("original references not allowed")
+
+func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time) (*request.Request, error) {
 	if r.e.Preprocess == nil {
-		return nil, false
+		return nil, errors.New("no preprocessor")
 	}
 	r.prepMu.Lock()
 	defer r.prepMu.Unlock()
@@ -484,13 +498,16 @@ func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time
 		defer c2()
 	}
 	req, err := r.e.Preprocess.Run(pctx, t, r.in.Req, r.prep)
-	if err == nil {
-		return req, true
+	if err == nil || errors.Is(err, preprocess.ErrMediaTooLarge) {
+		return req, err
 	}
 	if t.Preprocess.OnFailure == config.OnFailureOriginal && ctx.Err() == nil {
-		return r.in.Req, true
+		if !preprocess.OriginalRefsAllowed(r.in.Req, t.Preprocess.OriginalHosts) {
+			return nil, errOriginalRefs
+		}
+		return r.in.Req, nil
 	}
-	return nil, false
+	return nil, err
 }
 
 // attempt sends one request. sent is false when the target was skipped
@@ -544,11 +561,26 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	}
 	req := r.in.Req
 	if t.Preprocess != nil {
-		var ok bool
-		if req, ok = r.preprocess(ctx, t, limit); !ok {
+		var err error
+		if req, err = r.preprocess(ctx, t, limit); err != nil {
 			releaseQuota()
 			permit.Done(now, outcome.Skipped)
-			r.skip(stage, t.Name, "preprocess_failed")
+			if errors.Is(err, preprocess.ErrMediaTooLarge) {
+				// Over the media limits for any target: the request ends.
+				r.skip(stage, t.Name, "media_too_large")
+				r.mu.Lock() // the two attempts of a hedge may both get here
+				if !r.halted {
+					r.halted = true
+					r.finish(outcome.RequestInvalid, "media_too_large")
+				}
+				r.mu.Unlock()
+				return dialect.Result{}, credential.Key{}, false
+			}
+			reason := "preprocess_failed"
+			if errors.Is(err, errOriginalRefs) {
+				reason = "original_refs_refused"
+			}
+			r.skip(stage, t.Name, reason)
 			return dialect.Result{}, credential.Key{}, false
 		}
 		// The attempt timeout starts once the request is ready to send.
@@ -665,9 +697,11 @@ func (r *run) finish(c outcome.Class, code string) {
 		r.out.Status = http.StatusGatewayTimeout
 	case "upstream_outcome_unknown":
 		r.out.Status = http.StatusBadGateway
+	case "media_too_large":
+		r.out.Status = http.StatusRequestEntityTooLarge
 	}
 	r.out.Code = code
-	r.out.Retryable = !r.submitted && c != outcome.Cancelled
+	r.out.Retryable = !r.submitted && c != outcome.Cancelled && code != "media_too_large"
 }
 
 func fallbackAllows(f *config.CandidateFallback, res dialect.Result) bool {

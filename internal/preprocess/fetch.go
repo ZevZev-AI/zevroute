@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -82,6 +83,58 @@ func (f *fetcher) checkURL(u *url.URL) error {
 
 // errTooLarge marks a size limit.
 var errTooLarge = errors.New("media too large")
+
+// ErrMediaTooLarge ends a request whose media is over a pipeline's limits
+// when the pipeline checks sizes up front (limits.probe_size).
+var ErrMediaTooLarge = errors.New("media_too_large")
+
+// probe asks an http(s) asset's size with a one-byte ranged GET. ok is
+// false when the size cannot be told (no length, errors): the caller goes
+// ahead as if no probe had run.
+func (f *fetcher) probe(ctx context.Context, ref string) (size int64, ok bool) {
+	u, err := url.Parse(ref)
+	if err != nil || f.checkURL(u) != nil {
+		return 0, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	switch resp.StatusCode {
+	case http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+		return totalOf(resp.Header.Get("Content-Range"))
+	case http.StatusOK:
+		if resp.ContentLength >= 0 {
+			return resp.ContentLength, true
+		}
+	}
+	return 0, false
+}
+
+// totalOf reads the complete length of a Content-Range header
+// ("bytes 0-0/1234" or "bytes */1234").
+func totalOf(cr string) (int64, bool) {
+	_, total, ok := strings.Cut(cr, "/")
+	if !ok || total == "*" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(total), 10, 64)
+	return n, err == nil && n >= 0
+}
+
+// dataSize is a data URL's decoded size (estimated from its length).
+func dataSize(ref string) int64 {
+	_, payload, _ := strings.Cut(ref, ",")
+	pad := len(payload) - len(strings.TrimRight(payload, "="))
+	return int64(len(payload)/4*3 - pad)
+}
 
 // load returns an asset's bytes and MIME type.
 func (f *fetcher) load(ctx context.Context, ref string, max int64) ([]byte, string, error) {

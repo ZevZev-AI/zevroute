@@ -19,6 +19,14 @@ func (openaiFamily) build(call Call, stream bool) (string, []byte, http.Header, 
 	for k, v := range call.Req.Body {
 		out[k] = v
 	}
+	if call.Req.Features.PartMIME {
+		// mime_type is a gateway extension the upstream does not know.
+		msgs, err := stripPartMIME(out["messages"])
+		if err != nil {
+			return "", nil, nil, err
+		}
+		out["messages"] = msgs
+	}
 	model, _ := json.Marshal(call.Model)
 	out["model"] = model
 	for k, v := range call.Req.Native {
@@ -75,3 +83,34 @@ func (s *openaiStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 func (s *openaiStream) finish() ([][]byte, bool) { return nil, true }
 func (s *openaiStream) started() bool            { return s.begun }
 func (s *openaiStream) filtered() bool           { return false }
+
+// stripPartMIME removes mime_type from media content parts.
+func stripPartMIME(raw json.RawMessage) (json.RawMessage, error) {
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msgs); err != nil {
+		return nil, err
+	}
+	for _, m := range msgs {
+		c := m["content"]
+		if len(c) == 0 || c[0] != '[' {
+			continue
+		}
+		var parts []map[string]json.RawMessage
+		if err := json.Unmarshal(c, &parts); err != nil {
+			return nil, err
+		}
+		for _, p := range parts {
+			var typ string
+			_ = json.Unmarshal(p["type"], &typ)
+			var obj map[string]json.RawMessage
+			if (typ == "image_url" || typ == "video_url" || typ == "audio_url") && json.Unmarshal(p[typ], &obj) == nil {
+				if _, ok := obj["mime_type"]; ok {
+					delete(obj, "mime_type")
+					p[typ], _ = json.Marshal(obj)
+				}
+			}
+		}
+		m["content"], _ = json.Marshal(parts)
+	}
+	return json.Marshal(msgs)
+}

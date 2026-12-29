@@ -1,6 +1,6 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：M16–M18 已完成，M19 起规划中。M1–M18 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16–M19 已完成，M20 起规划中。M1–M19 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
@@ -13,7 +13,8 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 | 兜底时机 | M17 已补：耗时条件与 `max_peer_hops` | — |
 | 熔断作用域 | M17 已补：`scope` 与 `count_on` | — |
 | 份额溢出 | M18 已补：`spillover_max_depth` | — |
-| 媒体与计量 | 下载时限制大小；usage 只有输入/输出 token | 没有发送前大小探测；没有缓存 token；没有用 usage 判定结果是否完整；上游错误摘要未统一脱敏 |
+| 媒体前置检查 | M19 已补：`probe_size`、`public_https`、`rehost_hosts`、`original_refs_hosts` | — |
+| 计量 | usage 只有输入/输出 token | 没有缓存 token；没有用 usage 判定结果是否完整；上游错误摘要未统一脱敏 |
 
 原则不变：
 
@@ -68,20 +69,19 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ---
 
-## M19：媒体前置检查与输出模式
+## M19：媒体前置检查与输出模式（已完成）
 
 **目标**：在下载或发送之前拦下过大的媒体，并把转存与回退的边界收紧。
 
-| 功能 | 配置 | 行为 |
-|---|---|---|
-| 大小探测 | `media.probe_size: range` | 发 `Range: bytes=0-0` 读 `Content-Range` 总长；超限记 `media_too_large`（`RequestInvalid` 类，不计入熔断，不兜底）；拿不到长度时照常继续 |
-| 公开 https 输出 | `output: public_https` + `public_base_url` | 转存后返回不签名的公开地址，适用于公开读的桶或 CDN |
-| 转存来源白名单 | `rehost_hosts: [exact hosts]` | 只转存精确匹配的 host，其余按原引用发送或拒绝（由 `on_unlisted` 决定） |
-| 回退约束 | `on_failure: original_refs` + `original_refs_hosts` | 回退原始 URL 时只允许 HTTPS 且 host 在白名单内，否则直接失败 |
-| 分输出模式超时 | `timeouts: {inline_base64: 8s, signed_https: 15s}` | 同一管线按输出模式分别设上限 |
-| 显式 MIME | 请求 part 的 `mime_type`（或 `zr_native.mime_type`） | 优先于探测结果，避免上游误判 |
+落地内容（细节见 README「前置检查与输出模式」、design.md §8.3）：
 
-验收：mockupstream 媒体服务支持 Range 请求、不返回长度、返回 416 三种情况；SSRF 相关用例（私网、重定向到私网）继续通过。
+- 大小探测放在管线的 `limits.probe_size: range`。超限记 `media_too_large`：413、`RequestInvalid` 类、不计入熔断，并且终止整个请求（不只是不兜底），因为换目标媒体也一样大。只有开了探测的管线才这样处理；没开时下载中超限仍是 `preprocess_failed`，保持原有兜底行为。开了探测但拿不到长度时，下载中超限同样记 `media_too_large`。
+- `public_https` 的基地址配在对象存储上（`public_base_url`），对象键拼接与 `prefix` 规则一致。
+- `rehost_hosts` / `on_unlisted` 放在管线 `limits` 里；`data:` URL 不受名单限制。
+- `original_refs_hosts` 拒绝时记 `skipped:original_refs_refused`，与 `preprocess_failed` 区分。
+- 分输出模式超时改为管线级上限 `limits.max_timeout_ms: {output: ms}`，与 Target `timeout_ms` 取小。规划里的 `timeouts` 写法会和 Target 的单值超时形成两套口径，所以只做上限。
+- 显式 MIME 只支持媒体 part 对象里的 `mime_type`，入口校验格式（不合法返回 400）；没有做 `zr_native.mime_type`，因为它是请求级字段，无法对应到具体某个媒体。
+- 验收：端到端用例覆盖支持 Range（206）、不返回长度、返回 416 三种来源，以及超限不下载、终止请求、名单外原样发送与拒绝、回退拒绝、公开地址、MIME 透传与剥离、超时上限；原有私网与重定向用例继续通过。
 
 ---
 

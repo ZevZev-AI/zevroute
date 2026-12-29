@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)，后续里程碑见 [docs/roadmap.md](docs/roadmap.md)。
 
-> 状态：**M18**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M19**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -716,6 +716,35 @@ targets:
 - 远端后端的协议见 `docs/design.md` §8.3。HTTP 429 和不可用可以触发溢出，溢出只发生一次。
 - 指标：`zevroute_preprocess_total{pipeline, backend, result}` 和 `zevroute_preprocess_duration_seconds`。
 
+### 前置检查与输出模式
+
+```yaml
+object_stores:
+  media: {..., public_base_url: "https://cdn.example.com/media"}   # public_https 输出用
+preprocessors:
+  rehost:
+    kind: media
+    store: media
+    limits:
+      max_asset_bytes: 20MiB
+      probe_size: range                        # 下载前探测大小
+      rehost_hosts: [img.example.com]          # 只转存这些 host（精确匹配）
+      on_unlisted: original                    # 其余 host：original 原样发送（默认）| reject 预处理失败
+      max_timeout_ms: {inline_base64: 8000, signed_https: 15000}   # 按输出模式给 timeout_ms 设上限
+    backends: [{name: local}]
+targets:
+  cdn:   {provider: p, model: m, preprocess: {pipeline: rehost, output: public_https}}
+  relay: {provider: q, model: m, preprocess: {pipeline: rehost, output: inline_base64,
+          on_failure: original_refs, original_refs_hosts: [img.example.com]}}
+```
+
+- `probe_size: range`：每个 http(s) 媒体先发一次 `Range: bytes=0-0` 的 GET，从 `Content-Range`（206 或 416）或 200 的 `Content-Length` 取总长；`data:` URL 按长度估算。单个超过 `max_asset_bytes` 或合计超过 `max_batch_bytes` 时，请求直接以 413 `media_too_large` 结束（`RequestInvalid` 类，不计入熔断，不再尝试其他候选，因为换目标媒体也一样大）。拿不到长度时照常下载，下载中超限同样记 `media_too_large`。探测与下载遵守相同的私网与 host 限制。不开 `probe_size` 时行为不变，超限仍是 `preprocess_failed` 并兜底。
+- `public_https`：转存后返回 `public_base_url` + 对象键的不签名地址，用于公开读的桶或 CDN。
+- `rehost_hosts`：只转存这些 host 上的媒体；其他 http(s) 引用原样发出，或在 `on_unlisted: reject` 时预处理失败。`data:` URL 始终处理。
+- `original_refs_hosts`：`on_failure: original_refs` 回退原始引用时，要求每个 http(s) 引用都是 https 且 host 在列表内，否则跳过该目标（`skipped:original_refs_refused`）。
+- `max_timeout_ms`：目标的 `timeout_ms` 与对应输出模式的上限取小。
+- 显式 MIME：调用方可以在 `image_url` / `video_url` / `audio_url` 对象里带 `mime_type`（如 `image/webp`），它优先于响应头与内容探测，用于内联 data URL、Gemini 的 `mimeType` 和 Anthropic 的 `media_type`；发往 OpenAI 协议族上游前会去掉这个字段。格式不是 `type/subtype` 时返回 400。
+
 ### 大媒体流式上传
 
 local 后端下载的媒体超过 `limits.stream_over_bytes`（默认 1MiB）时，会边下载边写入磁盘上的媒体暂存区，不在内存里保留完整内容：
@@ -872,7 +901,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明）。**M12**：Key 自动禁用（`disable_key` 开关）。**M13**：全局模型规则 `model_rules` / `unknown_model`。**M14**：影子输出对比（业务字段一致率、语义相似度）。**M15**：`vertex-gemini` 的 Embedding（`:predict`）与显式上下文缓存。**M16**：输出 JSON Schema 校验（`output.schema`、`schema_mismatch`）与方言 schema 降级（`schema_lowering`）。**M17**：按失败耗时分流（`fallback.max_elapsed_ms`、`enter_on` 耗时条件）、`max_peer_hops`、熔断作用域（`scope: provider | target_scene`）与 `count_on`。**M18**：多跳溢出链（`spillover_max_depth`） | 见 [docs/roadmap.md](docs/roadmap.md)（M19 起） |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明）。**M12**：Key 自动禁用（`disable_key` 开关）。**M13**：全局模型规则 `model_rules` / `unknown_model`。**M14**：影子输出对比（业务字段一致率、语义相似度）。**M15**：`vertex-gemini` 的 Embedding（`:predict`）与显式上下文缓存。**M16**：输出 JSON Schema 校验（`output.schema`、`schema_mismatch`）与方言 schema 降级（`schema_lowering`）。**M17**：按失败耗时分流（`fallback.max_elapsed_ms`、`enter_on` 耗时条件）、`max_peer_hops`、熔断作用域（`scope: provider | target_scene`）与 `count_on`。**M18**：多跳溢出链（`spillover_max_depth`）。**M19**：媒体前置检查（`probe_size`、`media_too_large`）、`public_https` 输出、`rehost_hosts` / `original_refs_hosts`、按输出模式的超时上限、显式 `mime_type` | 见 [docs/roadmap.md](docs/roadmap.md)（M20 起） |
 
 ## 许可
 

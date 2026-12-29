@@ -37,6 +37,9 @@ type Features struct {
 	Native     map[string]string
 	// CachePrefix is the request's zr_cache_prefix.
 	CachePrefix int
+	// PartMIME marks requests whose media parts carry mime_type, which the
+	// gateway reads and removes before OpenAI-family upstreams.
+	PartMIME bool
 }
 
 // ModalityList returns modalities sorted, for traces.
@@ -175,6 +178,20 @@ func ParseEmbeddings(data []byte) (*Request, error) {
 	return r, nil
 }
 
+// validMIME accepts a bare type/subtype such as image/webp.
+func validMIME(s string) bool {
+	t, sub, ok := strings.Cut(s, "/")
+	if !ok || t == "" || sub == "" || len(s) > 127 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("/+.-_", c)) {
+			return false
+		}
+	}
+	return strings.Count(s, "/") == 1
+}
+
 // ErrInvalid marks a caller error.
 var ErrInvalid = errors.New("invalid request")
 
@@ -214,13 +231,25 @@ func Parse(data []byte) (*Request, error) {
 		if len(m.Content) == 0 || m.Content[0] != '[' {
 			continue
 		}
-		var parts []struct {
-			Type string `json:"type"`
-		}
+		var parts []map[string]json.RawMessage
 		if err := json.Unmarshal(m.Content, &parts); err != nil {
 			return nil, invalid("message content parts are malformed")
 		}
-		for _, p := range parts {
+		for _, raw := range parts {
+			var p struct{ Type string }
+			_ = json.Unmarshal(raw["type"], &p.Type)
+			switch p.Type {
+			case "image_url", "video_url", "audio_url":
+				var obj struct {
+					MIME *string `json:"mime_type"`
+				}
+				if json.Unmarshal(raw[p.Type], &obj) == nil && obj.MIME != nil {
+					if !validMIME(*obj.MIME) {
+						return nil, invalid("%s.mime_type must be a type/subtype media type", p.Type)
+					}
+					f.PartMIME = true
+				}
+			}
 			switch p.Type {
 			case "image_url", "image":
 				f.Modalities["image"] = true
