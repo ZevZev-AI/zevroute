@@ -60,10 +60,12 @@ type oaPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text"`
 	ImageURL *struct {
-		URL string `json:"url"`
+		URL  string `json:"url"`
+		MIME string `json:"mime_type"`
 	} `json:"image_url"`
 	VideoURL *struct {
-		URL string `json:"url"`
+		URL  string `json:"url"`
+		MIME string `json:"mime_type"`
 	} `json:"video_url"`
 	InputAudio *struct {
 		Data   string `json:"data"`

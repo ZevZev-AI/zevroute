@@ -144,14 +144,15 @@ func geminiParts(content json.RawMessage) ([]gmPart, error) {
 		return nil, err
 	}
 	var out []gmPart
-	media := func(u, def string) gmPart {
+	// explicit is the part's mime_type, which wins over every guess.
+	media := func(u, def, explicit string) gmPart {
 		if mt, data, ok := dataURL(u); ok {
-			return gmPart{"inlineData": map[string]any{"mimeType": mt, "data": data}}
+			return gmPart{"inlineData": map[string]any{"mimeType": or(explicit, mt), "data": data}}
 		}
 		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "gs://") {
-			return gmPart{"fileData": map[string]any{"mimeType": guessMIME(u, def), "fileUri": u}}
+			return gmPart{"fileData": map[string]any{"mimeType": or(explicit, guessMIME(u, def)), "fileUri": u}}
 		}
-		return gmPart{"inlineData": map[string]any{"mimeType": def, "data": u}}
+		return gmPart{"inlineData": map[string]any{"mimeType": or(explicit, def), "data": u}}
 	}
 	for _, p := range ps {
 		switch p.Type {
@@ -163,12 +164,12 @@ func geminiParts(content json.RawMessage) ([]gmPart, error) {
 			if p.ImageURL == nil {
 				return nil, fmt.Errorf("image_url part without url")
 			}
-			out = append(out, media(p.ImageURL.URL, "image/jpeg"))
+			out = append(out, media(p.ImageURL.URL, "image/jpeg", p.ImageURL.MIME))
 		case "video_url":
 			if p.VideoURL == nil {
 				return nil, fmt.Errorf("video_url part without url")
 			}
-			out = append(out, media(p.VideoURL.URL, "video/mp4"))
+			out = append(out, media(p.VideoURL.URL, "video/mp4", p.VideoURL.MIME))
 		case "input_audio":
 			if p.InputAudio == nil {
 				return nil, fmt.Errorf("input_audio part without data")
@@ -178,7 +179,7 @@ func geminiParts(content json.RawMessage) ([]gmPart, error) {
 			if p.File == nil || p.File.FileData == "" {
 				return nil, fmt.Errorf("file part needs file_data")
 			}
-			out = append(out, media(p.File.FileData, guessMIME(p.File.Filename, "application/pdf")))
+			out = append(out, media(p.File.FileData, guessMIME(p.File.Filename, "application/pdf"), ""))
 		default:
 			return nil, fmt.Errorf("content part %q is not supported by gemini", p.Type)
 		}
@@ -438,4 +439,11 @@ func schemaField(call Call, s json.RawMessage) string {
 		return "responseSchema"
 	}
 	return "responseJsonSchema"
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

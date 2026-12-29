@@ -179,7 +179,11 @@ func anthropicBlocks(content json.RawMessage) ([]anBlock, error) {
 			if p.ImageURL == nil {
 				return nil, fmt.Errorf("image_url part without url")
 			}
-			out = append(out, anBlock{"type": "image", "source": anthropicSource(p.ImageURL.URL, "image/jpeg")})
+			src := anthropicSource(p.ImageURL.URL, "image/jpeg")
+			if mt := p.ImageURL.MIME; mt != "" && src["type"] == "base64" {
+				src["media_type"] = mt
+			}
+			out = append(out, anBlock{"type": "image", "source": src})
 		case "file":
 			if p.File == nil || p.File.FileData == "" {
 				return nil, fmt.Errorf("file part needs file_data")

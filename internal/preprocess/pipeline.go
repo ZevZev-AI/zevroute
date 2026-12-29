@@ -185,14 +185,76 @@ func (r *Registry) media(ctx context.Context, tp *config.CTargetPreprocess, req 
 	}
 	pl := r.pipeline(tp.Pipeline)
 	start := time.Now()
+	if pl.spec.Probe {
+		if err := pl.checkSizes(ctx, assets); err != nil {
+			r.observe(tp.Pipeline.Name, "probe", err, start)
+			return nil, err
+		}
+	}
+	// rehost_hosts: unlisted http(s) assets are sent as given (or refused).
+	todo := assets
+	if pl.spec.Rehost != nil {
+		todo = nil
+		for _, a := range assets {
+			if h, _ := hostOf(a.url); isData(a.url) || pl.spec.Rehost[h] {
+				todo = append(todo, a)
+			} else if pl.spec.RejectUnlisted {
+				err := fmt.Errorf("media host %s is not in rehost_hosts", h)
+				r.observe(tp.Pipeline.Name, "rehost", err, start)
+				return nil, err
+			}
+		}
+		if len(todo) == 0 {
+			return req, nil
+		}
+	}
 	be := pl.pick(req.Features)
 	keep := func(b *spool.Blob) { cache.keep(pl.spool, b) }
-	urls, used, err := pl.runOn(ctx, be, assets, tp.Output, true, keep)
+	urls, used, err := pl.runOn(ctx, be, todo, tp.Output, true, keep)
 	r.observe(tp.Pipeline.Name, used, err, start)
 	if err != nil {
+		if pl.spec.Probe && errors.Is(err, errTooLarge) {
+			// Checked up front: over the limits while downloading too.
+			return nil, fmt.Errorf("%w: %v", ErrMediaTooLarge, err)
+		}
 		return nil, err
 	}
-	return rewrite(req, assets, urls)
+	return rewrite(req, todo, urls)
+}
+
+// checkSizes probes every asset's size before anything is downloaded or
+// sent; assets of unknown size go ahead.
+func (pl *pipeline) checkSizes(ctx context.Context, assets []asset) error {
+	sizes := make([]int64, len(assets))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, a := range assets {
+		if isData(a.url) {
+			sizes[i] = dataSize(a.url)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if n, ok := pl.fetch.probe(ctx, a.url); ok {
+				sizes[i] = n
+			}
+		}()
+	}
+	wg.Wait()
+	var total int64
+	for i, n := range sizes {
+		if n > pl.spec.MaxAsset {
+			return fmt.Errorf("%w: asset %d is %d bytes (max_asset_bytes %d)", ErrMediaTooLarge, i, n, pl.spec.MaxAsset)
+		}
+		total += n
+	}
+	if total > pl.spec.MaxBatch {
+		return fmt.Errorf("%w: %d bytes in all (max_batch_bytes %d)", ErrMediaTooLarge, total, pl.spec.MaxBatch)
+	}
+	return nil
 }
 
 func (r *Registry) observe(pipe, be string, err error, start time.Time) {
@@ -311,7 +373,7 @@ func (pl *pipeline) local(ctx context.Context, assets []asset, output string, ke
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			urls[i], sizes[i], errs[i] = pl.prepare(ctx, a.url, output, keep)
+			urls[i], sizes[i], errs[i] = pl.prepare(ctx, a, output, keep)
 		}()
 	}
 	wg.Wait()
@@ -329,13 +391,21 @@ func (pl *pipeline) local(ctx context.Context, assets []asset, output string, ke
 }
 
 // prepare loads one asset and publishes it in output form.
-func (pl *pipeline) prepare(ctx context.Context, ref, output string, keep func(*spool.Blob)) (string, int64, error) {
+func (pl *pipeline) prepare(ctx context.Context, a asset, output string, keep func(*spool.Blob)) (string, int64, error) {
+	ref := a.url
+	// An explicit mime_type wins over the declared or sniffed type.
+	typeOf := func(detected string) string {
+		if a.mime != "" {
+			return a.mime
+		}
+		return detected
+	}
 	if pl.spool == nil || isData(ref) {
 		data, mt, err := pl.fetch.load(ctx, ref, pl.spec.MaxAsset)
 		if err != nil {
 			return "", 0, err
 		}
-		u, err := pl.publish(ctx, data, mt, output)
+		u, err := pl.publish(ctx, data, typeOf(mt), output)
 		return u, int64(len(data)), err
 	}
 	body, ctype, err := pl.fetch.open(ctx, ref, pl.spec.MaxAsset)
@@ -350,7 +420,7 @@ func (pl *pipeline) prepare(ctx context.Context, ref, output string, keep func(*
 	}
 	if int64(len(head)) <= threshold {
 		// Small enough to keep in memory.
-		u, err := pl.publish(ctx, head, sniffMIME(ctype, head), output)
+		u, err := pl.publish(ctx, head, typeOf(sniffMIME(ctype, head)), output)
 		return u, int64(len(head)), err
 	}
 	b, err := pl.spool.Create(io.MultiReader(bytes.NewReader(head), body), pl.spec.MaxAsset, "")
@@ -361,7 +431,7 @@ func (pl *pipeline) prepare(ctx context.Context, ref, output string, keep func(*
 		return "", 0, fmt.Errorf("fetch %s: %w", redacted(ref), err)
 	}
 	keep(b)
-	b.MIME = sniffMIME(ctype, b.Head)
+	b.MIME = typeOf(sniffMIME(ctype, b.Head))
 	if output == config.OutputInline {
 		return b.DataURL(), b.Size, nil
 	}
@@ -393,8 +463,11 @@ func (pl *pipeline) storeMedia(ctx context.Context, body io.Reader, size int64, 
 	if err := pl.store.Put(ctx, key, mt, body, size, sum); err != nil {
 		return "", err
 	}
-	if output == config.OutputObjectURI {
+	switch output {
+	case config.OutputObjectURI:
 		return pl.store.URI(key), nil
+	case config.OutputPublic:
+		return publicURL(pl.spec.Store.Spec, key), nil
 	}
 	return pl.store.SignedURL(key, pl.spec.SignedTTL)
 }
@@ -408,13 +481,14 @@ type remoteRequest struct {
 }
 
 type remoteAsset struct {
-	URL string `json:"url"`
+	URL  string `json:"url"`
+	MIME string `json:"mime_type,omitempty"`
 }
 
 func (pl *pipeline) remote(ctx context.Context, be *backend, assets []asset, output string) ([]string, error) {
 	in := remoteRequest{Output: output, TTLMS: pl.spec.SignedTTL.Milliseconds(), MaxBytes: pl.spec.MaxAsset}
 	for _, a := range assets {
-		in.Assets = append(in.Assets, remoteAsset{URL: a.url})
+		in.Assets = append(in.Assets, remoteAsset{URL: a.url, MIME: a.mime})
 	}
 	body, _ := json.Marshal(in)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, be.spec.URL, bytes.NewReader(body))
@@ -468,4 +542,11 @@ func (pl *pipeline) resolve(ref string) (string, error) {
 		return "", errors.New("no credential resolver")
 	}
 	return pl.resolver(ref)
+}
+
+// publicURL is the unsigned address of key behind the store's
+// public_base_url: the object's full key (prefix included, as the store
+// writes it) under that base.
+func publicURL(os config.ObjectStore, key string) string {
+	return strings.TrimRight(os.PublicBaseURL, "/") + "/" + strings.TrimPrefix(os.Prefix+key, "/")
 }

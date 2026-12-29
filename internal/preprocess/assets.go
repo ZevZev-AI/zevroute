@@ -3,6 +3,7 @@ package preprocess
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/request"
@@ -15,6 +16,8 @@ type asset struct {
 	msg, part int
 	typ       string
 	url       string
+	// mime is the part's explicit mime_type ("" when absent).
+	mime string
 }
 
 func isData(u string) bool { return strings.HasPrefix(u, "data:") }
@@ -42,10 +45,11 @@ func findAssets(req *request.Request) ([]asset, error) {
 				continue
 			}
 			var obj struct {
-				URL string `json:"url"`
+				URL  string `json:"url"`
+				MIME string `json:"mime_type"`
 			}
 			if json.Unmarshal(p[typ], &obj) == nil && obj.URL != "" {
-				out = append(out, asset{msg: i, part: j, typ: typ, url: obj.URL})
+				out = append(out, asset{msg: i, part: j, typ: typ, url: obj.URL, mime: obj.MIME})
 			}
 		}
 	}
@@ -90,4 +94,37 @@ func rewrite(req *request.Request, assets []asset, urls []string) (*request.Requ
 	cp := *req
 	cp.Body = body
 	return &cp, nil
+}
+
+// hostOf returns the lower-cased host of an http(s) reference ("" for data
+// URLs and anything else).
+func hostOf(ref string) (host string, https bool) {
+	u, err := url.Parse(ref)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	return strings.ToLower(u.Hostname()), u.Scheme == "https"
+}
+
+// OriginalRefsAllowed reports whether req's media references may be sent
+// as given under a target's original_refs_hosts (nil: any): every http(s)
+// reference must be https on a listed host. Data URLs always may.
+func OriginalRefsAllowed(req *request.Request, hosts map[string]bool) bool {
+	if hosts == nil {
+		return true
+	}
+	assets, err := findAssets(req)
+	if err != nil {
+		return false
+	}
+	for _, a := range assets {
+		if isData(a.url) {
+			continue
+		}
+		h, https := hostOf(a.url)
+		if !https || !hosts[h] {
+			return false
+		}
+	}
+	return true
 }

@@ -133,6 +133,19 @@ type MediaLimits struct {
 	// AllowPrivate permits private, loopback and link-local addresses.
 	// Off by default: callers must not reach internal services this way.
 	AllowPrivate bool `json:"allow_private,omitempty"`
+	// ProbeSize "range" asks each http(s) asset's size with a one-byte
+	// ranged GET before anything is downloaded or sent; an asset (or batch)
+	// over the limits ends the request with media_too_large. Unknown sizes
+	// go ahead.
+	ProbeSize string `json:"probe_size,omitempty"`
+	// RehostHosts, when set, limits re-hosting to these exact hosts; other
+	// http(s) assets are sent as given (on_unlisted: original, default) or
+	// fail the pipeline (on_unlisted: reject). Data URLs are always
+	// prepared.
+	RehostHosts []string `json:"rehost_hosts,omitempty"`
+	OnUnlisted  string   `json:"on_unlisted,omitempty"`
+	// MaxTimeoutMS caps targets' preprocess timeout_ms by output mode.
+	MaxTimeoutMS map[string]int `json:"max_timeout_ms,omitempty"`
 }
 
 // ObjectStore is an S3-compatible bucket (S3, MinIO, R2, GCS
@@ -149,6 +162,9 @@ type ObjectStore struct {
 	// URIPrefix forms object_uri output (default s3://<bucket>/), e.g.
 	// gs://<bucket>/ when the bucket is GCS used through interoperability.
 	URIPrefix string `json:"uri_prefix,omitempty"`
+	// PublicBaseURL forms public_https output: an https URL (a public
+	// bucket or a CDN in front of it) the object key is appended to.
+	PublicBaseURL string `json:"public_base_url,omitempty"`
 }
 
 // TargetPreprocess runs a pipeline for one target.
@@ -163,6 +179,9 @@ type TargetPreprocess struct {
 	// OnFailure: skip_target (default) or original_refs (send the caller's
 	// references unchanged).
 	OnFailure string `json:"on_failure,omitempty"`
+	// OriginalRefsHosts, when set, allows the original_refs fallback only
+	// when every http(s) reference is https on one of these exact hosts.
+	OriginalRefsHosts []string `json:"original_refs_hosts,omitempty"`
 }
 
 // Preprocess outputs and failure modes.
@@ -170,6 +189,7 @@ const (
 	OutputInline      = "inline_base64"
 	OutputSigned      = "signed_https"
 	OutputObjectURI   = "object_uri"
+	OutputPublic      = "public_https"
 	OnFailureSkip     = "skip_target"
 	OnFailureOriginal = "original_refs"
 )
