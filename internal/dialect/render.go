@@ -29,8 +29,9 @@ type Rendered struct {
 	token *tokenRequest
 }
 
-// TokenAuth names the token exchange the client performs before sending
-// (service_account or client_credentials), or "" when Header is complete.
+// TokenAuth names the authentication the client completes when it sends
+// (service_account, client_credentials or sigv4), or "" when Header is
+// complete.
 func (r Rendered) TokenAuth() string {
 	if r.token == nil {
 		return ""
@@ -180,7 +181,11 @@ func Render(call Call) (Rendered, error) {
 		h.Set("Content-Type", "application/json")
 	}
 	if stream && h.Get("Accept") == "" {
-		h.Set("Accept", "text/event-stream")
+		if d != nil && d.StreamFormat == config.StreamAWSEventStream {
+			h.Set("Accept", "application/vnd.amazon.eventstream")
+		} else {
+			h.Set("Accept", "text/event-stream")
+		}
 	}
 	for k, v := range call.Target.Spec.Headers {
 		h.Set(k, v)
@@ -219,7 +224,7 @@ func authorize(fam family, d *config.CDialect, prov *config.CProvider, key, u st
 		u += sep + url.QueryEscape(auth.Name) + "=" + url.QueryEscape(auth.Prefix+key)
 	}
 	var tok *tokenRequest
-	if auth.Exchanges() {
+	if auth.Exchanges() || auth.Type == config.AuthSigV4 {
 		var err error
 		if tok, err = newTokenRequest(auth, prov.Vars, key); err != nil {
 			return nil, "", nil, err

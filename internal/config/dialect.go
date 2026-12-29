@@ -50,6 +50,8 @@ type CDialect struct {
 	Models     *ModelsEndpoint
 	ModelsList mapping.Path
 	Plugin     *CPlugin
+	// StreamFormat is sse or aws_eventstream.
+	StreamFormat string
 }
 
 // CErrorRule is a compiled dialect error rule.
@@ -85,7 +87,7 @@ func BuiltinDialects() map[string]string {
 }
 
 var authTypes = map[string]bool{"bearer": true, "header": true, "query": true, "basic": true, "none": true,
-	AuthServiceAccount: true, AuthClientCredentials: true}
+	AuthServiceAccount: true, AuthClientCredentials: true, AuthSigV4: true}
 
 // dialectResolver flattens extends chains across release and built-in
 // dialects, compiling each once.
@@ -183,6 +185,9 @@ func mergeDialect(p, c Dialect) Dialect {
 	if c.Plugin != "" {
 		out.Plugin = c.Plugin
 	}
+	if c.Stream != nil {
+		out.Stream = c.Stream
+	}
 	return out
 }
 
@@ -244,7 +249,7 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	if s.Auth != nil {
 		a := *s.Auth
 		if !authTypes[a.Type] {
-			e.add("%s: auth type must be bearer, header, query, basic, none, service_account or client_credentials", where)
+			e.add("%s: auth type must be bearer, header, query, basic, none, service_account, client_credentials or sigv4", where)
 		}
 		if (a.Type == "header" || a.Type == "query") && a.Name == "" {
 			e.add("%s: auth %s needs a name", where, a.Type)
@@ -266,6 +271,16 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		case a.TokenURL != "" || a.Scope != "" || a.Audience != "" || a.ClientAuth != "":
 			e.add("%s: token_url, scope, audience and client_auth are for service_account and client_credentials", where)
 		}
+		if a.Type == AuthSigV4 {
+			if a.Service == "" || a.Region == "" {
+				e.add("%s: auth sigv4 needs service and region", where)
+			}
+			if a.Name != "" || a.Prefix != "" {
+				e.add("%s: auth sigv4 writes the Authorization header itself (no name or prefix)", where)
+			}
+		} else if a.Service != "" || a.Region != "" {
+			e.add("%s: service and region are for auth sigv4", where)
+		}
 		d.Auth = &a
 	}
 	for h := range s.Headers {
@@ -278,6 +293,15 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	}
 	if s.Model != nil {
 		d.ModelMap, d.ModelTmpl = s.Model.Map, s.Model.Template
+	}
+	d.StreamFormat = StreamSSE
+	if s.Stream != nil && s.Stream.Format != "" {
+		switch s.Stream.Format {
+		case StreamSSE, StreamAWSEventStream:
+			d.StreamFormat = s.Stream.Format
+		default:
+			e.add("%s: stream format must be sse or aws_eventstream", where)
+		}
 	}
 	ops, err := mapping.CompileOps(s.Request)
 	if err != nil {
@@ -355,6 +379,14 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 	return d
 }
 
+func mapValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
+
 // checkDialectVars verifies every template variable a provider will render
 // is defined.
 func checkDialectVars(e *errs, where string, d *CDialect, vars map[string]string) {
@@ -370,7 +402,11 @@ func checkDialectVars(e *errs, where string, d *CDialect, vars map[string]string
 			}
 		}
 	}
-	for _, h := range d.Headers {
+	auth := []string{}
+	if d.Auth != nil {
+		auth = append(auth, d.Auth.TokenURL, d.Auth.Audience, d.Auth.Service, d.Auth.Region)
+	}
+	for _, h := range append(auth, mapValues(d.Headers)...) {
 		for _, v := range mapping.TemplateVars(h) {
 			if !known[v] || v == "model" {
 				missing = append(missing, v)

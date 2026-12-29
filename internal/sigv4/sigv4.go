@@ -1,4 +1,6 @@
-package objectstore
+// Package sigv4 implements AWS Signature Version 4: for S3-compatible
+// object stores and for upstreams whose dialect uses auth type sigv4.
+package sigv4
 
 import (
 	"crypto/hmac"
@@ -16,13 +18,19 @@ import (
 const UnsignedPayload = "UNSIGNED-PAYLOAD"
 
 // Signer implements AWS Signature Version 4, which S3-compatible stores
-// (S3, MinIO, R2, GCS interoperability, OSS and others) accept.
+// (S3, MinIO, R2, GCS interoperability, OSS and others) and AWS service
+// APIs accept.
 type Signer struct {
 	AccessKey string
 	SecretKey string
-	Region    string
-	Service   string // "s3"
+	// SessionToken is sent as x-amz-security-token (temporary credentials).
+	SessionToken string
+	Region       string
+	Service      string // "s3", "bedrock", ...
 }
+
+// EmptyPayload is the payload hash of an empty body.
+const EmptyPayload = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 func hmacSHA256(key []byte, data string) []byte {
 	h := hmac.New(sha256.New, key)
@@ -83,12 +91,30 @@ func (s Signer) signature(t time.Time, canonical string) string {
 }
 
 // Sign adds an Authorization header to r. payloadHash is the hex SHA-256 of
-// the body (or UnsignedPayload). Host, x-amz-date and x-amz-content-sha256
-// are set and signed along with every x-amz-* header and Content-Type.
+// the body (or UnsignedPayload). Host and x-amz-date (and, for S3,
+// x-amz-content-sha256) are set and signed along with every x-amz-* header
+// and Content-Type.
+//
+// S3 signs the path as sent. Other services sign each path segment encoded
+// twice, so the path is first sent strictly encoded (":" as %3A, as AWS
+// SDKs do) and that form is encoded again.
 func (s Signer) Sign(r *http.Request, payloadHash string, t time.Time) {
 	t = t.UTC()
 	r.Header.Set("x-amz-date", t.Format("20060102T150405Z"))
-	r.Header.Set("x-amz-content-sha256", payloadHash)
+	if s.Service == "s3" {
+		r.Header.Set("x-amz-content-sha256", payloadHash)
+	}
+	if s.SessionToken != "" {
+		r.Header.Set("x-amz-security-token", s.SessionToken)
+	}
+	path := r.URL.EscapedPath()
+	if s.Service != "s3" {
+		path = strictPath(r.URL.Path)
+		r.URL.RawPath = path
+	}
+	if path == "" {
+		path = "/"
+	}
 	headers := map[string]string{"host": r.URL.Host}
 	for k, vs := range r.Header {
 		lk := strings.ToLower(k)
@@ -106,9 +132,18 @@ func (s Signer) Sign(r *http.Request, payloadHash string, t time.Time) {
 		canonHeaders.WriteString(k + ":" + headers[k] + "\n")
 	}
 	signed := strings.Join(names, ";")
-	canonical := strings.Join([]string{r.Method, uriEncode(r.URL.EscapedPath(), true), canonicalQuery(r.URL.Query()), canonHeaders.String(), signed, payloadHash}, "\n")
+	canonical := strings.Join([]string{r.Method, uriEncode(path, true), canonicalQuery(r.URL.Query()), canonHeaders.String(), signed, payloadHash}, "\n")
 	r.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		s.AccessKey, s.scope(t), signed, s.signature(t, canonical)))
+}
+
+// strictPath encodes each segment of a decoded path with RFC 3986
+// unreserved characters only.
+func strictPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	return uriEncode(p, true)
 }
 
 // Presign returns a URL for method on u valid for ttl, signing only Host.

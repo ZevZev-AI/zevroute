@@ -591,6 +591,7 @@ type Dialect struct {
 	Response       *DialectResponse   `json:"response,omitempty"`
 	Errors         []DialectErrorRule `json:"errors,omitempty"`
 	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
+	Stream         *DialectStream     `json:"stream,omitempty"`
 	// Plugin names a WebAssembly plugin for what the declarative fields
 	// cannot express (signing, unusual envelopes, error classification).
 	Plugin string `json:"plugin,omitempty"`
@@ -617,6 +618,19 @@ type DialectEndpoint struct {
 	EmbeddingsPath string `json:"embeddings_path,omitempty"`
 }
 
+// DialectStream describes how the upstream frames streamed responses.
+type DialectStream struct {
+	// Format is sse (default) or aws_eventstream (the binary event stream
+	// of AWS service APIs, each event carrying a family event as JSON).
+	Format string `json:"format,omitempty"`
+}
+
+// Stream formats.
+const (
+	StreamSSE            = "sse"
+	StreamAWSEventStream = "aws_eventstream"
+)
+
 // DialectAuth places the credential: bearer, header, query, basic or none;
 // or, for service_account and client_credentials, exchanges it for a
 // short-lived OAuth access token that the gateway caches and refreshes.
@@ -636,7 +650,16 @@ type DialectAuth struct {
 	// ClientAuth places client_credentials' id and secret: body (default)
 	// or basic.
 	ClientAuth string `json:"client_auth,omitempty"`
+	// Service and Region scope sigv4 signatures (e.g. bedrock, us-east-1);
+	// both may use dialect vars.
+	Service string `json:"service,omitempty"`
+	Region  string `json:"region,omitempty"`
 }
+
+// AuthSigV4 signs each request with AWS Signature Version 4; the
+// credential is {"access_key_id", "secret_access_key", "session_token"} or
+// ACCESS_KEY:SECRET[:SESSION_TOKEN].
+const AuthSigV4 = "sigv4"
 
 // Token-exchanging auth types.
 const (

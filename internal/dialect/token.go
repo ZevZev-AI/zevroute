@@ -26,9 +26,10 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
-// tokenRequest is an OAuth exchange the client completes before sending:
-// the credential (a service account key file, or a client id and secret) is
-// traded for a short-lived access token placed in header.
+// tokenRequest is authentication the client completes when it sends: an
+// OAuth exchange (the credential, a service account key file or a client id
+// and secret, is traded for a short-lived access token placed in header),
+// or a SigV4 signature over the final request.
 type tokenRequest struct {
 	auth     config.DialectAuth
 	tokenURL string // templated; empty for service_account means token_uri
@@ -36,6 +37,8 @@ type tokenRequest struct {
 	key      string
 	header   string
 	prefix   string
+	// service and region scope sigv4 signatures (templated).
+	service, region string
 }
 
 func newTokenRequest(auth config.DialectAuth, vars map[string]string, key string) (*tokenRequest, error) {
@@ -52,6 +55,14 @@ func newTokenRequest(auth config.DialectAuth, vars map[string]string, key string
 	if auth.Audience != "" {
 		if tr.audience, err = mapping.Template(auth.Audience, vars); err != nil {
 			return nil, fmt.Errorf("auth audience: %w", err)
+		}
+	}
+	if auth.Type == config.AuthSigV4 {
+		if tr.service, err = mapping.Template(auth.Service, vars); err != nil {
+			return nil, fmt.Errorf("auth service: %w", err)
+		}
+		if tr.region, err = mapping.Template(auth.Region, vars); err != nil {
+			return nil, fmt.Errorf("auth region: %w", err)
 		}
 	}
 	return tr, nil
@@ -162,7 +173,7 @@ func (c *Client) token(ctx context.Context, tr *tokenRequest) (string, error) {
 
 // authorizeToken completes a token exchange into h.
 func (c *Client) authorizeToken(ctx context.Context, h http.Header, tr *tokenRequest) error {
-	if tr == nil {
+	if tr == nil || !tr.auth.Exchanges() {
 		return nil
 	}
 	tok, err := c.token(ctx, tr)

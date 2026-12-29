@@ -53,6 +53,9 @@ func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, key str
 		return nil, err
 	}
 	req.Header = h
+	if err := c.signRequest(req, tok, nil); err != nil {
+		return nil, fmt.Errorf("models endpoint: %w", err)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("models endpoint: %w", redactKey(err, key))

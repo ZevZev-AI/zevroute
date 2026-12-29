@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M8**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M9**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -120,7 +120,7 @@ Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族*
 
 内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：
 
-- 通用：`openai`、`anthropic`、`gemini`、`azure-openai`、`vertex-gemini`（云平台上的 Gemini，服务账号鉴权，见下文）、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
+- 通用：`openai`、`anthropic`、`gemini`、`azure-openai`、`vertex-gemini`（云平台上的 Gemini，服务账号鉴权，见下文）、`bedrock-anthropic`（云平台上的 Anthropic 模型，SigV4 签名，见下文）、`openai-noauth`（自托管推理）、`openai-compatible-strict`（识别"HTTP 200 包着错误"与余额耗尽的中转渠道）。
 - 厂商：`deepseek`、`dashscope`（阿里云百炼兼容模式）、`moonshot`、`zhipu`（智谱 GLM v4）、`mistral`。它们在 `openai` 基础上补了各家的错误码：余额耗尽或欠费会冷却当前 Key 并换 Key，内容审核拒绝归为 `content_filtered`，限流和过载归为 `overloaded`。
 
 Release 里可以定义自己的方言，或用同名方言覆盖内置方言（`extends` 自己即可在内置版本上追加）：
@@ -130,7 +130,7 @@ dialects:
   relay-gemini:
     extends: gemini                         # 继承：请求映射按"父在前"执行，错误规则按"子在前"匹配
     endpoint: {path: "/v1beta/models/{model}:generateContent", stream_path: "/v1beta/models/{model}:streamGenerateContent?alt=sse"}
-    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none | service_account | client_credentials
+    auth: {type: header, name: X-Relay-Key} # bearer | header | query | basic | none | service_account | client_credentials | sigv4
     headers: {X-Region: "{region}"}
     vars: {region: tokyo}                   # Provider 可用 dialect_vars 覆盖
     model: {template: "relay/{model}", map: {flash: gemini-flash-002}}
@@ -187,6 +187,27 @@ providers:
 - 换取失败的计数方式：授权服务器拒绝（4xx，如 `invalid_client`）记为 `upstream_auth`，和 Key 失效一样冷却这把凭据并换 Key，30 秒内不再重试；授权服务器 429 记为 `overloaded`；不可达或 5xx 记为 `connect_failed`，请求从未发到模型上游，按兜底链继续。trace 里只记录 OAuth 错误码，不记录响应正文，避免回显凭据。
 - 这类凭据同样可以密封进托管密钥库：`zrctl provider add` 用 `--keys-from-env VAR` 读整段 JSON（可以多行）；`--keys-stdin` 按行读取，JSON 密钥文件要先压成一行（`jq -c . key.json`）。探测和模型列表使用同一套换取逻辑。`zrctl dialect render` 会注明"发送前由网关换取 token"。
 - `vertex-gemini` 只覆盖对话（含流式）；Embedding 和显式上下文缓存的接口路径与 AI Studio 不同，暂不支持。
+
+### SigV4 签名
+
+`auth: {type: sigv4, service: ..., region: ...}` 用 AWS Signature Version 4 给每个请求签名（`service`、`region` 可以引用方言变量）。凭据是一对访问密钥：`ACCESS_KEY:SECRET` 或 `ACCESS_KEY:SECRET:SESSION_TOKEN`，也可以写成 JSON `{"access_key_id", "secret_access_key", "session_token"}`；有会话令牌时以 `x-amz-security-token` 发送并参与签名。
+
+```yaml
+providers:
+  bedrock:
+    dialect: bedrock-anthropic      # 内置：anthropic 协议族 + sigv4（service: bedrock）+ 二进制事件流
+    base_url: https://bedrock-runtime.us-west-2.amazonaws.com
+    dialect_vars: {region: us-west-2}
+    credentials: [{ref: "secret://bedrock-key", alias: k1}]
+targets:
+  sonnet@bedrock: {provider: bedrock, model: "anthropic.claude-sonnet-4-v1:0"}
+```
+
+- 签名在发送前的最后一步完成（在插件钩子之后），覆盖最终的 URL、`Content-Type`、`x-amz-*` 头和请求体的 SHA-256。请求体含暂存的大媒体时，哈希通过流式读取计算，不会把媒体读进内存。
+- 非 S3 服务的路径按 AWS 规则严格编码后再签（模型名里的 `:` 发送为 `%3A`）。
+- 凭据格式不对记为 `upstream_auth`，请求不会发出，按兜底链继续。
+- 方言的 `stream: {format: aws_eventstream}` 用来读取 AWS 的二进制事件流：逐条校验 CRC，取出每个事件里的协议族事件（例如 Anthropic 的 `content_block_delta`），再按协议族正常转换；流中的 `throttlingException` 等异常记为 `overloaded`，其他异常记为 `unavailable`。
+- `bedrock-anthropic` 在 `anthropic` 协议族基础上把模型放进路径（`/model/{model}/invoke`，流式为 `invoke-with-response-stream`），请求体去掉 `model`、`stream`，加上 `anthropic_version: bedrock-2023-05-31`；限流和凭据失效有对应的错误规则。
 
 ### generic_json：非 OpenAI 形状的 HTTP 接口
 
@@ -703,7 +724,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传） | SigV4 签名鉴权；音频 / 视频探测样本 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言 | 音频 / 视频探测样本 |
 
 ## 许可
 

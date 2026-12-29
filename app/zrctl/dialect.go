@@ -119,7 +119,11 @@ func dialectRender(args []string) error {
 		}
 	}
 	if a := rd.TokenAuth(); a != "" {
-		fmt.Printf("# note: auth %s: the gateway exchanges the credential for an access token and adds it before sending\n", a)
+		if a == "sigv4" {
+			fmt.Printf("# note: auth sigv4: the gateway signs the final request (Authorization, X-Amz-Date) before sending\n")
+		} else {
+			fmt.Printf("# note: auth %s: the gateway exchanges the credential for an access token and adds it before sending\n", a)
+		}
 	}
 	fmt.Printf("POST %s\n", rd.URL)
 	keys := make([]string, 0, len(rd.Header))
