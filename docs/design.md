@@ -955,7 +955,8 @@ targets:
 - **失败语义**：预处理发生在提交之前，失败一律是 `skipped:preprocess_failed`，可安全兜底；`on_failure` 可选 `skip_target`（默认，剔除该目标）或 `original_refs`（用原始媒体引用直接发给该目标）。
 - **复用**：同一请求内，预处理产物按 `(pipeline, output)` 缓存；兜底到另一个输出格式兼容的目标时直接复用，不重复下载。
 - **并发隔离**：每个预处理后端独立信号量 + 排队（排队等待受截止时间约束），与请求准入分开计量。
-- **流式上传**（未实现）：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。当前实现在内存中组装请求体，受 `max_batch_bytes` 约束。
+- **流式上传**：大媒体以流式写入上游请求体，不在内存中拼完整 JSON；上传过程中断属于"可能已提交"（`broken`），按重放策略处理。
+  - 实现说明（M8）：local 后端下载的媒体超过 `limits.stream_over_bytes`（默认 1MiB）时写入网关的磁盘暂存区（`--media-spool-dir`，总量上限 `--media-spool-max`，超出时预处理失败），下载同时计算 SHA-256。`inline_base64` 输出在请求中以 40 字符的占位符（base64 字母表、长度为 4 的倍数）代替数据，因此协议族转换与映射操作无需感知；`Client` 发送时把占位符替换为文件内容的流式 base64 编码，并预先计算 `Content-Length`。对象存储输出直接从暂存文件流式 PUT。暂存文件归属请求级预处理缓存，请求的全部尝试结束后删除，进程启动时清理遗留文件。带 `transform_request` / `sign` 插件的方言在发送前于内存中展开请求体；前缀含暂存媒体时不创建显式上下文缓存（占位符逐请求不同、文件随请求删除，而缓存在后台创建），标记式缓存不受影响；调用方内联的 `data:` URL 与远端后端结果仍在内存中处理，受 `max_batch_bytes` 约束。
 - **影子请求**：影子调用不经过媒体预处理，发送调用方的原始引用；文本预处理照常执行（见下）。
 - **文本预处理**（M5）：`kind: text` 的预处理器在进程内改写消息文本，不需要后端与对象存储。
   - `redact`：内置规则按 `secret_key`、`email`、`cn_id`、`phone`、`card`（Luhn 校验）、`ipv4` 顺序执行，再执行自定义 `patterns`；替换为 `replacement`（默认 `[{name}]`）；`roles` 限定改写哪些角色（默认全部）。只改写文本与多模态 `text` 片段，不动媒体引用和工具调用参数。
@@ -1176,6 +1177,7 @@ zevroute/
 | **M5 生态** | 对冲（`pick: hedged`）；OTel trace 导出；Helm chart；Embedding 场景（`/v1/embeddings`）；厂商内置方言；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联） | 各项端到端用例通过；Helm chart 在 `helm lint` 与 kubeconform 校验下通过；镜像以只读根文件系统运行时 chat、embeddings 与 OTLP 导出正常 |
 | **M6 接入面** | Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`，无状态子集）；上架时经网关拉取上游模型列表并按模型添加 Target；`image` / `native` 探测项 | 两种 SDK 形状的请求在跨协议兜底下返回各自格式（含流式与错误）；`zrctl provider models` 与 Console 能列出并添加模型 |
 | **M7 部署与鉴权** | `serve --with-console` 单进程模式；方言 `service_account` / `client_credentials` 鉴权（token 换取、缓存、提前刷新、失败分类）；内置 `vertex-gemini` 方言 | 单进程下调用与 Console 操作（含经网关的模型列表）正常；两种换取方式端到端通过，token 复用、错误凭据换 Key、授权服务器不可用时兜底均有用例 |
+| **M8 大媒体** | 媒体磁盘暂存区；`inline_base64` 请求体流式 base64；对象存储流式上传；上传中断记 `broken` | 大媒体在 OpenAI 与 Gemini 协议下逐字节正确送达；对象存储内容与 SHA-256 一致；上传中断记为 `broken`；请求结束后暂存区清空；48MiB 媒体经 inline_base64 发送时进程峰值内存远低于媒体大小 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

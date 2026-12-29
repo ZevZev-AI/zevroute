@@ -2,6 +2,7 @@ package preprocess
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 )
 
 func TestPublicAddr(t *testing.T) {
@@ -111,12 +113,12 @@ func TestAdmissionFullOverflow(t *testing.T) {
 	assets := []asset{{url: "data:image/png;base64,aGVsbG8="}}
 	ctx := context.Background()
 
-	urls, used, err := pl.runOn(ctx, pl.byName["local"], assets, config.OutputInline, true)
+	urls, used, err := pl.runOn(ctx, pl.byName["local"], assets, config.OutputInline, true, nil)
 	if err != nil || used != "local" || urls[0] != assets[0].url || calls != 0 {
 		t.Fatalf("idle local: %v %s %v calls=%d", urls, used, err, calls)
 	}
 	pl.byName["local"].slots <- struct{}{} // local is full
-	urls, used, err = pl.runOn(ctx, pl.byName["local"], assets, config.OutputInline, true)
+	urls, used, err = pl.runOn(ctx, pl.byName["local"], assets, config.OutputInline, true, nil)
 	if err != nil || used != "svc" || urls[0] != "https://prepared/1" || calls != 1 {
 		t.Fatalf("overflow: %v %s %v calls=%d", urls, used, err, calls)
 	}
@@ -129,5 +131,49 @@ func TestAdmissionFullOverflow(t *testing.T) {
 	cp2.Fingerprint = "y"
 	if reg.pipeline(&cp2) == pl || len(reg.pipes) != 1 {
 		t.Fatal("old runtime kept after a spec change")
+	}
+}
+
+func TestLargeMediaIsSpooled(t *testing.T) {
+	big := make([]byte, 300<<10)
+	copy(big, "GIF89a")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/small" {
+			w.Write([]byte("GIF89a-small"))
+			return
+		}
+		w.Write(big)
+	}))
+	defer srv.Close()
+	sp, err := spool.New(t.TempDir(), 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := config.Preprocessor{Kind: "media", Backends: []config.PreBackend{{Name: "local"}}, Limits: config.MediaLimits{AllowPrivate: true}}
+	cp := &config.CPreprocessor{Name: "m", Spec: spec, Fingerprint: "x", MaxAsset: 1 << 20, MaxBatch: 4 << 20, StreamOver: 64 << 10, Weights: []int{1}}
+	reg := &Registry{Spool: sp}
+	pl := reg.pipeline(cp)
+	var kept []*spool.Blob
+	keep := func(b *spool.Blob) { kept = append(kept, b) }
+	urls, _, err := pl.runOn(context.Background(), pl.byName["local"], []asset{{url: srv.URL + "/big"}, {url: srv.URL + "/small"}}, config.OutputInline, true, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The large asset is a spool marker, never a base64 string in memory;
+	// the small one stays inline.
+	if len(kept) != 1 || urls[0] != kept[0].DataURL() || !strings.HasPrefix(urls[0], "data:image/gif;base64,ZRSPOOL") || len(urls[0]) > 100 {
+		t.Fatalf("big asset url %q (kept %d)", urls[0], len(kept))
+	}
+	if urls[1] != "data:image/gif;base64,"+base64.StdEncoding.EncodeToString([]byte("GIF89a-small")) {
+		t.Fatalf("small asset url %q", urls[1])
+	}
+	if sp.Used() != int64(len(big)) {
+		t.Fatalf("spool holds %d bytes", sp.Used())
+	}
+	c := &Cache{}
+	c.keep(sp, kept[0])
+	c.Close()
+	if sp.Used() != 0 {
+		t.Fatal("cache close kept the blob")
 	}
 }

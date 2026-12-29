@@ -29,6 +29,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/objectstore"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
 
@@ -42,6 +43,10 @@ type Registry struct {
 	Metrics *telemetry.Metrics
 	// NewStore builds object stores (tests replace it).
 	NewStore func(*config.CObjectStore, objectstore.Resolver) objectstore.Store
+	// Spool holds downloaded media past a pipeline's stream_over_bytes on
+	// disk, streamed into upstream bodies by the dialect client (nil: all
+	// media is held in memory).
+	Spool *spool.Spool
 
 	mu    sync.Mutex
 	pipes map[string]*pipeline
@@ -54,6 +59,7 @@ type pipeline struct {
 	store    objectstore.Store
 	fetch    *fetcher
 	resolver Resolver
+	spool    *spool.Spool
 }
 
 type backend struct {
@@ -72,7 +78,7 @@ func (r *Registry) pipeline(p *config.CPreprocessor) *pipeline {
 	if pl, ok := r.pipes[key]; ok {
 		return pl
 	}
-	pl := &pipeline{spec: p, byName: map[string]*backend{}, fetch: newFetcher(p.Spec.Limits.AllowedHosts, p.Spec.Limits.AllowPrivate), resolver: r.Resolve}
+	pl := &pipeline{spec: p, byName: map[string]*backend{}, fetch: newFetcher(p.Spec.Limits.AllowedHosts, p.Spec.Limits.AllowPrivate), resolver: r.Resolve, spool: r.Spool}
 	for _, b := range p.Spec.Backends {
 		be := &backend{spec: b, http: &http.Client{Timeout: 5 * time.Minute}}
 		if b.MaxConcurrency > 0 {
@@ -100,8 +106,35 @@ func (r *Registry) pipeline(p *config.CPreprocessor) *pipeline {
 	return pl
 }
 
-// Cache holds one request's results by (pipeline, output).
-type Cache map[string]result
+// Cache holds one request's results by (pipeline, output), and the media
+// spooled for them; Close releases that media once the request is done.
+type Cache struct {
+	mu    sync.Mutex
+	m     map[string]result
+	blobs []*spool.Blob
+	spool *spool.Spool
+}
+
+func (c *Cache) keep(sp *spool.Spool, b *spool.Blob) {
+	c.mu.Lock()
+	c.spool = sp
+	c.blobs = append(c.blobs, b)
+	c.mu.Unlock()
+}
+
+// Close releases the request's spooled media. A nil cache is fine.
+func (c *Cache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	blobs, sp := c.blobs, c.spool
+	c.blobs = nil
+	c.mu.Unlock()
+	for _, b := range blobs {
+		sp.Release(b)
+	}
+}
 
 type result struct {
 	req *request.Request
@@ -111,14 +144,17 @@ type result struct {
 // Run prepares req for target t by running its steps in order. Results are
 // cached per request by (steps, output), so a fallback to a target with the
 // same preprocessing reuses them.
-func (r *Registry) Run(ctx context.Context, t *config.CTarget, req *request.Request, cache Cache) (*request.Request, error) {
+func (r *Registry) Run(ctx context.Context, t *config.CTarget, req *request.Request, cache *Cache) (*request.Request, error) {
 	tp := t.Preprocess
 	names := make([]string, len(tp.Steps))
 	for i, st := range tp.Steps {
 		names[i] = st.Name
 	}
 	key := strings.Join(names, ">") + "|" + tp.Output
-	if res, ok := cache[key]; ok {
+	if cache.m == nil {
+		cache.m = map[string]result{}
+	}
+	if res, ok := cache.m[key]; ok {
 		return res.req, res.err
 	}
 	cur := req
@@ -129,20 +165,20 @@ func (r *Registry) Run(ctx context.Context, t *config.CTarget, req *request.Requ
 			cur, err = ApplyText(st, cur)
 			r.observe(st.Name, "local", err, start)
 		} else {
-			cur, err = r.media(ctx, tp, cur)
+			cur, err = r.media(ctx, tp, cur, cache)
 		}
 		if err != nil {
 			cur = nil
 			break
 		}
 	}
-	cache[key] = result{cur, err}
+	cache.m[key] = result{cur, err}
 	return cur, err
 }
 
 // media runs the target's media pipeline. It returns req itself when the
 // request references no media.
-func (r *Registry) media(ctx context.Context, tp *config.CTargetPreprocess, req *request.Request) (*request.Request, error) {
+func (r *Registry) media(ctx context.Context, tp *config.CTargetPreprocess, req *request.Request, cache *Cache) (*request.Request, error) {
 	assets, err := findAssets(req)
 	if err != nil || len(assets) == 0 {
 		return req, err
@@ -150,7 +186,8 @@ func (r *Registry) media(ctx context.Context, tp *config.CTargetPreprocess, req 
 	pl := r.pipeline(tp.Pipeline)
 	start := time.Now()
 	be := pl.pick(req.Features)
-	urls, used, err := pl.runOn(ctx, be, assets, tp.Output, true)
+	keep := func(b *spool.Blob) { cache.keep(pl.spool, b) }
+	urls, used, err := pl.runOn(ctx, be, assets, tp.Output, true, keep)
 	r.observe(tp.Pipeline.Name, used, err, start)
 	if err != nil {
 		return nil, err
@@ -200,8 +237,8 @@ func (e *overflowErr) Error() string { return e.cond + ": " + e.err.Error() }
 func (e *overflowErr) Unwrap() error { return e.err }
 
 // runOn runs on be and, once, on the overflow target when be refuses.
-func (pl *pipeline) runOn(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool) ([]string, string, error) {
-	urls, err := pl.runBackend(ctx, be, assets, output, mayOverflow)
+func (pl *pipeline) runOn(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool, keep func(*spool.Blob)) ([]string, string, error) {
+	urls, err := pl.runBackend(ctx, be, assets, output, mayOverflow, keep)
 	var ov *overflowErr
 	if err != nil && mayOverflow && errors.As(err, &ov) {
 		for _, o := range pl.spec.Spec.Overflow {
@@ -210,7 +247,7 @@ func (pl *pipeline) runOn(ctx context.Context, be *backend, assets []asset, outp
 			}
 			for _, c := range o.When {
 				if c == ov.cond {
-					return pl.runOn(ctx, pl.byName[o.To], assets, output, false)
+					return pl.runOn(ctx, pl.byName[o.To], assets, output, false, keep)
 				}
 			}
 		}
@@ -218,7 +255,7 @@ func (pl *pipeline) runOn(ctx context.Context, be *backend, assets []asset, outp
 	return urls, be.spec.Name, err
 }
 
-func (pl *pipeline) runBackend(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool) ([]string, error) {
+func (pl *pipeline) runBackend(ctx context.Context, be *backend, assets []asset, output string, mayOverflow bool, keep func(*spool.Blob)) ([]string, error) {
 	if be.slots != nil {
 		select {
 		case be.slots <- struct{}{}:
@@ -238,7 +275,7 @@ func (pl *pipeline) runBackend(ctx context.Context, be *backend, assets []asset,
 	if be.spec.Kind == "remote" {
 		return pl.remote(ctx, be, assets, output)
 	}
-	return pl.local(ctx, assets, output)
+	return pl.local(ctx, assets, output, keep)
 }
 
 func (pl *pipeline) overflows(from, cond string) bool {
@@ -254,8 +291,11 @@ func (pl *pipeline) overflows(from, cond string) bool {
 	return false
 }
 
-// local prepares every asset in process, a few at a time.
-func (pl *pipeline) local(ctx context.Context, assets []asset, output string) ([]string, error) {
+// local prepares every asset in process, a few at a time. Downloads past
+// stream_over_bytes go to the spool (when there is one) and never sit in
+// memory whole: inline output becomes a spool marker the dialect client
+// streams, store output streams from the file.
+func (pl *pipeline) local(ctx context.Context, assets []asset, output string, keep func(*spool.Blob)) ([]string, error) {
 	urls := make([]string, len(assets))
 	errs := make([]error, len(assets))
 	sizes := make([]int64, len(assets))
@@ -271,13 +311,7 @@ func (pl *pipeline) local(ctx context.Context, assets []asset, output string) ([
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			data, mt, err := pl.fetch.load(ctx, a.url, pl.spec.MaxAsset)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			sizes[i] = int64(len(data))
-			urls[i], errs[i] = pl.publish(ctx, data, mt, output)
+			urls[i], sizes[i], errs[i] = pl.prepare(ctx, a.url, output, keep)
 		}()
 	}
 	wg.Wait()
@@ -294,18 +328,69 @@ func (pl *pipeline) local(ctx context.Context, assets []asset, output string) ([
 	return urls, nil
 }
 
+// prepare loads one asset and publishes it in output form.
+func (pl *pipeline) prepare(ctx context.Context, ref, output string, keep func(*spool.Blob)) (string, int64, error) {
+	if pl.spool == nil || isData(ref) {
+		data, mt, err := pl.fetch.load(ctx, ref, pl.spec.MaxAsset)
+		if err != nil {
+			return "", 0, err
+		}
+		u, err := pl.publish(ctx, data, mt, output)
+		return u, int64(len(data)), err
+	}
+	body, ctype, err := pl.fetch.open(ctx, ref, pl.spec.MaxAsset)
+	if err != nil {
+		return "", 0, err
+	}
+	defer body.Close()
+	threshold := min(pl.spec.StreamOver, pl.spec.MaxAsset)
+	head, err := io.ReadAll(io.LimitReader(body, threshold+1))
+	if err != nil {
+		return "", 0, fmt.Errorf("fetch %s: %w", redacted(ref), err)
+	}
+	if int64(len(head)) <= threshold {
+		// Small enough to keep in memory.
+		u, err := pl.publish(ctx, head, sniffMIME(ctype, head), output)
+		return u, int64(len(head)), err
+	}
+	b, err := pl.spool.Create(io.MultiReader(bytes.NewReader(head), body), pl.spec.MaxAsset, "")
+	switch {
+	case errors.Is(err, spool.ErrTooLarge):
+		return "", 0, errTooLarge
+	case err != nil:
+		return "", 0, fmt.Errorf("fetch %s: %w", redacted(ref), err)
+	}
+	keep(b)
+	b.MIME = sniffMIME(ctype, b.Head)
+	if output == config.OutputInline {
+		return b.DataURL(), b.Size, nil
+	}
+	f, err := b.Open()
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	u, err := pl.storeMedia(ctx, f, b.Size, b.SHA256, b.MIME, output)
+	return u, b.Size, err
+}
+
 func (pl *pipeline) publish(ctx context.Context, data []byte, mt, output string) (string, error) {
 	if output == config.OutputInline {
 		return "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 	}
 	sum := sha256.Sum256(data)
+	return pl.storeMedia(ctx, bytes.NewReader(data), int64(len(data)), hex.EncodeToString(sum[:]), mt, output)
+}
+
+// store_ puts content-addressed media in the object store: the same media
+// is stored once.
+func (pl *pipeline) storeMedia(ctx context.Context, body io.Reader, size int64, sum, mt, output string) (string, error) {
 	ext := ""
 	if exts, _ := mime.ExtensionsByType(mt); len(exts) > 0 {
 		ext = exts[0]
 	}
-	// Content-addressed: the same media is stored once.
-	key := "media/" + hex.EncodeToString(sum[:20]) + ext
-	if err := pl.store.Put(ctx, key, mt, data); err != nil {
+	key := "media/" + sum[:40] + ext
+	if err := pl.store.Put(ctx, key, mt, body, size, sum); err != nil {
 		return "", err
 	}
 	if output == config.OutputObjectURI {

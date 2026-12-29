@@ -104,6 +104,10 @@ type PreOverflow struct {
 type MediaLimits struct {
 	MaxAssetBytes ByteSize `json:"max_asset_bytes,omitempty"` // default 50MiB
 	MaxBatchBytes ByteSize `json:"max_batch_bytes,omitempty"` // default 200MiB
+	// StreamOverBytes: downloaded media larger than this is spooled to disk
+	// and streamed into the upstream request body or object store instead
+	// of held in memory (default 1MiB; needs the gateway's media spool).
+	StreamOverBytes ByteSize `json:"stream_over_bytes,omitempty"`
 	// AllowedHosts restricts downloads to these hosts (globs); empty allows
 	// any public host.
 	AllowedHosts []string `json:"allowed_hosts,omitempty"`

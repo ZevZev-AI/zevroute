@@ -4,10 +4,7 @@
 package objectstore
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +17,9 @@ import (
 
 // Store holds objects.
 type Store interface {
-	Put(ctx context.Context, key, contentType string, body []byte) error
+	// Put stores size bytes from body; sha256hex is their SHA-256, so the
+	// body streams without being buffered for signing.
+	Put(ctx context.Context, key, contentType string, body io.Reader, size int64, sha256hex string) error
 	// SignedURL returns an HTTPS URL that reads key until ttl elapses.
 	SignedURL(key string, ttl time.Duration) (string, error)
 	// URI is the store-native reference (s3://bucket/key by default).
@@ -75,20 +74,23 @@ func (s *S3) objectURL(key string) *url.URL {
 }
 
 // Put implements Store.
-func (s *S3) Put(ctx context.Context, key, contentType string, body []byte) error {
+func (s *S3) Put(ctx context.Context, key, contentType string, body io.Reader, size int64, sha256hex string) error {
 	sg, err := s.signer()
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(key).String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(key).String(), io.NopCloser(body))
 	if err != nil {
 		return err
+	}
+	req.ContentLength = size
+	if size == 0 {
+		req.Body = http.NoBody
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	sum := sha256.Sum256(body)
-	sg.Sign(req, hex.EncodeToString(sum[:]), s.Now())
+	sg.Sign(req, sha256hex, s.Now())
 	resp, err := s.HTTP.Do(req)
 	if err != nil {
 		return err

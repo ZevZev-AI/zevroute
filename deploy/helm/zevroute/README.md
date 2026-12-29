@@ -58,6 +58,6 @@ console:
 | `serviceMonitor.enabled` | off | Prometheus Operator ServiceMonitor on the admin port |
 | `networkPolicy.enabled` | off | Admin port only from the Console and the metrics namespaces |
 
-Pods run as non-root (65532) with a read-only root filesystem; the last-known-good release and fetched plugins go to an `emptyDir`. Each gateway advertises its pod IP in the instance registry so the Console can reach its admin port.
+Pods run as non-root (65532) with a read-only root filesystem; the last-known-good release, fetched plugins and the media spool (large preprocessed media waiting to stream upstream) go to an `emptyDir`. Each gateway advertises its pod IP in the instance registry so the Console can reach its admin port.
 
 The admin port (metrics, traces, state, probes) has no authentication. Keep it inside the cluster; `networkPolicy.enabled` restricts it.

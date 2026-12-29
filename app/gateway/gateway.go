@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -49,6 +50,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/shadow"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
@@ -154,6 +156,8 @@ func serve(role string, args []string) error {
 	otelEndpoint := fs.String("otel-endpoint", "", "OTLP/HTTP collector URL for OpenTelemetry traces, e.g. http://otel-collector:4318 (empty: off)")
 	otelSample := fs.Float64("otel-sample", 1, "share of root requests traced, (0, 1]; a sampled caller trace context is always followed")
 	otelHeaders := fs.String("otel-headers", "", "comma-separated k=v headers for the collector; a value may be env://VAR")
+	spoolDir := fs.String("media-spool-dir", "", "where downloaded media past stream_over_bytes waits on disk while it streams upstream (default: spool/ next to --lkg, else the temp dir); off keeps all media in memory")
+	spoolMax := fs.String("media-spool-max", "4GiB", "disk budget of the media spool; a request that would exceed it fails preprocessing (preprocess_failed)")
 	var withConsole *bool
 	var co consoleFlags
 	if !worker {
@@ -366,6 +370,11 @@ func serve(role string, args []string) error {
 
 	client := dialect.NewClient()
 	client.Plugins = plugins
+	mediaSpool, err := openSpool(*spoolDir, *spoolMax, *lkgPath, log)
+	if err != nil {
+		return err
+	}
+	client.Spool = mediaSpool
 	adm := admission.New(*maxInflight)
 	srv := &server.Server{
 		Mode:      mode,
@@ -409,6 +418,7 @@ func serve(role string, args []string) error {
 	srv.Executor.Preprocess = &preprocess.Registry{
 		Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) },
 		Metrics: metrics,
+		Spool:   mediaSpool,
 	}
 	runner := &shadow.Runner{
 		Client: srv.Executor.Client, Keys: keys, State: stateStore, Snapshot: loader.Current, Switches: srv.Executor.Switches,
@@ -542,4 +552,35 @@ func warnMissingSecrets(log *slog.Logger, s *config.Snapshot, st *secrets.Store)
 			}
 		}
 	}
+}
+
+// openSpool opens the media spool. An unwritable default directory turns
+// spooling off with a warning (media then stays in memory); an explicit
+// directory must work.
+func openSpool(dir, max, lkg string, log *slog.Logger) (*spool.Spool, error) {
+	if dir == "off" {
+		return nil, nil
+	}
+	var limit config.ByteSize
+	if n, err := strconv.ParseInt(max, 10, 64); err == nil {
+		limit = config.ByteSize(n)
+	} else if err := limit.UnmarshalJSON([]byte(strconv.Quote(max))); err != nil {
+		return nil, fmt.Errorf("--media-spool-max: %w", err)
+	}
+	explicit := dir != ""
+	if !explicit {
+		dir = filepath.Join(os.TempDir(), "zevroute-spool")
+		if lkg != "" {
+			dir = filepath.Join(filepath.Dir(lkg), "spool")
+		}
+	}
+	sp, err := spool.New(dir, int64(limit))
+	if err != nil {
+		if explicit {
+			return nil, fmt.Errorf("--media-spool-dir: %w", err)
+		}
+		log.Warn("media spool unavailable; large media stays in memory", "dir", dir, "error", err)
+		return nil, nil
+	}
+	return sp, nil
 }
