@@ -842,7 +842,7 @@ scenes:
 - 场景级 `shadow: [{name, target, percent, timeout_ms, delivery, mode, enqueue, exclude_if_primary, hash}]`；每条规则用独立的 `shadow:<rule>` 分桶，也可用 `hash: {mode: compat, ...}` 复现既有系统的采样。
 - **v1 进程内异步**：主请求完成后（或与主请求并发，场景可选 `mode: concurrent`，用于主请求会耗尽预算的长任务），投递到有界队列（默认 1000），满了直接丢弃并计数 `shadow_dropped`。
 - 影子请求：单次尝试、不兜底、始终非流式，不影响主响应，也不计入主指标（有单独的 `zevroute_shadow_*` 指标）。**不进入目标的熔断样本**：评估中的渠道失败再多，也不会影响真实流量的选路。会遵守运维开关、渠道并发上限和窗口配额。`status: shadow` 的渠道可以作为影子目标，但不接真实流量。
-- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。`Comparator` 扩展（语义相似度、业务字段一致率）尚未实现。
+- 对比：延迟、成功率（`both_ok / primary_only / shadow_only / both_failed`）、输出长度比、JSON 合法性（请求要求 JSON 时）。流式主响应会从 SSE 帧中还原文本再比较。实现说明（M14）：影子规则的 `compare` 提供两种比较，只在两侧都成功时进行。`fields` 按 JSON 路径比较输出（`match` / `mismatch` / `missing` / `not_json`，指标 `zevroute_shadow_field_total`）。`similarity: {target}` 用一个 embedding Target 嵌入两侧输出并记录余弦相似度（`zevroute_shadow_similarity`）。配置了比较的规则会让主请求输出随任务传递（durable 时写进队列）。trace 只记比较结果，不记输出。
 - 场景配置 `shadow_generation`：变更对比语义时递增，旧代次结果不再参与统计，队列中旧代次的任务直接丢弃。
 - 影子规则可指定**不同模型**（`target` 指向另一模型的目标），用于跨模型评估。
 - 影子请求带确定性 `shadow_id = sha256(generation, rule, request_id)`，下游可据此去重。
@@ -1187,6 +1187,7 @@ zevroute/
 | **M11 ndjson 流** | `stream.format: ndjson`；`generic_json` 流式与流字段位置（`text`、`finish_reason`、`usage`、`done_when`） | 三大协议族的事件经 ndjson 送达时转换结果与 SSE 一致；`generic_json` 流按声明的路径拼出增量文本、结束原因与用量；结束标记前 EOF 记断流；首个文本前的错误事件与非 JSON 行可兜底；未声明流字段的 `generic_json` 目标仍判 `ineligible:stream` |
 | **M12 Key 自动禁用** | 运维开关 `disable_key`；网关按渠道 `key_auto_disable` 阈值自动写开关（审计、无 TTL、多实例同 id）；最后一把可用 Key 保留；指标 `zevroute_key_auto_disabled_total` | 连续 `upstream_auth` 达到阈值的 Key 被停用并进审计，其后请求不再使用它；成功或超出窗口后重新计数；长冷却不阻断累计；最后一把 Key 不被停用；写开关失败时 Key 恢复可用；删除开关后 Key 立即恢复 |
 | **M13 全局模型规则** | `model_rules`（按请求模型 glob 限定 Target）与 `unknown_model`；剔除原因 `ineligible:model_rule` / `ineligible:unknown_model` | 第一条命中的规则生效；未知模型只走 `unknown_model` 列出的 Target；不带模型名或未配置时不受限；目标列表拼写错误、重复规则在发布校验时被拒 |
+| **M14 影子输出对比** | 影子规则 `compare.fields`（JSON 路径一致率）与 `compare.similarity`（embedding 余弦相似度）；主请求输出随任务传递；Console 影子页展示 | 字段比较区分 match / mismatch / missing / not_json；相似度与 mock 嵌入的期望值一致；embedding 失败计数且不影响其他比较；concurrent 模式同样比较；任一侧失败时不比较 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

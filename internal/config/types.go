@@ -423,6 +423,31 @@ type ShadowRule struct {
 	// Hash overrides the sampling hash (compat for a source system's
 	// sampling); the default is an independent shadow bucket.
 	Hash *Hash `json:"hash,omitempty"`
+	// Compare adds comparisons of the two outputs beyond success, length
+	// and JSON validity. The primary's output then travels with the job
+	// (into the durable queue too).
+	Compare *ShadowCompare `json:"compare,omitempty"`
+}
+
+// ShadowCompare configures output comparisons for samples where both
+// sides succeeded.
+type ShadowCompare struct {
+	// Fields are JSON paths into the outputs parsed as JSON (a ```json
+	// fence is tolerated); each is counted as match, mismatch, missing or
+	// not_json. At most 16.
+	Fields []string `json:"fields,omitempty"`
+	// Similarity embeds both outputs with an embedding target and records
+	// their cosine similarity.
+	Similarity *ShadowSimilarity `json:"similarity,omitempty"`
+}
+
+// ShadowSimilarity names the embedding target used for similarity.
+type ShadowSimilarity struct {
+	Target string `json:"target"`
+	// MaxChars truncates each output before embedding (default 8000).
+	MaxChars int `json:"max_chars,omitempty"`
+	// TimeoutMS bounds the embedding call (default 10000).
+	TimeoutMS int `json:"timeout_ms,omitempty"`
 }
 
 // Shadow delivery, mode and enqueue values.

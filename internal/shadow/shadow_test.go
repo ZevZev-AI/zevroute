@@ -2,7 +2,9 @@ package shadow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/dialect"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
@@ -110,5 +113,51 @@ func TestSummarize(t *testing.T) {
 	}
 	if s := Summarize(false, "timeout", 0, nil, false, true); s.OK || s.JSONValid != nil {
 		t.Fatalf("failed summary = %+v", s)
+	}
+}
+
+func TestCompareFields(t *testing.T) {
+	var fields []config.CShadowField
+	for _, f := range []string{"$.a", "$.n", "$.list[*].id", "$.gone"} {
+		p, err := mapping.ParsePath(f, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields = append(fields, config.CShadowField{Name: f, Path: p})
+	}
+	got := CompareFields(fields, `{"a":"x","n":1.0,"list":[{"id":1},{"id":2}]}`, "```json\n{\"a\":\"x\",\"n\":1,\"list\":[{\"id\":1},{\"id\":3}]}\n```")
+	want := map[string]string{"$.a": "match", "$.n": "match", "$.list[*].id": "mismatch", "$.gone": "missing"}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if got := CompareFields(fields[:1], `{"a":"x"}`, "not json"); got["$.a"] != "not_json" {
+		t.Errorf("prose = %v", got)
+	}
+}
+
+func TestCosine(t *testing.T) {
+	if v, err := Cosine([]float64{1, 0}, []float64{1, 0}); err != nil || v != 1 {
+		t.Fatalf("same = %v %v", v, err)
+	}
+	if v, err := Cosine([]float64{1, 0}, []float64{0, 2}); err != nil || v != 0 {
+		t.Fatalf("orthogonal = %v %v", v, err)
+	}
+	for _, c := range [][2][]float64{{{1}, {1, 2}}, {{0, 0}, {1, 1}}, {nil, nil}} {
+		if _, err := Cosine(c[0], c[1]); err == nil {
+			t.Errorf("%v accepted", c)
+		}
+	}
+}
+
+func TestJobCarriesPrimaryText(t *testing.T) {
+	data, _ := json.Marshal(Job{ID: "x", PrimaryText: `{"a":1}`})
+	var j Job
+	if err := json.Unmarshal(data, &j); err != nil || j.PrimaryText != `{"a":1}` {
+		t.Fatalf("round trip = %+v %v", j, err)
+	}
+	if data, _ := json.Marshal(Job{ID: "x"}); strings.Contains(string(data), "primary_text") {
+		t.Fatal("primary_text sent without comparisons")
 	}
 }

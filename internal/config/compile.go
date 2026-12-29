@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/ZevZev-AI/zevroute/catalog"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/secrets"
 )
@@ -188,6 +189,26 @@ type CShadow struct {
 	Enqueue          string
 	ExcludeIfPrimary bool
 	Hash             Hash
+	// Fields and Similarity are the compiled comparisons (empty / nil:
+	// none).
+	Fields     []CShadowField
+	Similarity *CShadowSimilarity
+}
+
+// Compares reports whether the rule needs the primary's output text.
+func (r *CShadow) Compares() bool { return len(r.Fields) > 0 || r.Similarity != nil }
+
+// CShadowField is one compared JSON path.
+type CShadowField struct {
+	Name string // as configured; the metric label
+	Path mapping.Path
+}
+
+// CShadowSimilarity is a compiled similarity comparison.
+type CShadowSimilarity struct {
+	Target   *CTarget
+	MaxChars int
+	Timeout  time.Duration
 }
 
 // CPrompt is a resolved prompt variant.
@@ -780,6 +801,9 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("%s: delivery must be inline or durable", sw)
 			}
 			cr.Hash = resolveHash(&e, sw, r.Hash, Hash{Mode: "zr_v1"})
+			if c := r.Compare; c != nil {
+				compileShadowCompare(&e, snap, sw+" compare", c, cr)
+			}
 			cs.Shadow = append(cs.Shadow, cr)
 		}
 		if cc := s.ContextCache; cc != nil {
@@ -831,6 +855,48 @@ func Compile(doc *Document) (*Snapshot, error) {
 		return nil, err
 	}
 	return snap, nil
+}
+
+func compileShadowCompare(e *errs, snap *Snapshot, where string, c *ShadowCompare, cr *CShadow) {
+	if len(c.Fields) == 0 && c.Similarity == nil {
+		e.add("%s: needs fields or similarity", where)
+	}
+	if len(c.Fields) > 16 {
+		e.add("%s: at most 16 fields", where)
+	}
+	seen := map[string]bool{}
+	for _, f := range c.Fields {
+		p, err := mapping.ParsePath(f, true)
+		if err != nil {
+			e.add("%s: field %q: %v", where, f, err)
+			continue
+		}
+		if seen[f] {
+			e.add("%s: field %q listed twice", where, f)
+		}
+		seen[f] = true
+		cr.Fields = append(cr.Fields, CShadowField{Name: f, Path: p})
+	}
+	if s := c.Similarity; s != nil {
+		cs := &CShadowSimilarity{Target: snap.Targets[s.Target], MaxChars: s.MaxChars, Timeout: ms(s.TimeoutMS)}
+		switch {
+		case cs.Target == nil:
+			e.add("%s: similarity: unknown target %q", where, s.Target)
+		case !cs.Target.Spec.Capabilities.Embedding:
+			e.add("%s: similarity: target %q is not an embedding model", where, s.Target)
+		}
+		if cs.MaxChars == 0 {
+			cs.MaxChars = 8000
+		} else if cs.MaxChars < 100 || cs.MaxChars > 100000 {
+			e.add("%s: similarity max_chars must be within [100, 100000]", where)
+		}
+		if s.TimeoutMS == 0 {
+			cs.Timeout = 10 * time.Second
+		} else if s.TimeoutMS < 100 || s.TimeoutMS > 120000 {
+			e.add("%s: similarity timeout_ms must be within [100, 120000]", where)
+		}
+		cr.Similarity = cs
+	}
 }
 
 // compileModelRules resolves the target lists; each entry must name or

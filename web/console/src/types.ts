@@ -25,7 +25,7 @@ export interface Trace {
   schedules?: string[]; switches?: string[]; caller?: string; release: string; model?: string; modalities: string[];
   stream: boolean; operation?: string; mode?: string; deadline_ms: number; result: string; fallback_layer: string; total_ms: number;
   attempts: Attempt[];
-  shadow?: { rule: string; id: string; generation: number; delivery: string; primary?: ShadowSummary; result: ShadowSummary; agreement?: string };
+  shadow?: { rule: string; id: string; generation: number; delivery: string; primary?: ShadowSummary; result: ShadowSummary; agreement?: string; fields?: Record<string, string>; similarity?: number };
 }
 export interface Candidate {
   target: string; provider: string; provider_status: string; model: string; weight: number; priority?: number;

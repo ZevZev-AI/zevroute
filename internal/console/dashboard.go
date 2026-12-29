@@ -982,6 +982,11 @@ type shadowView struct {
 	LenP50     float64            `json:"length_ratio_p50"`
 	LenP90     float64            `json:"length_ratio_p90"`
 	JSONValid  map[string]float64 `json:"json_valid_rate"` // by side
+	// Fields is the match rate per compared field (matches / compared
+	// samples); Similarity the P50 / P10 cosine similarity.
+	Fields        map[string]float64 `json:"field_match_rate,omitempty"`
+	SimilarityP50 float64            `json:"similarity_p50,omitempty"`
+	SimilarityP10 float64            `json:"similarity_p10,omitempty"`
 }
 
 func (s *Server) dashShadow(r *http.Request) (any, error) {
@@ -1035,6 +1040,29 @@ func (s *Server) dashShadow(r *http.Request) (any, error) {
 		quant(`histogram_quantile(0.95, sum by (scene, rule, le) (increase(zevroute_shadow_duration_seconds_bucket[%s]))) * 1000`, func(v *shadowView, f float64) { v.ShadowP95 = f })
 		quant(`histogram_quantile(0.5, sum by (scene, rule, le) (increase(zevroute_shadow_output_ratio_bucket[%s])))`, func(v *shadowView, f float64) { v.LenP50 = f })
 		quant(`histogram_quantile(0.9, sum by (scene, rule, le) (increase(zevroute_shadow_output_ratio_bucket[%s])))`, func(v *shadowView, f float64) { v.LenP90 = f })
+		quant(`histogram_quantile(0.5, sum by (scene, rule, le) (increase(zevroute_shadow_similarity_bucket[%s])))`, func(v *shadowView, f float64) { v.SimilarityP50 = f })
+		quant(`histogram_quantile(0.1, sum by (scene, rule, le) (increase(zevroute_shadow_similarity_bucket[%s])))`, func(v *shadowView, f float64) { v.SimilarityP10 = f })
+		fieldTotals := map[string]map[string][2]float64{} // rule -> field -> [match, total]
+		for _, x := range q.instant(`sum by (scene, rule, field, result) (increase(zevroute_shadow_field_total[%s]))`, rng) {
+			k := key(x.Labels)
+			if fieldTotals[k] == nil {
+				fieldTotals[k] = map[string][2]float64{}
+			}
+			c := fieldTotals[k][x.Labels["field"]]
+			if x.Labels["result"] == "match" {
+				c[0] += x.Value
+			}
+			c[1] += x.Value
+			fieldTotals[k][x.Labels["field"]] = c
+			get(x.Labels)
+		}
+		for k, fs := range fieldTotals {
+			v := rules[k]
+			v.Fields = map[string]float64{}
+			for f, c := range fs {
+				v.Fields[f] = ratio(c[0], c[1])
+			}
+		}
 		primary := map[string][2]float64{}
 		for _, x := range q.instant(`histogram_quantile(0.5, sum by (scene, le) (increase(zevroute_request_duration_seconds_bucket[%s]))) * 1000`, rng) {
 			p := primary[x.Labels["scene"]]

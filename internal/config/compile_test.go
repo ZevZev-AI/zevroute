@@ -270,3 +270,28 @@ func TestKeyAutoDisableConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowCompareConfig(t *testing.T) {
+	base := strings.Replace(valid, "    budget_ms: 1000\n", "    budget_ms: 1000\n    shadow: [{name: r, target: t, percent: 10, compare: COMPARE}]\n", 1)
+	base = strings.Replace(base, "  t: {provider: p, model: m}\n", "  t: {provider: p, model: m}\n  e: {provider: p, model: em, capabilities: {embedding: true}}\n", 1)
+	snap, err := Load([]byte(strings.Replace(base, "COMPARE", `{fields: ["$.a", "$.b[*]"], similarity: {target: e}}`, 1)), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := snap.Scenes["s"].Shadow[0]
+	if !r.Compares() || len(r.Fields) != 2 || r.Similarity.Target.Name != "e" || r.Similarity.MaxChars != 8000 || r.Similarity.Timeout != 10*time.Second {
+		t.Fatalf("compiled = %+v %+v", r, r.Similarity)
+	}
+	for c, want := range map[string]string{
+		`{}`:                                      "needs fields or similarity",
+		`{fields: ["a"]}`:                         "must start with $",
+		`{fields: ["$.a", "$.a"]}`:                "listed twice",
+		`{similarity: {target: t}}`:               "not an embedding model",
+		`{similarity: {target: nope}}`:            "unknown target",
+		`{similarity: {target: e, max_chars: 5}}`: "max_chars",
+	} {
+		if _, err := Load([]byte(strings.Replace(base, "COMPARE", c, 1)), "r", 1, "test"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", c, err, want)
+		}
+	}
+}
