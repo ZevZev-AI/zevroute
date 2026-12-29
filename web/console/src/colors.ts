@@ -8,7 +8,10 @@ export const outcomeLabel: Record<string, string> = {
   ok: '成功', overloaded: '过载', unavailable: '不可用', timeout: '超时', connect_failed: '连接失败',
   invalid_output: '输出无效', upstream_auth: '鉴权', other: '其他',
 };
+// Classes that share another class's slot.
+const outcomeAlias: Record<string, string> = { schema_mismatch: 'invalid_output' };
 export function outcomeGroup(c: string): string {
+  c = outcomeAlias[c] || c;
   return (outcomeGroups as readonly string[]).includes(c) ? c : 'other';
 }
 export const outcomeColor = (c: string) => slot(outcomeGroups.indexOf(outcomeGroup(c) as any));

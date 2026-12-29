@@ -12,6 +12,8 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
+	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 )
 
 // Rendered is the exact upstream request an attempt would send.
@@ -116,6 +118,11 @@ func Render(call Call) (Rendered, error) {
 		return Rendered{}, err
 	}
 	stream := call.Req.Features.Stream && !embed
+	if d != nil && d.Lowering != nil && !embed {
+		if call.Req, err = lowerSchema(call.Req, d.Lowering); err != nil {
+			return Rendered{}, fmt.Errorf("dialect %s: schema_lowering: %w", d.Name, err)
+		}
+	}
 	var path string
 	var body []byte
 	var fh http.Header
@@ -323,4 +330,38 @@ func usageAt(obj any, in, out mapping.Path, cur Usage) Usage {
 		cur.Output = n
 	}
 	return cur
+}
+
+// lowerSchema returns req with its response schema lowered; req itself is
+// not modified (the original schema still checks the output).
+func lowerSchema(req *request.Request, l *schema.Lowering) (*request.Request, error) {
+	raw := req.OutputSchema()
+	if raw == nil {
+		return req, nil
+	}
+	lowered, err := l.Lower(raw)
+	if err != nil {
+		return nil, err
+	}
+	var rf map[string]json.RawMessage
+	var js map[string]json.RawMessage
+	if err := json.Unmarshal(req.Body["response_format"], &rf); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(rf["json_schema"], &js); err != nil {
+		return nil, err
+	}
+	js["schema"] = lowered
+	if rf["json_schema"], err = json.Marshal(js); err != nil {
+		return nil, err
+	}
+	out := *req
+	out.Body = make(map[string]json.RawMessage, len(req.Body))
+	for k, v := range req.Body {
+		out.Body[k] = v
+	}
+	if out.Body["response_format"], err = json.Marshal(rf); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

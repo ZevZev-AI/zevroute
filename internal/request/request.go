@@ -58,6 +58,28 @@ type Request struct {
 	Embed *Embed
 }
 
+// OutputSchema returns the JSON Schema of response_format json_schema, or
+// nil when the request gives none.
+func (r *Request) OutputSchema() json.RawMessage {
+	raw, ok := r.Body["response_format"]
+	if !ok {
+		return nil
+	}
+	var rf struct {
+		Type       string `json:"type"`
+		JSONSchema *struct {
+			Schema json.RawMessage `json:"schema"`
+		} `json:"json_schema"`
+	}
+	if json.Unmarshal(raw, &rf) != nil || rf.Type != "json_schema" || rf.JSONSchema == nil {
+		return nil
+	}
+	if s := rf.JSONSchema.Schema; len(s) > 0 && string(s) != "null" {
+		return s
+	}
+	return nil
+}
+
 // OpEmbeddings marks an embedding request.
 const OpEmbeddings = "embeddings"
 

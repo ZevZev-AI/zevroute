@@ -9,14 +9,17 @@ import "net/http"
 type Class string
 
 const (
-	OK              Class = "ok"
-	Skipped         Class = "skipped"
-	ConnectFailed   Class = "connect_failed"
-	Overloaded      Class = "overloaded"
-	Unavailable     Class = "unavailable"
-	Timeout         Class = "timeout"
-	Broken          Class = "broken"
-	InvalidOutput   Class = "invalid_output"
+	OK            Class = "ok"
+	Skipped       Class = "skipped"
+	ConnectFailed Class = "connect_failed"
+	Overloaded    Class = "overloaded"
+	Unavailable   Class = "unavailable"
+	Timeout       Class = "timeout"
+	Broken        Class = "broken"
+	InvalidOutput Class = "invalid_output"
+	// SchemaMismatch: valid JSON that does not satisfy the caller's schema
+	// (scene output.schema: enforce).
+	SchemaMismatch  Class = "schema_mismatch"
 	UpstreamAuth    Class = "upstream_auth"
 	ContentFiltered Class = "content_filtered"
 	RequestInvalid  Class = "request_invalid"
@@ -56,6 +59,7 @@ var table = map[Class]spec{
 	Timeout:         {submission: Unknown, countsFailure: true, status: http.StatusGatewayTimeout},
 	Broken:          {submission: Unknown, countsFailure: true, status: http.StatusBadGateway},
 	InvalidOutput:   {submission: DefiniteFailure, countsFailure: true, status: http.StatusBadGateway},
+	SchemaMismatch:  {submission: DefiniteFailure, countsFailure: true, status: http.StatusBadGateway},
 	UpstreamAuth:    {submission: Rejected, countsFailure: true, status: http.StatusBadGateway},
 	ContentFiltered: {submission: Rejected, status: http.StatusUnprocessableEntity},
 	RequestInvalid:  {submission: Rejected, terminal: true, status: http.StatusBadRequest},

@@ -1,6 +1,6 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：规划中。M1–M15 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16 已完成，M17 起规划中。M1–M16 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
@@ -9,7 +9,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 | 类别 | 现状 | 缺口 |
 |---|---|---|
-| 结构化输出 | `json_contract` 只校验 JSON 是否合法 | 不按调用方 schema 校验；schema 不按厂商方言降级 |
+| 结构化输出 | M16 已补：`output.schema` 与 `schema_lowering` | 流式回答暂不校验 |
 | 兜底时机 | `enter_on` 只看状态码 / outcome | 没有"失败得快才切同级"的耗时条件；单请求的同级切换次数不受限 |
 | 熔断作用域 | design.md §5 定义了 `scope`，代码只按 target 区分 | `provider` / `target×scene` 未实现；计入失败的 outcome 不可配 |
 | 份额溢出 | 只有一跳 `spillover` | 不支持多跳链、逐跳衰减、成环检查 |
@@ -24,71 +24,19 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ---
 
-## M16：输出 Schema 契约
+## M16：输出 Schema 契约（已完成）
 
 **目标**：输出不符合调用方给的 JSON Schema 时，记为一次可兜底的失败，并计入健康度。
 
-### 配置
+落地内容（细节见 README「输出 Schema 校验」、design.md §2.3 `output`、§2.8 `schema_lowering`、§4.4）：
 
-```yaml
-scenes:
-  extract:
-    output:
-      schema: enforce        # off（默认）| observe | enforce
-      max_errors: 3          # trace 中记录的校验错误条数上限
-```
-
-- `observe`：只校验、记指标，不改变结果，用于上线前评估不匹配率；
-- `enforce`：不匹配记为 `schema_mismatch`，按兜底链继续。
-
-### Schema 来源（入口协议）
-
-| 入口 | 字段 |
-|---|---|
-| OpenAI | `response_format.json_schema.schema`（`strict` 不影响网关校验） |
-| Gemini | `generationConfig.responseJsonSchema`，其次 `responseSchema`（OpenAPI 子集，先升级为 JSON Schema） |
-| Responses | `text.format.schema` |
-| Anthropic | 无标准字段，不校验 |
-
-### 行为
-
-- 新 outcome `schema_mismatch`：`DefiniteFailure`、计入失败、可兜底、调用方状态码 502。可以在 `enter_on` / `retry_on` 中引用。
-- 校验器使用 JSON Schema 2020-12，第三方库需要 Apache-2.0 兼容、纯 Go。每个 Release 编译期缓存 schema，按请求 schema 的哈希做 LRU，避免重复编译。不支持的关键字视为通过，并记一次指标。
-- 流式：只有启用了首事件确认、需要整段缓冲的场景才能 `enforce`。已经开始回写的流只能 `observe`，配置校验阶段会拦下 `stream + enforce` 且未缓冲的组合。
-- 影子：两侧分别校验，结果写进影子对比（新增字段 `schema: both_ok / primary_only / ...`）。
-
-### Schema 降级（方言）
-
-上游对 schema 的支持各不相同。降级规则声明在方言里，只作用于发往上游的副本，校验始终用原 schema：
-
-```yaml
-# dialect
-request:
-  schema_lowering:
-    field: responseJsonSchema     # 或 responseSchema；含 additionalProperties 时强制 responseJsonSchema
-    ops: [drop_unique_items, nullable_union, strip_null_enum, numeric_enum_to_range]
-```
-
-- `nullable_union`：`type: [T, "null"]` → `type: T, nullable: true`；
-- `strip_null_enum`：从 `enum` 中去掉 `null`，并改为 nullable；
-- `numeric_enum_to_range`：数字 `enum` → `minimum` / `maximum`（有损，所以必须用原 schema 校验）；
-- `drop_unique_items`、`drop_keywords: [...]`：通用的删除关键字。
-
-内置 `gemini` / `vertex-gemini` 方言给出默认降级集合。
-
-### 可观测性
-
-- `zevroute_output_schema_total{scene,target,result=ok|mismatch|unsupported|skipped}`；
-- trace 记录 `schema_path`、`keyword`、缺失属性名，不记输出值。
-
-### 验收
-
-mockupstream 增加"返回缺字段 / 类型错误的 JSON"场景，验证以下几点：
-
-- `enforce` 下兜底到下一个候选；
-- 熔断计数增加；
-- `observe` 下结果不变，只有指标变化；
-- 降级后的请求体与快照一致，校验用的是原 schema。
+- 场景 `output: {schema: off | observe | enforce, max_errors}`；新 outcome `schema_mismatch`（确定失败、计入熔断、可兜底、502），已加入默认 `enter_on`。
+- Schema 来源：各入口先归一成 chat 请求，统一读 `response_format.json_schema.schema`；Responses 入口的 `text.format` 在归一时已转成这个字段。Anthropic 兼容入口没有标准 schema 字段，不校验；网关没有 Gemini 形状的入口，不需要另读 `responseSchema`。
+- 校验器：JSON Schema 2020-12（Apache-2.0 的纯 Go 实现），不加载外部 `$ref`，编译结果按内容哈希做 LRU 缓存。
+- 流式：与规划不同，流式请求一律不校验，记 `skipped`。网关目前没有"整段缓冲后再回写"的流式模式，等有了再支持 `enforce`。
+- 影子：没有单独加 `schema` 对比字段，而是影子目标沿用场景的模式。`enforce` 下不符合即影子侧失败，体现在现有的 `primary_only` 等一致性分类里。
+- 降级：方言顶层 `schema_lowering: {field, ops, drop_keywords}`（规划里写在 `request` 下，但 `request` 是映射操作列表，所以挪到了顶层）。为避免改变现有部署的行为，内置 `gemini` / `vertex-gemini` 不带默认降级，需要时由 extends 出来的方言开启。
+- 可观测：`zevroute_output_schema_total{scene,target,result}`；trace 的尝试记录 `schema_path`、`keyword`、缺失属性名，不记输出值。Console 把 `schema_mismatch` 归入"输出无效"一类。
 
 ---
 
@@ -227,7 +175,7 @@ integrity:
 
 | 里程碑 | 依赖 | 规模估计 | 说明 |
 |---|---|---|---|
-| M16 | — | 大 | 改动最大、收益最高；schema 降级与校验一起做 |
+| M16 | — | 大 | 已完成 |
 | M17 | — | 中 | 和 M16 相互独立，可以并行 |
 | M18 | M17（作用域落地后再加衰减） | 中 | |
 | M19 | — | 中 | |

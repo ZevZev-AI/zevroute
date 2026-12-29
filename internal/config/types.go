@@ -372,6 +372,17 @@ type Scene struct {
 	ShadowGeneration int `json:"shadow_generation,omitempty"`
 	// ContextCache caches the static part of prompts upstream (design §8.2).
 	ContextCache *ContextCache `json:"context_cache,omitempty"`
+	// Output checks answers against the caller's JSON Schema.
+	Output *Output `json:"output,omitempty"`
+}
+
+// Output configures output checks of a scene.
+type Output struct {
+	// Schema is off (default), observe (check and record) or enforce (a
+	// mismatch is the schema_mismatch outcome and falls back).
+	Schema string `json:"schema,omitempty"`
+	// MaxErrors caps the failures recorded per check (default 3, max 20).
+	MaxErrors int `json:"max_errors,omitempty"`
 }
 
 // ContextCache lets targets that support it reuse a cached prompt prefix.
@@ -651,6 +662,23 @@ type Dialect struct {
 	// Plugin names a WebAssembly plugin for what the declarative fields
 	// cannot express (signing, unusual envelopes, error classification).
 	Plugin string `json:"plugin,omitempty"`
+	// SchemaLowering rewrites the caller's response schema into what the
+	// upstream accepts (openai and gemini families).
+	SchemaLowering *SchemaLowering `json:"schema_lowering,omitempty"`
+}
+
+// SchemaLowering rewrites the response schema sent upstream. Output is
+// still checked against the caller's original schema.
+type SchemaLowering struct {
+	// Field (gemini family) is responseJsonSchema (default) or
+	// responseSchema; a schema that still uses additionalProperties after
+	// lowering always goes in responseJsonSchema.
+	Field string `json:"field,omitempty"`
+	// Ops are drop_unique_items, nullable_union, strip_null_enum and
+	// numeric_enum_to_range.
+	Ops []string `json:"ops,omitempty"`
+	// DropKeywords are removed from every (sub)schema.
+	DropKeywords []string `json:"drop_keywords,omitempty"`
 }
 
 // Plugin is a WebAssembly module, identified by the SHA-256 of its bytes.

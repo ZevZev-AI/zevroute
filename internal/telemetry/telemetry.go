@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/ZevZev-AI/zevroute/internal/schema"
 )
 
 // Attempt is one hop in the trace.
@@ -31,6 +33,9 @@ type Attempt struct {
 	AbandonedAfterSubmit bool `json:"abandoned_after_submit,omitempty"`
 	// Hedge marks the second, concurrent attempt of a hedged stage.
 	Hedge bool `json:"hedge,omitempty"`
+	// Schema is the output schema check (scene output.schema), free of
+	// output values.
+	Schema *schema.Report `json:"schema,omitempty"`
 }
 
 // Trace is the full record of one request.
@@ -116,6 +121,8 @@ type Metrics struct {
 	ShadowQueue     prometheus.Gauge
 	ShadowFields    *prometheus.CounterVec
 	ShadowSimilar   *prometheus.HistogramVec
+	// OutputSchema counts output schema checks by result.
+	OutputSchema *prometheus.CounterVec
 	// ContextCache counts context cache decisions per target.
 	ContextCache *prometheus.CounterVec
 	// Preprocess counts preprocessing runs by backend and result.
@@ -172,6 +179,8 @@ func NewMetrics() *Metrics {
 			Help: "compared output fields when both sides succeeded: match, mismatch, missing, not_json"}, []string{"scene", "rule", "target", "field", "result"}),
 		ShadowSimilar: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "zevroute_shadow_similarity",
 			Help: "cosine similarity of primary and shadow output embeddings", Buckets: []float64{0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98, 0.99, 1}}, []string{"scene", "rule", "target"}),
+		OutputSchema: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_output_schema_total",
+			Help: "output schema checks: ok, mismatch, not_json, unsupported, skipped"}, []string{"scene", "target", "result"}),
 		ContextCache: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_context_cache_total",
 			Help: "hit, miss, pending, negative, marker, too_small, created, create_failed, invalidated, registry_error"}, []string{"target", "result"}),
 		Preprocess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_preprocess_total",
@@ -192,7 +201,7 @@ func NewMetrics() *Metrics {
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ShadowFields, m.ShadowSimilar, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ShadowFields, m.ShadowSimilar, m.OutputSchema, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
 		m.KeysDisabled, m.KeysSpared)
 	return m
 }
