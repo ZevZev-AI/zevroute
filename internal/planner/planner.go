@@ -105,6 +105,12 @@ func (e *env) filter(t *config.CTarget) string {
 			return "switch_disabled"
 		}
 	}
+	if ok, rule := e.scene.Models.Allowed(e.f.Model, t); !ok {
+		if rule == "unknown_model" {
+			return "ineligible:unknown_model"
+		}
+		return "ineligible:model_rule"
+	}
 	return filter(t, e.f, e.health, e.now)
 }
 

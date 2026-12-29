@@ -132,6 +132,40 @@ type CScene struct {
 	ShadowGeneration int
 	// Cache is the context cache policy (nil: none).
 	Cache *CContextCache
+	// Models are the release's model rules (shared by every scene; nil:
+	// none).
+	Models *CModelRules
+}
+
+// CModelRules are the compiled model_rules and unknown_model.
+type CModelRules struct {
+	Rules []CModelRule
+	// Unknown is nil when unknown models are not restricted.
+	Unknown map[string]bool
+}
+
+// CModelRule is one compiled model rule.
+type CModelRule struct {
+	Model   string // lower-case glob
+	Targets map[string]bool
+}
+
+// Allowed reports whether t may serve model; rule names what decided:
+// the rule's model glob, "unknown_model", or "" when nothing applies.
+// Requests without a model are not restricted.
+func (m *CModelRules) Allowed(model string, t *CTarget) (ok bool, rule string) {
+	if m == nil || model == "" {
+		return true, ""
+	}
+	for _, r := range m.Rules {
+		if hit, _ := path.Match(r.Model, model); hit {
+			return r.Targets[t.Name], r.Model
+		}
+	}
+	if m.Unknown != nil {
+		return m.Unknown[t.Name], "unknown_model"
+	}
+	return true, ""
 }
 
 // CContextCache is a compiled context cache policy.
@@ -788,10 +822,65 @@ func Compile(doc *Document) (*Snapshot, error) {
 		checkOperation(&e, where, cs)
 		snap.Scenes[name] = cs
 	}
+	if models := compileModelRules(&e, snap, doc.ModelRules, doc.UnknownModel); models != nil {
+		for _, cs := range snap.Scenes {
+			cs.Models = models
+		}
+	}
 	if err := e.err(); err != nil {
 		return nil, err
 	}
 	return snap, nil
+}
+
+// compileModelRules resolves the target lists; each entry must name or
+// match at least one target.
+func compileModelRules(e *errs, snap *Snapshot, rules []ModelRule, unknown *ModelScope) *CModelRules {
+	if len(rules) == 0 && unknown == nil {
+		return nil
+	}
+	resolve := func(where string, sc ModelScope) map[string]bool {
+		if len(sc.Targets) == 0 {
+			e.add("%s: targets is required", where)
+		}
+		out := map[string]bool{}
+		for _, pat := range sc.Targets {
+			if _, err := path.Match(pat, ""); err != nil {
+				e.add("%s: bad target glob %q", where, pat)
+				continue
+			}
+			n := 0
+			for name := range snap.Targets {
+				if ok, _ := path.Match(pat, name); ok {
+					out[name] = true
+					n++
+				}
+			}
+			if n == 0 {
+				e.add("%s: %q matches no target", where, pat)
+			}
+		}
+		return out
+	}
+	m := &CModelRules{}
+	seen := map[string]bool{}
+	for i, r := range rules {
+		where := fmt.Sprintf("model_rules[%d]", i)
+		glob := strings.ToLower(strings.TrimSpace(r.Model))
+		if glob == "" {
+			e.add("%s: model is required", where)
+		} else if _, err := path.Match(glob, ""); err != nil {
+			e.add("%s: bad model glob %q", where, r.Model)
+		} else if seen[glob] {
+			e.add("%s: model %q is already ruled above", where, r.Model)
+		}
+		seen[glob] = true
+		m.Rules = append(m.Rules, CModelRule{Model: glob, Targets: resolve(where, r.ModelScope)})
+	}
+	if unknown != nil {
+		m.Unknown = resolve("unknown_model", *unknown)
+	}
+	return m
 }
 
 func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CStage {
