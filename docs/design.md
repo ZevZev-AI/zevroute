@@ -154,6 +154,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `on_content_filter` | 上游安全拦截时 `terminal`（默认）或 `next` |
 | `on_exhausted` | 终局兜底，见 §4.2 L6 |
 | `shadow` | 影子流量规则，见 §7 |
+| `max_peer_hops` | Stage 内换 target 的次数上限（整个请求累计，同 target 重试与对冲不计），见 §2.4 |
 | `output` | 输出校验：`{schema: off \| observe \| enforce, max_errors}`。实现说明（M16）：请求带 `response_format: {type: json_schema}` 时，按其中的 `schema`（JSON Schema 2020-12，`$schema` 可另指草案；不加载外部 `$ref`，单个 schema 上限 256KiB，编译结果按内容哈希缓存）校验第一个 choice 的文本（容忍一层 ```json 代码块；以工具调用作答的不校验）。`observe` 只记录；`enforce` 下不符合或不是 JSON 记为 `schema_mismatch` 并兜底。流式请求不校验（记 `skipped`，原因 `stream`），无法编译的 schema 记 `unsupported` 且不影响结果。每次尝试的结果写进 trace（`schema: {result, errors: [{schema_path, keyword, missing}]}`，最多 `max_errors` 条，默认 3、上限 20；不含输出内容）并计入 `zevroute_output_schema_total{scene,target,result}` |
 
 ### 2.4 Chain / Stage（兜底链）
@@ -187,9 +188,23 @@ candidates:
       http_status: [429, 503]      # 只有这些状态码兜底；[] 表示任何 HTTP 错误都不兜底；省略 = 按 outcome 类判断
       on_other: true               # 非 HTTP、非超时的错误是否兜底
       reserve_ms: 0                # 覆盖后续 stage 的 guarantee 推导；0 = 本候选使用全部可用预算
+      max_elapsed_ms: 3000         # 失败那次耗时不超过 3s 才换同 Stage 的其他候选；更慢的失败跳过本 Stage 余下候选
 ```
 
 判定顺序：候选 `fallback` → Stage `enter_on` → 重放策略（§4.4）。三者都放行才进入下一候选 / 下一 Stage。
+
+**按失败耗时分流（M17）。** "失败得快"（连接被拒、快速 503）通常说明换一个同级渠道就能成功；"失败得慢"（拖到接近超时才失败）再试同级渠道往往还是慢，应该直接去最终兜底。两种写法：
+
+- 候选 `fallback.max_elapsed_ms: N`：该候选失败耗时超过 N 时，本 Stage 余下候选记 `skipped:elapsed_exceeded`，直接看下一 Stage 的 `enter_on`。
+- Stage `enter_on` 可加 `"elapsed<N"` / `"elapsed>=N"`（毫秒，各至多一个），与 outcome 条件同时满足才进入；只写耗时条件时 outcome 用默认集合。outcome 不满足仍按原规则结束请求；**只有耗时条件不满足时跳过本 Stage**（候选记 `skipped:elapsed_exceeded` / `skipped:elapsed_below`），继续判断后面的 Stage。比较对象是上一次实际发出的尝试的耗时。
+- 场景 `max_peer_hops: N`：整个请求在 Stage 内从一个 target 换到另一个 target 的次数上限（同 target 重试与对冲不计）；用完后本 Stage 余下候选记 `skipped:peer_hops_exceeded`，进入下一 Stage。`0` 表示 Stage 内不换 target。
+
+```yaml
+chain:
+  - {name: primary, candidates: [{target: flash@relay}]}
+  - {name: peer,  enter_on: [overloaded, unavailable, connect_failed, "elapsed<3000"], candidates: [{target: flash@relay-b}]}
+  - {name: final, candidates: [{target: flash@official}]}   # 慢失败跳过 peer 直接到这里
+```
 
 ### 2.5 Request Features（请求特征）
 
@@ -680,7 +695,8 @@ type Budget struct {
 | `fast_trip` | 3 次 `connect_failed` / 10s | 端点直接不可达时快速熔断，不等样本数 |
 | `cooldown` | 30s，失败翻倍，上限 15min | |
 | `ramp_steps` | `[5,10,25,50,100]`，每步 ≥ 60s 且 ≥ 20 样本、失败率 < 0.25 | |
-| `scope` | `target`（默认）/ `provider` / `target×scene` | 低流量场景用 `target`，避免永远达不到样本数 |
+| `scope` | `target`（默认）/ `provider` / `target_scene` | 一个熔断器覆盖的范围。`provider`：同一 provider 的所有 target 共用（供应商整体故障时一起停）；`target_scene`：每个场景一个（某个场景的请求特别容易失败时不拖累其他场景）。低流量场景用 `target`，避免永远达不到样本数。实现说明（M17）：熔断键分别为 `<target>`、`provider:<provider>`、`<target>\|<scene>`，`state: shared` 时也按这个键共享；运行时快照与 Console 按键展示，Target 页对 `target_scene` 取各场景中最差的状态 |
+| `count_on` | 默认集合 | 只把这些 outcome 计为失败（必须是默认计入失败的类别），其余视为中性样本。例如去掉 `connect_failed`，只统计大概率已经计费的失败；去掉后快速熔断（`fast_trip`）也不会被连接失败触发 |
 
 - **探针只用真实请求**，不制造额外上游调用；探针被客户端取消不算失败。
 - **防止旧结果清除新故障**：每次状态转换递增 generation，迟到的成功样本若属于旧 generation 则丢弃。

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -98,6 +99,19 @@ type CTarget struct {
 	Spec       Target
 	Preprocess *CTargetPreprocess
 	native     map[string]map[string]bool
+}
+
+// BreakerKey names the breaker that guards t for scene, by the provider's
+// breaker scope: the target name (default), provider:<name>, or
+// <target>|<scene>.
+func (t *CTarget) BreakerKey(scene string) string {
+	switch t.Provider.Breaker.Scope {
+	case ScopeProvider:
+		return "provider:" + t.Provider.Name
+	case ScopeTargetScene:
+		return t.Name + "|" + scene
+	}
+	return t.Name
 }
 
 // AllowsNative reports whether the target accepts native parameter key=value.
@@ -288,6 +302,11 @@ type CStage struct {
 	MaxAttemptsPerTarget int
 	RetryOn              map[outcome.Class]bool
 	EnterOn              map[outcome.Class]bool
+	// EnterBelow and EnterAtLeast (enter_on "elapsed<N" / "elapsed>=N")
+	// also require the previous attempt's duration to be below / at least
+	// N; 0 is no condition. A request that fails them skips this stage.
+	EnterBelow   time.Duration
+	EnterAtLeast time.Duration
 	// HedgeAfter and HedgeMaxRatio apply to pick: hedged.
 	HedgeAfter    time.Duration
 	HedgeMaxRatio float64
@@ -1031,6 +1050,9 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 				if f.ReserveMS != nil && *f.ReserveMS < 0 {
 					e.add("%s candidate[%d]: reserve_ms must be >= 0", sw, j)
 				}
+				if f.MaxElapsedMS != nil && *f.MaxElapsedMS <= 0 {
+					e.add("%s candidate[%d]: max_elapsed_ms must be > 0", sw, j)
+				}
 			}
 			cc := CCandidate{Target: t, Weight: w, Fallback: c.Fallback, Adaptive: c.Adaptive}
 			if c.Spillover != "" {
@@ -1122,7 +1144,37 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 			}
 		}
 		fill(cs.RetryOn, st.RetryOn, defaultRetryOn, "retry_on")
-		fill(cs.EnterOn, st.EnterOn, defaultEnterOn, "enter_on")
+		outcomes, elapsed := []string{}, false
+		for _, item := range st.EnterOn {
+			cond, ok := strings.CutPrefix(strings.ReplaceAll(item, " ", ""), "elapsed")
+			if !ok {
+				outcomes = append(outcomes, item)
+				continue
+			}
+			elapsed = true
+			op, dst := "<", &cs.EnterBelow
+			if strings.HasPrefix(cond, ">=") {
+				op, dst = ">=", &cs.EnterAtLeast
+			}
+			ms, err := strconv.Atoi(strings.TrimPrefix(cond, op))
+			if !strings.HasPrefix(cond, op) || err != nil || ms <= 0 || *dst != 0 {
+				e.add("%s: enter_on %q: want elapsed<N or elapsed>=N (milliseconds, once each)", sw, item)
+				continue
+			}
+			*dst = time.Duration(ms) * time.Millisecond
+		}
+		if cs.EnterBelow != 0 && cs.EnterAtLeast >= cs.EnterBelow {
+			e.add("%s: enter_on elapsed conditions leave no duration", sw)
+		}
+		enterOn := st.EnterOn
+		if elapsed {
+			// Only elapsed conditions: the default outcomes apply.
+			enterOn = outcomes
+			if len(outcomes) == 0 {
+				enterOn = nil
+			}
+		}
+		fill(cs.EnterOn, enterOn, defaultEnterOn, "enter_on")
 		out = append(out, cs)
 	}
 	return out
@@ -1151,6 +1203,9 @@ const (
 // embeddings scene can reach is an embedding model and vice versa, and
 // chat-only features are refused on embeddings scenes.
 func checkOperation(e *errs, where string, cs *CScene) {
+	if h := cs.Spec.MaxPeerHops; h != nil && (*h < 0 || *h > 8) {
+		e.add("%s: max_peer_hops must be 0..8", where)
+	}
 	cs.SchemaMode, cs.SchemaMaxErrors = "off", 3
 	if o := cs.Spec.Output; o != nil {
 		switch o.Schema {
@@ -1359,6 +1414,12 @@ func mergeBreaker(base BreakerConfig, o *BreakerConfig) BreakerConfig {
 	if o.State != "" {
 		out.State = o.State
 	}
+	if o.Scope != "" {
+		out.Scope = o.Scope
+	}
+	if o.CountOn != nil {
+		out.CountOn = append([]string{}, o.CountOn...)
+	}
 	return out
 }
 
@@ -1466,6 +1527,19 @@ func compileSchedule(e *errs, where string, s Schedule, stages []*CStage) *CSche
 func validateBreaker(e *errs, where string, b BreakerConfig) {
 	if b.State != "local" && b.State != "shared" {
 		e.add("%s: breaker state must be local or shared", where)
+	}
+	switch b.Scope {
+	case "", ScopeTarget, ScopeProvider, ScopeTargetScene:
+	default:
+		e.add("%s: breaker scope must be target, provider or target_scene", where)
+	}
+	if b.CountOn != nil && len(b.CountOn) == 0 {
+		e.add("%s: breaker count_on must list at least one outcome (omit it to count every failure)", where)
+	}
+	for _, n := range b.CountOn {
+		if !outcome.CountsFailure(outcome.Class(n)) {
+			e.add("%s: breaker count_on: %q is not an outcome that counts as a failure", where, n)
+		}
 	}
 	prev := 0
 	for _, s := range b.RampSteps {

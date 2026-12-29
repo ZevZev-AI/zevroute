@@ -109,7 +109,7 @@ func (d *Data) probeDone(cfg config.BreakerConfig, now time.Time, c outcome.Clas
 		d.Gen++
 		d.Step, d.StepStart = 0, now.UnixMilli()
 		return true
-	case outcome.CountsFailure(c):
+	case cfg.Counts(c):
 		d.open(cfg, now, true)
 		return true
 	}
@@ -285,7 +285,7 @@ func (p *localPermit) done(now time.Time, c outcome.Class) {
 	if p.gen != b.d.Gen || (b.d.State != Closed && b.d.State != Ramping) {
 		return
 	}
-	if c != outcome.OK && !outcome.CountsFailure(c) {
+	if c != outcome.OK && !b.cfg.Counts(c) {
 		return
 	}
 	bk := b.bucket(now)

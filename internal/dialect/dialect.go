@@ -114,6 +114,8 @@ type Result struct {
 	UpstreamID string
 	// Schema is the output schema check, when one ran.
 	Schema *schema.Report
+	// Elapsed is how long the attempt took (set by the executor).
+	Elapsed time.Duration
 }
 
 // family adapts one upstream protocol.

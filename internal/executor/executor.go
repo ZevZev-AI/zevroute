@@ -144,6 +144,17 @@ func (r *run) skip(stage, target, reason string) {
 	r.mu.Unlock()
 }
 
+// skipRest records the untried targets of order as skipped for reason.
+func (r *run) skipRest(stage string, order []planner.Attempt, tried map[string]bool, reason string) {
+	seen := map[string]bool{}
+	for _, a := range order {
+		if n := a.Target.Name; !tried[n] && !seen[n] {
+			seen[n] = true
+			r.skip(stage, n, reason)
+		}
+	}
+}
+
 func (r *run) record(a telemetry.Attempt) {
 	r.mu.Lock()
 	r.out.Attempts = append(r.out.Attempts, a)
@@ -154,13 +165,13 @@ func (r *run) record(a telemetry.Attempt) {
 type HealthView struct{ Breakers *breaker.Registry }
 
 // Allowed implements planner.Health.
-func (h HealthView) Allowed(t *config.CTarget, now time.Time) bool {
-	return h.Breakers.Get(t.Name, t.Provider.Breaker).Allowed(now)
+func (h HealthView) Allowed(t *config.CTarget, scene string, now time.Time) bool {
+	return h.Breakers.Get(t.BreakerKey(scene), t.Provider.Breaker).Allowed(now)
 }
 
 // Factor implements planner.Health.
-func (h HealthView) Factor(t *config.CTarget, now time.Time) float64 {
-	return h.Breakers.Get(t.Name, t.Provider.Breaker).Factor(now)
+func (h HealthView) Factor(t *config.CTarget, scene string, now time.Time) float64 {
+	return h.Breakers.Get(t.BreakerKey(scene), t.Provider.Breaker).Factor(now)
 }
 
 // Execute runs the plan. On success the response has already been written
@@ -188,6 +199,13 @@ func (r *run) execute(ctx context.Context) {
 	tried := map[string]bool{}
 	badDomains := map[string]bool{}
 	last := outcome.Class("")
+	// lastElapsed is how long the attempt that produced last took.
+	var lastElapsed time.Duration
+	peerHops := 0
+	maxHops := -1
+	if h := plan.Scene.Spec.MaxPeerHops; h != nil {
+		maxHops = *h
+	}
 	prevStage := ""
 	escalated := false
 	budgetOut := false
@@ -198,6 +216,21 @@ func (r *run) execute(ctx context.Context) {
 		if si > 0 && last != "" && !st.EnterOn[last] {
 			r.finish(last, "")
 			return
+		}
+		if si > 0 && last != "" {
+			// elapsed conditions: a request that misses them passes this
+			// stage by for the next one.
+			reason := ""
+			switch {
+			case st.EnterBelow > 0 && lastElapsed >= st.EnterBelow:
+				reason = "elapsed_exceeded"
+			case st.EnterAtLeast > 0 && lastElapsed < st.EnterAtLeast:
+				reason = "elapsed_below"
+			}
+			if reason != "" {
+				r.skipRest(st.Spec.Name, ps.Order, tried, reason)
+				continue
+			}
 		}
 		if prevStage != "" && r.e.Metrics != nil {
 			r.e.Metrics.Fallbacks.WithLabelValues(r.scene, prevStage, st.Spec.Name).Inc()
@@ -233,6 +266,11 @@ func (r *run) execute(ctx context.Context) {
 				continue
 			}
 			if stageAttempted {
+				if maxHops >= 0 && peerHops >= maxHops {
+					r.skipRest(st.Spec.Name, ps.Order[ai:], tried, "peer_hops_exceeded")
+					break candidates
+				}
+				peerHops++
 				r.layer(4)
 			}
 			if st.Pick == "hedged" && !stageAttempted && requests+2 <= st.MaxAttempts {
@@ -257,7 +295,7 @@ func (r *run) execute(ctx context.Context) {
 							// The other attempt answered: not a failure of this one.
 							continue
 						}
-						last = h.res.Class
+						last, lastElapsed = h.res.Class, h.res.Elapsed
 						if r.settle(h.a, h.key, h.res, escalated) {
 							return
 						}
@@ -288,7 +326,7 @@ func (r *run) execute(ctx context.Context) {
 				stageAttempted = true
 				requests++
 				perTarget++
-				last = res.Class
+				last, lastElapsed = res.Class, res.Elapsed
 				if r.settle(a, key, res, escalated) {
 					return
 				}
@@ -320,6 +358,11 @@ func (r *run) execute(ctx context.Context) {
 				}
 				if res.Class == outcome.Overloaded || res.Class == outcome.Unavailable {
 					badDomains[t.Provider.FaultDomain] = true
+				}
+				if f := a.Fallback; f != nil && f.MaxElapsedMS != nil && res.Elapsed > time.Duration(*f.MaxElapsedMS)*time.Millisecond {
+					// A slow failure does not move on to a peer.
+					r.skipRest(st.Spec.Name, ps.Order[ai+1:], tried, "elapsed_exceeded")
+					break candidates
 				}
 				break
 			}
@@ -465,7 +508,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 			return dialect.Result{}, credential.Key{}, false
 		}
 	}
-	permit, ok := r.e.Breakers.Get(t.Name, t.Provider.Breaker).Acquire(now)
+	permit, ok := r.e.Breakers.Get(t.BreakerKey(r.scene), t.Provider.Breaker).Acquire(now)
 	if !ok {
 		r.skip(stage, t.Name, "breaker_open")
 		return dialect.Result{}, credential.Key{}, false
@@ -572,6 +615,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		res = dialect.Result{Class: outcome.Cancelled, Detail: detailHedgeLost, Status: res.Status, TTFT: res.TTFT, Usage: res.Usage, UpstreamID: res.UpstreamID}
 	}
 	end := r.e.Now()
+	res.Elapsed = end.Sub(now)
 	if outcome.SubmissionOf(res.Class) == outcome.NotSubmitted {
 		releaseQuota()
 	}

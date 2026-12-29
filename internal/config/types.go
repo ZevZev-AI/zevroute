@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
+	"github.com/ZevZev-AI/zevroute/internal/outcome"
 )
 
 // SchemaVersion is the only document schema this build understands. A release
@@ -306,6 +307,36 @@ type BreakerConfig struct {
 	// State "local" (default) keeps the breaker in process; "shared" also
 	// keeps a cluster-wide breaker in the StateStore.
 	State string `json:"state,omitempty"`
+	// Scope is what one breaker covers: target (default), provider (every
+	// target of the provider shares one) or target_scene (one per target
+	// and scene).
+	Scope string `json:"scope,omitempty"`
+	// CountOn narrows the outcomes counted as failures to these (a subset
+	// of the classes that count by default); others are neutral.
+	CountOn []string `json:"count_on,omitempty"`
+}
+
+// Breaker scopes.
+const (
+	ScopeTarget      = "target"
+	ScopeProvider    = "provider"
+	ScopeTargetScene = "target_scene"
+)
+
+// Counts reports whether c is a failure sample for this breaker.
+func (b BreakerConfig) Counts(c outcome.Class) bool {
+	if !outcome.CountsFailure(c) {
+		return false
+	}
+	if len(b.CountOn) == 0 {
+		return true
+	}
+	for _, n := range b.CountOn {
+		if outcome.Class(n) == c {
+			return true
+		}
+	}
+	return false
 }
 
 // Target is provider × upstream model × capabilities.
@@ -355,11 +386,15 @@ type Scene struct {
 	Hash            *Hash      `json:"hash,omitempty"`
 	OnContentFilter string     `json:"on_content_filter,omitempty"`
 	OnExhausted     *Exhausted `json:"on_exhausted,omitempty"`
-	Rules           []Rule     `json:"rules,omitempty"`
-	Chain           []Stage    `json:"chain,omitempty"`
-	ChainRef        string     `json:"chain_ref,omitempty"`
-	Schedules       []Schedule `json:"schedules,omitempty"`
-	Variants        []Variant  `json:"variants,omitempty"`
+	// MaxPeerHops caps how many times one request moves from one target to
+	// another within a stage (same-target retries and hedges excluded);
+	// nil is no limit, 0 never moves within a stage.
+	MaxPeerHops *int       `json:"max_peer_hops,omitempty"`
+	Rules       []Rule     `json:"rules,omitempty"`
+	Chain       []Stage    `json:"chain,omitempty"`
+	ChainRef    string     `json:"chain_ref,omitempty"`
+	Schedules   []Schedule `json:"schedules,omitempty"`
+	Variants    []Variant  `json:"variants,omitempty"`
 	// PromptVariants rewrite the system prompt for specific targets, keyed
 	// by target name: some channels need a different prompt to perform the
 	// same task. Other targets get the caller's messages unchanged.
@@ -641,6 +676,11 @@ type CandidateFallback struct {
 	HTTPStatus *[]int `json:"http_status,omitempty"`
 	OnOther    *bool  `json:"on_other,omitempty"`
 	ReserveMS  *int   `json:"reserve_ms,omitempty"`
+	// MaxElapsedMS lets a failure move on to another candidate of the same
+	// stage only when the failed attempt took at most this long; a slower
+	// failure skips the rest of the stage (the next stage still decides by
+	// its enter_on).
+	MaxElapsedMS *int `json:"max_elapsed_ms,omitempty"`
 }
 
 // Dialect describes a vendor's differences from its protocol family as data
