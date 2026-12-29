@@ -118,6 +118,9 @@ func dialectRender(args []string) error {
 			fmt.Printf("# note: native %s=%s is not allowed for this target; the planner would skip it\n", k, v)
 		}
 	}
+	if a := rd.TokenAuth(); a != "" {
+		fmt.Printf("# note: auth %s: the gateway exchanges the credential for an access token and adds it before sending\n", a)
+	}
 	fmt.Printf("POST %s\n", rd.URL)
 	keys := make([]string, 0, len(rd.Header))
 	for k := range rd.Header {

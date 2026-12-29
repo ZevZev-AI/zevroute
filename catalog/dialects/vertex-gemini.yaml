@@ -1,0 +1,9 @@
+description: Gemini on a cloud AI platform with service-account auth (Vertex AI style). The credential is the service account's JSON key file; set base_url to https://{location}-aiplatform.googleapis.com and dialect_vars project (and location, default us-central1).
+extends: gemini
+endpoint:
+  path: "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+  stream_path: "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+auth: {type: service_account, scope: "https://www.googleapis.com/auth/cloud-platform"}
+vars: {location: us-central1}
+# The publisher model list is not the generateContent naming.
+models_endpoint: {disabled: true}

@@ -105,7 +105,7 @@ dialects:
 
 func TestBuiltinDialectsCompile(t *testing.T) {
 	for name := range BuiltinDialects() {
-		doc := strings.Replace(valid, "dialect: openai", "dialect: "+name, 1)
+		doc := strings.Replace(valid, "dialect: openai", "dialect: "+name+", dialect_vars: {project: test}", 1)
 		if _, err := Load([]byte(doc), "r", 1, "test"); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -122,6 +122,11 @@ func TestDialectRejections(t *testing.T) {
 		"missing var":   {`d: {extends: openai, endpoint: {path: "/x/{tenant}"}}`, "undefined variables [tenant]"},
 		"secret header": {`d: {extends: openai, headers: {X-Api-Key: k}}`, "use auth"},
 		"auth name":     {`d: {extends: openai, auth: {type: header}}`, "needs a name"},
+		"cc token url":  {`d: {extends: openai, auth: {type: client_credentials}}`, "needs token_url"},
+		"sa scope":      {`d: {extends: openai, auth: {type: service_account}}`, "needs a scope"},
+		"token fields":  {`d: {extends: openai, auth: {type: bearer, scope: x}}`, "are for service_account"},
+		"client auth":   {`d: {extends: openai, auth: {type: client_credentials, token_url: "https://t", client_auth: jwt}}`, "client_auth is body or basic"},
+		"token scheme":  {`d: {extends: openai, auth: {type: client_credentials, token_url: "ftp://t"}}`, "http(s) URL"},
 		"bad op":        {`d: {extends: openai, request: [{op: set, path: "$.a"}]}`, "value is required"},
 		"bad path":      {`d: {extends: openai, response: {usage: {input: "usage.in"}}}`, "must start with $"},
 	}

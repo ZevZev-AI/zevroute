@@ -275,7 +275,7 @@ dialects:
 | 方言能力 | 说明 |
 |---|---|
 | `endpoint` | 路径模板（非流式 / 流式分别声明），可用 `{model}`、`{api_version}` 等变量 |
-| `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池 |
+| `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池。实现说明（M7）：服务账号为 `service_account`（JSON 密钥文件 → RS256 JWT bearer 断言，RFC 7523）与 `client_credentials`（client id + secret，`client_auth: body` 或 `basic`），可配 `token_url`（可用方言变量）、`scope`、`audience`；token 按"凭据 + token 地址 + scope"缓存，同一份凭据同时只有一次换取，剩余寿命 1/5（10 秒 ~ 5 分钟）时提前刷新，刷新失败而旧 token 未过期时继续使用。换取被拒（4xx）记 `upstream_auth`（冷却凭据并换 Key，30 秒内不重试），授权服务器 429 记 `overloaded`，不可达或 5xx 记 `connect_failed`（请求未发往模型上游）；trace 只记 OAuth 错误码。SigV4 尚未内置（可用 `sign` 插件钩子实现） |
 | `model` | 模型名模板（加前缀、换命名空间） |
 | `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件 |
 | `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置 |
@@ -1026,7 +1026,7 @@ OpenTelemetry（M5 已实现）：`--otel-endpoint` 开启 OTLP/HTTP 导出。�
 ### 10.1 架构
 
 - Go 后端 + React/Vite SPA，`go:embed` 打包进 `zevroute` 二进制，以 `zevroute console` 子命令运行；小规模部署可 `zevroute serve --with-console` 单进程运行。
-  - 实现说明：M2 的最小 Console 用无构建步骤的原生 ES module 实现；M4 迁到 React/Vite（源码 `web/console`，`npm run build` 输出到 `internal/console/web` 并随仓库提交，Go 构建不需要 Node；CI 检查构建产物与源码一致）。图表为自绘 SVG，不引入图表库；页面在严格 CSP（`script-src 'self'; style-src 'self'`）下运行。`--with-console` 单进程模式尚未实现。
+  - 实现说明：M2 的最小 Console 用无构建步骤的原生 ES module 实现；M4 迁到 React/Vite（源码 `web/console`，`npm run build` 输出到 `internal/console/web` 并随仓库提交，Go 构建不需要 Node；CI 检查构建产物与源码一致）。图表为自绘 SVG，不引入图表库；页面在严格 CSP（`script-src 'self'; style-src 'self'`）下运行。M7 实现 `serve --with-console`：Console 在同一进程的独立端口上运行（参数带 `console-` 前缀），只与网关共用 etcd 连接，仍通过实例注册访问网关 admin 接口、只持有公钥；需要 `--etcd`，`shadow-worker` 不支持。
   - 实例发现：网关以 `--advertise-admin` 把 admin 地址写进实例注册，Console 并发请求各实例的 `/admin/state`（熔断、进行中、冷却 Key）与 `/admin/traces`，单实例 3s 超时，失败的实例在页面上列出。
 - 数据来源：etcd（配置、开关、实例、健康快照、审计）、Prometheus HTTP API（时序）、各实例 `/admin` API（请求 trace、实时状态，通过 etcd 实例注册发现）。
 - 写操作：与 `zrctl` 共用 `internal/release` 包——校验 → 编译 → CAS → 审计，Console 不存在"绕过校验的写入"。
@@ -1175,6 +1175,7 @@ zevroute/
 | **M4 Dashboard** | Overview / Scenes / Targets / Plan Simulator / Request Explorer / Shadow / Audit（Channels / Switches / Releases 已在 M2） | 在 compose 环境中，用 mockupstream 注入故障，Dashboard 可看到兜底漏斗变化并通过开关止损 |
 | **M5 生态** | 对冲（`pick: hedged`）；OTel trace 导出；Helm chart；Embedding 场景（`/v1/embeddings`）；厂商内置方言；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联） | 各项端到端用例通过；Helm chart 在 `helm lint` 与 kubeconform 校验下通过；镜像以只读根文件系统运行时 chat、embeddings 与 OTLP 导出正常 |
 | **M6 接入面** | Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`，无状态子集）；上架时经网关拉取上游模型列表并按模型添加 Target；`image` / `native` 探测项 | 两种 SDK 形状的请求在跨协议兜底下返回各自格式（含流式与错误）；`zrctl provider models` 与 Console 能列出并添加模型 |
+| **M7 部署与鉴权** | `serve --with-console` 单进程模式；方言 `service_account` / `client_credentials` 鉴权（token 换取、缓存、提前刷新、失败分类）；内置 `vertex-gemini` 方言 | 单进程下调用与 Console 操作（含经网关的模型列表）正常；两种换取方式端到端通过，token 复用、错误凭据换 Key、授权服务器不可用时兜底均有用例 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 
