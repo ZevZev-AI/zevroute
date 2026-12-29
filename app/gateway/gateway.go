@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -54,6 +55,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/store"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+	zusage "github.com/ZevZev-AI/zevroute/internal/usage"
 	"github.com/ZevZev-AI/zevroute/pkg/ingress"
 )
 
@@ -156,6 +158,10 @@ func serve(role string, args []string) error {
 	otelEndpoint := fs.String("otel-endpoint", "", "OTLP/HTTP collector URL for OpenTelemetry traces, e.g. http://otel-collector:4318 (empty: off)")
 	otelSample := fs.Float64("otel-sample", 1, "share of root requests traced, (0, 1]; a sampled caller trace context is always followed")
 	otelHeaders := fs.String("otel-headers", "", "comma-separated k=v headers for the collector; a value may be env://VAR")
+	usageLog := fs.Bool("usage-log", false, "write one usage event per upstream attempt to the log (tokens and outcome, no content)")
+	usageWebhook := fs.String("usage-webhook", "", "POST batches of usage events ({\"events\": [...]}) to this URL (empty: off)")
+	usageHeaders := fs.String("usage-webhook-headers", "", "comma-separated k=v headers for --usage-webhook; a value may be env://VAR")
+	usageQueue := fs.Int("usage-queue", 10000, "usage events buffered per sink; a full queue drops events (counted)")
 	spoolDir := fs.String("media-spool-dir", "", "where downloaded media past stream_over_bytes waits on disk while it streams upstream (default: spool/ next to --lkg, else the temp dir); off keeps all media in memory")
 	spoolMax := fs.String("media-spool-max", "4GiB", "disk budget of the media spool; a request that would exceed it fails preprocessing (preprocess_failed)")
 	var withConsole *bool
@@ -395,6 +401,31 @@ func serve(role string, args []string) error {
 	}
 	if switches != nil {
 		srv.Executor.Switches = func() planner.Switches { return switches.Current() }
+	}
+	if !worker {
+		var sinks []zusage.Sink
+		if *usageLog {
+			sinks = append(sinks, zusage.LogSink{Log: log})
+		}
+		if *usageWebhook != "" {
+			headers, err := parseHeaders(*usageHeaders)
+			if err != nil {
+				return fmt.Errorf("--usage-webhook-headers: %w", err)
+			}
+			if u, err := url.Parse(*usageWebhook); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("--usage-webhook must be an http(s) URL")
+			}
+			sinks = append(sinks, zusage.WebhookSink{URL: *usageWebhook, Headers: headers, Client: &http.Client{Timeout: 10 * time.Second}})
+		}
+		if len(sinks) > 0 {
+			ud := zusage.New(zusage.Options{Queue: *usageQueue, Metrics: metrics}, sinks...)
+			defer func() {
+				fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				ud.Close(fctx)
+			}()
+			srv.Executor.Usage = ud
+		}
 	}
 	if *otelEndpoint != "" && !worker {
 		headers, err := parseHeaders(*otelHeaders)

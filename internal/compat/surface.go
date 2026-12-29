@@ -16,6 +16,8 @@ type Completion struct {
 	Finish       string
 	InputTokens  int
 	OutputTokens int
+	// CachedTokens is the part of InputTokens read from the prompt cache.
+	CachedTokens int
 }
 
 // ToolCall is one tool call of a completion.
@@ -244,8 +246,11 @@ type oaCompletion struct {
 }
 
 type oaUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 // contentText reads a message content that is a string or text parts.
@@ -281,6 +286,9 @@ func (c oaCompletion) neutral(model string) Completion {
 	}
 	if c.Usage != nil {
 		out.InputTokens, out.OutputTokens = c.Usage.PromptTokens, c.Usage.CompletionTokens
+		if d := c.Usage.PromptTokensDetails; d != nil {
+			out.CachedTokens = d.CachedTokens
+		}
 	}
 	return out
 }

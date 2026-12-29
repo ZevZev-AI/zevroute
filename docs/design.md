@@ -1010,6 +1010,11 @@ targets:
 - 进程内环形缓冲（默认 10k 条，失败与兜底请求优先保留），通过 admin API 提供给 Console 的请求浏览器。
 - 结构化日志输出同一结构（可接 Loki / ClickHouse / ES，长期检索由外部系统负责）。
 - **永远不记录** prompt、响应内容、凭据值、媒体 URL。
+- 实现说明（M20）：
+  - **tokens**：attempt 的 `tokens: {in, out, cached_in, cache_write}` 采用 OpenAI 口径，`in` 包含缓存部分。Anthropic 的 `input_tokens` 与 `cache_read_input_tokens`、`cache_creation_input_tokens` 相加后作为 `in`。流式请求从 usage 帧（或协议族自己记录的计数）读取。
+  - **完整性规则**：场景与方言的 `integrity` 规则（CEL，变量 `usage` / `features` / `target` / `response`）在缓冲回答通过合法性检查之后、schema 校验之前执行，命中后按规则的 outcome 兜底；流式在结束时执行，只记录（`integrity` 字段与 `zevroute_integrity_total{delivered=true}`）。
+  - **用量事件**：每次发出的尝试结束后产生一条用量事件（`internal/usage`），按 sink 独立排队、批量投递，失败只计指标。
+  - **上游错误摘要**：从错误体前 4 KiB 提取 `error: {code, type, message}`，message 脱敏并截断到 200 字符。错误规则仍读前 64 KiB。
 
 ### 9.2 Prometheus 指标
 
@@ -1027,7 +1032,9 @@ targets:
 | `zevroute_breaker_state` (gauge) | `target, state` |
 | `zevroute_admission_rejected_total` | `scene, reason` |
 | `zevroute_inflight` (gauge) | `scene` |
-| `zevroute_tokens_total` | `scene, target, direction` |
+| `zevroute_tokens_total` | `scene, target, direction(input\|output\|cached_input\|cache_write)`：input 含缓存部分（M20） |
+| `zevroute_integrity_total` | `scene, target, rule, delivered`：完整性规则命中（M20） |
+| `zevroute_usage_events_total` | `sink, result(ok\|failed\|dropped)`：用量事件投递（M20） |
 | `zevroute_cost_estimated_total` | `scene, target` |
 | `zevroute_shadow_total` | `scene, target, outcome` |
 | `zevroute_output_schema_total` | `scene, target, result(ok\|mismatch\|not_json\|unsupported\|skipped)`：输出 schema 校验（M16） |
@@ -1083,7 +1090,7 @@ OpenTelemetry（M5 已实现）：`--otel-endpoint` 开启 OTLP/HTTP 导出。�
 - 上游：不跟随重定向、不使用环境代理（显式配置除外）、禁止 base_url 携带 userinfo。
 - 凭据只以引用出现在配置中；Console 不展示、不回传凭据值。
 - etcd 建议 mTLS + RBAC：`zevroute` 只读 `/zevroute/v1/config`、`/zevroute/v1/ops`，只写自己的 `/zevroute/v1/runtime/*`；Console/`zrctl` 写 `config`、`ops`、`audit`。
-- 日志与 trace 不包含 prompt、输出、凭据、媒体 URL。
+- 日志与 trace 不包含 prompt、输出、凭据、媒体 URL；上游错误只保留脱敏后的摘要（M20，见 §9.1）。
 - admin 端口与业务端口分离，默认只监听内网地址。
 
 ---

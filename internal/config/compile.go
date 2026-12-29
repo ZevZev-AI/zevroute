@@ -154,6 +154,8 @@ type CScene struct {
 	// SchemaMaxErrors its error cap.
 	SchemaMode      string
 	SchemaMaxErrors int
+	// Integrity are the scene's integrity rules (after the dialect's).
+	Integrity []CIntegrity
 }
 
 // CModelRules are the compiled model_rules and unknown_model.
@@ -572,11 +574,14 @@ func Compile(doc *Document) (*Snapshot, error) {
 			}
 		}
 		if pr := t.Pricing; pr != nil {
-			if pr.InputPerMTok < 0 || pr.OutputPerMTok < 0 || pr.InputPerMTok > 1e6 || pr.OutputPerMTok > 1e6 {
+			bad := func(v float64) bool { return v < 0 || v > 1e6 }
+			if bad(pr.InputPerMTok) || bad(pr.OutputPerMTok) || pr.CachedInputPerMTok != nil && bad(*pr.CachedInputPerMTok) || pr.CacheWritePerMTok != nil && bad(*pr.CacheWritePerMTok) {
 				e.add("target %q: pricing must be within [0, 1000000] per million tokens", name)
 			}
 			if pr.Currency == "" {
-				t.Pricing = &Pricing{InputPerMTok: pr.InputPerMTok, OutputPerMTok: pr.OutputPerMTok, Currency: "USD"}
+				cp := *pr
+				cp.Currency = "USD"
+				t.Pricing = &cp
 			} else if len(pr.Currency) != 3 || strings.ToUpper(pr.Currency) != pr.Currency {
 				e.add("target %q: pricing currency must be a 3-letter code such as USD", name)
 			}
@@ -1277,6 +1282,7 @@ func checkOperation(e *errs, where string, cs *CScene) {
 			cs.SchemaMaxErrors = o.MaxErrors
 		}
 	}
+	cs.Integrity = compileIntegrity(e, where, cs.Spec.Integrity)
 	cs.Operation = cs.Spec.Contract.Operation
 	if cs.Operation == "" {
 		cs.Operation = OpChat

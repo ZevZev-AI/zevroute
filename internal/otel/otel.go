@@ -160,6 +160,25 @@ func (e *Exporter) Export(parent context.Context, t telemetry.Trace) {
 		if a.UpstreamID != "" {
 			aattrs = append(aattrs, attribute.String("zevroute.upstream_id", a.UpstreamID))
 		}
+		if tk := a.Tokens; tk != nil {
+			aattrs = append(aattrs, attribute.Int("gen_ai.usage.input_tokens", tk.In), attribute.Int("gen_ai.usage.output_tokens", tk.Out))
+			if tk.CachedIn > 0 {
+				aattrs = append(aattrs, attribute.Int("zevroute.usage.cached_input_tokens", tk.CachedIn))
+			}
+			if tk.CacheWrite > 0 {
+				aattrs = append(aattrs, attribute.Int("zevroute.usage.cache_write_tokens", tk.CacheWrite))
+			}
+		}
+		if a.Integrity != "" {
+			aattrs = append(aattrs, attribute.String("zevroute.integrity", a.Integrity))
+		}
+		if er := a.Error; er != nil {
+			for k, v := range map[string]string{"error.type": er.Type, "zevroute.error.code": er.Code, "zevroute.error.message": er.Message} {
+				if v != "" {
+					aattrs = append(aattrs, attribute.String(k, v))
+				}
+			}
+		}
 		for k, v := range map[string]bool{"zevroute.hedge": a.Hedge, "zevroute.probe": a.Probe, "zevroute.abandoned_after_submit": a.AbandonedAfterSubmit} {
 			if v {
 				aattrs = append(aattrs, attribute.Bool(k, true))

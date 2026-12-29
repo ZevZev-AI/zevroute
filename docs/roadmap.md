@@ -1,6 +1,6 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：M16–M19 已完成，M20 起规划中。M1–M19 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16–M20 已完成，M21 起规划中。M1–M20 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
@@ -14,7 +14,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 | 熔断作用域 | M17 已补：`scope` 与 `count_on` | — |
 | 份额溢出 | M18 已补：`spillover_max_depth` | — |
 | 媒体前置检查 | M19 已补：`probe_size`、`public_https`、`rehost_hosts`、`original_refs_hosts` | — |
-| 计量 | usage 只有输入/输出 token | 没有缓存 token；没有用 usage 判定结果是否完整；上游错误摘要未统一脱敏 |
+| 计量与错误脱敏 | M20 已补：缓存 token、`integrity`、用量事件、错误摘要 | — |
 
 原则不变：
 
@@ -85,40 +85,35 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ---
 
-## M20：用量、完整性与错误脱敏
+## M20：用量、完整性与错误脱敏（已完成）
 
 **目标**：计量完整，能用 usage 发现"上游返回成功但实际没读输入"这类静默失败。
 
-### 缓存 token
+落地内容（细节见 README「用量、完整性与错误摘要」、design.md §9）：
 
-- 统一用量结构增加 `cached_input_tokens`，来源：OpenAI `prompt_tokens_details.cached_tokens`、Anthropic `cache_read_input_tokens`（加 `cache_creation_input_tokens`）、Gemini `cachedContentTokenCount`；
-- 进指标 `zevroute_tokens_total{kind=cached_input}`、trace 和成本估算（Target 定价增加缓存价格）。
-
-### 完整性规则（方言或场景）
-
-```yaml
-integrity:
-  - name: media_ingestion
-    when: "features.images > 0 && usage.input_tokens < features.images * 200"
-    outcome: invalid_output
-    detail: media_ingestion
-```
-
-- CEL，可用变量为 `usage`、`features`（图片数、音视频时长等计数）、`target`、`response.headers`；
-- 渠道指纹这类厂商相关规则写在方言里，不进核心。
-
-### 用量事件
-
-- 每次 attempt 拿到 usage 后、做输出校验之前，发出一条不含内容的用量事件（scene、target、key 别名、上游请求 id、token 数、outcome）；
-- 投递目标可插拔：日志、OTel span event、HTTP webhook，失败只记指标；
-- 上游请求 id 在读取响应体之前就写入事件，读体失败也能对账。
-
-### 上游错误摘要脱敏
-
-- trace 和日志只保留上游错误的 `status`、`code`、`type`，message 截断到 200 字符；读取上限 4 KiB；
-- 内置规则过滤 Key、URL 查询参数、邮箱等疑似敏感串。
-
-验收：三种协议族的缓存 token 解析都有用例；完整性规则命中后按 `invalid_output` 兜底；错误摘要的快照测试中不出现输入内容。
+- **缓存 token**：用量结构增加 `cached_input`，另加 Anthropic 专有的 `cache_write`。
+  - 口径统一为 OpenAI 的"输入含缓存"：Anthropic 的三个输入计数相加作为输入总数。
+  - 指标标签沿用已有的 `direction`（规划里写成 `kind`），新增取值 `cached_input`、`cache_write`。
+  - 定价增加 `cached_input_per_mtok`、`cache_write_per_mtok`，看板成本按差价折算。
+  - 顺带补上了流式请求的 token 计数，以前流式不计数。
+- **完整性规则**：场景和方言都可以配 `integrity`，变量与规划一致。差异：
+  - `features` 给的是媒体个数，没有音视频时长：入口不解析媒体内容，拿不到时长。
+  - `outcome` 限定为 `invalid_output`、`unavailable`、`content_filtered`。
+  - 流式只记录不兜底，因为内容已经发给调用方。
+- **用量事件**：
+  - 投递目标是日志（`--usage-log`）和 HTTP webhook（`--usage-webhook`）。
+  - OTel 没有单独做 sink，改为在尝试 span 上加 `gen_ai.usage.*` 属性，因为 span 本来就是按尝试生成的。
+  - 事件在尝试结束时产生，规划里写的是"输出校验之前"。所有发出的尝试都产生事件，所以校验失败的尝试同样有事件，规划的目的已经达到。
+  - 上游请求 id 在读响应头时取得，读体失败、超限的尝试也带着它。
+- **错误摘要**：
+  - 摘要只读错误体的前 4 KiB；错误规则（CEL）仍读前 64 KiB，避免已有规则失效。
+  - 状态码沿用 attempt 已有的 `status`。
+  - 脱敏规则比规划多一条：引号里 24 个字符以上的片段视为回显的请求内容，一并去掉。
+- **验收**：
+  - 三种协议族的缓存 token（缓冲与流式）都有端到端用例。
+  - 完整性规则命中后按 outcome 兜底；流式命中只记录。
+  - 用量事件带上游请求 id 和 token；被剔除的候选不产生事件。
+  - 错误摘要用例中，trace 里不出现请求内容、Key、查询参数和邮箱。
 
 ---
 

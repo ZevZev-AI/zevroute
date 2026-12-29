@@ -36,6 +36,29 @@ type Attempt struct {
 	// Schema is the output schema check (scene output.schema), free of
 	// output values.
 	Schema *schema.Report `json:"schema,omitempty"`
+	// Tokens are the upstream's token counts, when it reported them.
+	Tokens *Tokens `json:"tokens,omitempty"`
+	// Integrity names the integrity rule that matched this attempt.
+	Integrity string `json:"integrity,omitempty"`
+	// Error summarizes an upstream error response, redacted (status,
+	// code, type and a short message; never the request).
+	Error *ErrorSummary `json:"error,omitempty"`
+}
+
+// Tokens are one attempt's token counts; In includes CachedIn and
+// CacheWrite.
+type Tokens struct {
+	In         int `json:"in,omitempty"`
+	Out        int `json:"out,omitempty"`
+	CachedIn   int `json:"cached_in,omitempty"`
+	CacheWrite int `json:"cache_write,omitempty"`
+}
+
+// ErrorSummary is the redacted gist of an upstream error body.
+type ErrorSummary struct {
+	Code    string `json:"code,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // Trace is the full record of one request.
@@ -123,6 +146,10 @@ type Metrics struct {
 	ShadowSimilar   *prometheus.HistogramVec
 	// OutputSchema counts output schema checks by result.
 	OutputSchema *prometheus.CounterVec
+	// Integrity counts integrity rule matches; UsageEvents usage event
+	// deliveries by sink and result (ok, failed, dropped).
+	Integrity   *prometheus.CounterVec
+	UsageEvents *prometheus.CounterVec
 	// ContextCache counts context cache decisions per target.
 	ContextCache *prometheus.CounterVec
 	// Preprocess counts preprocessing runs by backend and result.
@@ -198,11 +225,15 @@ func NewMetrics() *Metrics {
 			Help: "keys disabled (disable_key switch) after repeated upstream_auth results"}, []string{"provider", "key"}),
 		KeysSpared: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_key_auto_disable_spared_total",
 			Help: "times a failing key was kept because it was the provider's last usable key"}, []string{"provider", "key"}),
+		Integrity: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_integrity_total",
+			Help: "integrity rule matches; delivered is true for streams, which are recorded but not retried"}, []string{"scene", "target", "rule", "delivered"}),
+		UsageEvents: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_usage_events_total",
+			Help: "usage events by sink and result (ok, failed, dropped)"}, []string{"sink", "result"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
 		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ShadowFields, m.ShadowSimilar, m.OutputSchema, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
-		m.KeysDisabled, m.KeysSpared)
+		m.KeysDisabled, m.KeysSpared, m.Integrity, m.UsageEvents)
 	return m
 }
 

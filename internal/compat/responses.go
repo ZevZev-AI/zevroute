@@ -382,7 +382,7 @@ func rsResponse(c Completion, id string, created int64) map[string]any {
 	return map[string]any{
 		"id": "resp_" + id, "object": "response", "created_at": created, "status": status,
 		"model": c.Model, "output": output, "incomplete_details": incomplete, "error": nil,
-		"usage": map[string]int{"input_tokens": c.InputTokens, "output_tokens": c.OutputTokens, "total_tokens": c.InputTokens + c.OutputTokens},
+		"usage": responsesUsage(c),
 	}
 }
 
@@ -552,3 +552,12 @@ func (s *rsStream) Fail(e GatewayError) []byte {
 }
 
 func (s *rsStream) Finished() bool { return s.c.Finish != "" }
+
+// responsesUsage reports usage in the Responses shape.
+func responsesUsage(c Completion) map[string]any {
+	u := map[string]any{"input_tokens": c.InputTokens, "output_tokens": c.OutputTokens, "total_tokens": c.InputTokens + c.OutputTokens}
+	if c.CachedTokens > 0 {
+		u["input_tokens_details"] = map[string]int{"cached_tokens": c.CachedTokens}
+	}
+	return u
+}

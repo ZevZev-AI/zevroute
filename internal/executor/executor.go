@@ -25,6 +25,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/schema"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
+	"github.com/ZevZev-AI/zevroute/internal/usage"
 )
 
 // Executor holds the long-lived collaborators.
@@ -46,10 +47,15 @@ type Executor struct {
 	Preprocess *preprocess.Registry
 	// Schemas caches compiled output schemas (nil: a shared default).
 	Schemas *schema.Cache
+	// Usage receives one event per upstream attempt (nil: none).
+	Usage UsageSink
 
 	hedgeMu sync.Mutex
 	hedges  map[string]*hedgeShare
 }
+
+// UsageSink receives usage events; it must not block.
+type UsageSink interface{ Emit(usage.Event) }
 
 // Input is one request to execute.
 type Input struct {
@@ -605,6 +611,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		Prompt:       r.in.Plan.Scene.Prompts[t.Name],
 		TTFT:         st.TTFTTimeout,
 		Output:       r.output,
+		Integrity:    r.in.Plan.Scene.Integrity,
 		Commit: func(h http.Header) {
 			r.mu.Lock()
 			n, resends := len(r.out.Attempts), r.cacheResends
@@ -656,7 +663,10 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, StartMS: now.Sub(r.start).Milliseconds(),
 		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
-		Hedge: hedge, Schema: res.Schema,
+		Hedge: hedge, Schema: res.Schema, Integrity: res.Integrity, Error: res.Error,
+	}
+	if u := res.Usage; !u.IsZero() {
+		att.Tokens = &telemetry.Tokens{In: u.Input, Out: u.Output, CachedIn: u.CachedInput, CacheWrite: u.CacheWrite}
 	}
 	if att.Schema == nil && res.Class == outcome.OK && r.outputSkip != nil {
 		att.Schema = r.outputSkip
@@ -680,6 +690,28 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		if res.Usage.Output > 0 {
 			m.Tokens.WithLabelValues(r.scene, t.Name, "output").Add(float64(res.Usage.Output))
 		}
+		if res.Usage.CachedInput > 0 {
+			m.Tokens.WithLabelValues(r.scene, t.Name, "cached_input").Add(float64(res.Usage.CachedInput))
+		}
+		if res.Usage.CacheWrite > 0 {
+			m.Tokens.WithLabelValues(r.scene, t.Name, "cache_write").Add(float64(res.Usage.CacheWrite))
+		}
+		if res.Integrity != "" {
+			m.Integrity.WithLabelValues(r.scene, t.Name, res.Integrity, strconv.FormatBool(res.Committed)).Inc()
+		}
+	}
+	if r.e.Usage != nil {
+		f := r.in.Req.Features
+		ev := usage.Event{
+			Time: now, RequestID: f.RequestID, Scene: r.scene, Caller: f.Caller, Stage: stage, Target: t.Name,
+			Provider: t.Provider.Name, Model: t.Model, Key: key.Alias, UpstreamID: res.UpstreamID, Outcome: string(res.Class),
+			Reason: res.Detail, Status: res.Status, Stream: f.Stream, Hedge: hedge, Delivered: res.Committed,
+			MS: end.Sub(now).Milliseconds(), Integrity: res.Integrity,
+		}
+		if att.Tokens != nil {
+			ev.Tokens = *att.Tokens
+		}
+		r.e.Usage.Emit(ev)
 	}
 	return res, key, true
 }

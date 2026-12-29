@@ -66,11 +66,11 @@ func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, key str
 		return nil, fmt.Errorf("models endpoint: %w", redactKey(err, key))
 	}
 	if resp.StatusCode != http.StatusOK {
-		snippet := strings.TrimSpace(string(data))
-		if len(snippet) > 200 {
-			snippet = snippet[:200] + "…"
+		snippet := ""
+		if s := summarizeError(data, key); s != nil {
+			snippet = strings.TrimSpace(strings.Join([]string{s.Code, s.Type, s.Message}, " "))
 		}
-		return nil, fmt.Errorf("models endpoint: HTTP %d: %s", resp.StatusCode, strings.ReplaceAll(snippet, key, "<key>"))
+		return nil, fmt.Errorf("models endpoint: HTTP %d: %s", resp.StatusCode, snippet)
 	}
 	var doc any
 	if err := json.Unmarshal(data, &doc); err != nil {

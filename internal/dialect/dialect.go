@@ -24,10 +24,12 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/request"
 	"github.com/ZevZev-AI/zevroute/internal/schema"
 	"github.com/ZevZev-AI/zevroute/internal/spool"
+	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 )
 
 // MaxResponseBytes bounds a buffered (non-streaming) upstream response.
@@ -57,6 +59,9 @@ type Call struct {
 	// Output, when set, checks a buffered answer against the caller's
 	// schema (scene output.schema).
 	Output *OutputCheck
+	// Integrity are the scene's integrity rules, checked after the
+	// dialect's on successful chat responses.
+	Integrity []config.CIntegrity
 }
 
 // OutputCheck is the scene's output schema check for one request.
@@ -93,10 +98,26 @@ func NewOutputCheck(mode string, maxErrors int, req *request.Request, cache *sch
 	return &OutputCheck{Schema: s, Enforce: mode == schema.ModeEnforce, MaxErrors: maxErrors}, nil
 }
 
-// Usage reports tokens when the upstream returns them.
+// Usage reports tokens when the upstream returns them. Input counts every
+// prompt token, the cached ones included (OpenAI prompt_tokens semantics).
 type Usage struct {
 	Input  int `json:"input,omitempty"`
 	Output int `json:"output,omitempty"`
+	// CachedInput is the part of Input read from the upstream's prompt
+	// cache; CacheWrite the part written to it (Anthropic).
+	CachedInput int `json:"cached_input,omitempty"`
+	CacheWrite  int `json:"cache_write,omitempty"`
+}
+
+// IsZero reports whether no token count is known.
+func (u Usage) IsZero() bool { return u == Usage{} }
+
+func (u Usage) oa() *oaUsage {
+	o := &oaUsage{PromptTokens: u.Input, CompletionTokens: u.Output, TotalTokens: u.Input + u.Output}
+	if u.CachedInput > 0 {
+		o.PromptTokensDetails = &oaPromptDetails{CachedTokens: u.CachedInput}
+	}
+	return o
 }
 
 // Result of one attempt.
@@ -116,6 +137,11 @@ type Result struct {
 	Schema *schema.Report
 	// Elapsed is how long the attempt took (set by the executor).
 	Elapsed time.Duration
+	// Error is the redacted summary of an upstream error response.
+	Error *telemetry.ErrorSummary
+	// Integrity names the integrity rule that matched; on a stream (already
+	// delivered) it is recorded without changing the class.
+	Integrity string
 }
 
 // family adapts one upstream protocol.
@@ -283,6 +309,7 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 			r = Result{Class: outcome.RequestInvalid, Status: resp.StatusCode, Detail: DetailCacheMiss}
 		}
 		r.TTFT, r.UpstreamID = ttft, upstreamID
+		r.Error = summarizeError(snippet, call.Key.Value)
 		return r
 	}
 	if stream {
@@ -292,16 +319,29 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 			tr = &pluginStream{translator: tr, c: c, ctx: ctx, p: p, headers: flat(resp.Header)}
 		}
 		r := c.stream(parent, resp, tr, call, w, firstByte)
+		if ur, ok := tr.(usageReporter); ok && r.Committed {
+			// Families that track the upstream's counts themselves (cache
+			// writes included) win over what the frames carried.
+			if u := ur.usage(); !u.IsZero() {
+				r.Usage = u
+			}
+		}
+		if r.Class == outcome.OK && r.Committed {
+			// Already delivered: a match is recorded, not retried.
+			if rule := checkIntegrity(call, resp.StatusCode, resp.Header, r.Usage); rule != nil {
+				r.Integrity = rule.Name
+			}
+		}
 		r.UpstreamID = upstreamID
 		return r
 	}
 	ttft := firstByte()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		return Result{Class: classifyTransport(parent, err), Detail: "read_body", TTFT: ttft}
+		return Result{Class: classifyTransport(parent, err), Detail: "read_body", TTFT: ttft, UpstreamID: upstreamID}
 	}
 	if len(data) > MaxResponseBytes {
-		return Result{Class: outcome.InvalidOutput, Detail: "too_large", TTFT: ttft}
+		return Result{Class: outcome.InvalidOutput, Detail: "too_large", TTFT: ttft, UpstreamID: upstreamID}
 	}
 	if data, err = c.pluginTransform(ctx, d, resp.StatusCode, resp.Header, data); err != nil {
 		return Result{Class: outcome.InvalidOutput, Status: resp.StatusCode, Detail: "plugin: " + err.Error(), TTFT: ttft, UpstreamID: upstreamID}
@@ -326,6 +366,19 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 			return nr
 		}
 		r = validate(normalized, call.JSONRequired)
+		if !nr.Usage.IsZero() {
+			// The family read the upstream's own counts (cache writes
+			// included), which the normalized body cannot carry.
+			r.Usage = nr.Usage
+		}
+		if d != nil && (d.UsageIn != nil || d.UsageOut != nil || d.UsageCached != nil) {
+			r.Usage = usageFrom(d, data, r.Usage)
+		}
+		if r.Class == outcome.OK {
+			if rule := checkIntegrity(call, resp.StatusCode, resp.Header, r.Usage); rule != nil {
+				r = Result{Class: rule.Class, Status: resp.StatusCode, Detail: rule.Detail, Integrity: rule.Name, Usage: r.Usage}
+			}
+		}
 		if r.Class == outcome.OK && call.Output != nil {
 			r.Schema = checkOutput(normalized, call.Output)
 			if call.Output.Enforce && (r.Schema.Result == schema.Mismatch || r.Schema.Result == schema.NotJSON) {
@@ -337,7 +390,7 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	if r.Class != outcome.OK {
 		return r
 	}
-	if d != nil && (d.UsageIn != nil || d.UsageOut != nil) {
+	if isEmbed(call) && d != nil && (d.UsageIn != nil || d.UsageOut != nil || d.UsageCached != nil) {
 		r.Usage = usageFrom(d, data, r.Usage)
 	}
 	call.Commit(w.Header())
@@ -421,10 +474,7 @@ type completion struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error json.RawMessage `json:"error"`
-	Usage *struct {
-		Prompt     int `json:"prompt_tokens"`
-		Completion int `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage *oaUsage        `json:"usage"`
 }
 
 // validate checks a normalized OpenAI chat.completion.
@@ -443,10 +493,7 @@ func validate(data []byte, jsonRequired bool) Result {
 		}
 		return Result{Class: outcome.InvalidOutput, Detail: "no_choices"}
 	}
-	var usage Usage
-	if c.Usage != nil {
-		usage = Usage{Input: c.Usage.Prompt, Output: c.Usage.Completion}
-	}
+	usage := c.Usage.usage()
 	first := c.Choices[0]
 	var text string
 	_ = json.Unmarshal(first.Message.Content, &text)
@@ -553,6 +600,9 @@ func (c *Client) stream(parent context.Context, resp *http.Response, tr translat
 	res := Result{Class: outcome.OK, Committed: true, TTFT: ttft}
 	write := func(frames [][]byte) bool {
 		for _, f := range frames {
+			if u, ok := frameUsage(f); ok {
+				res.Usage = u
+			}
 			if _, err := w.Write(f); err != nil {
 				res.Class, res.Detail = outcome.StreamBroken, "client_write"
 				return false
@@ -600,6 +650,62 @@ func (c *Client) stream(parent context.Context, resp *http.Response, tr translat
 			return res
 		}
 	}
+}
+
+// checkIntegrity returns the first integrity rule (the dialect's, then the
+// scene's) that matches a successful chat response. Rules that fail to
+// evaluate do not match.
+func checkIntegrity(call Call, status int, h http.Header, u Usage) *config.CIntegrity {
+	var d *config.CDialect
+	if call.Target != nil && call.Target.Provider != nil {
+		d = call.Target.Provider.Dialect
+	}
+	if (d == nil || len(d.Integrity) == 0) && len(call.Integrity) == 0 || call.Req == nil || isEmbed(call) {
+		return nil
+	}
+	f := call.Req.Features
+	vars := mapping.IntegrityVars{
+		Usage: map[string]int64{"input": int64(u.Input), "output": int64(u.Output), "cached_input": int64(u.CachedInput), "cache_write": int64(u.CacheWrite)},
+		Features: map[string]any{
+			"images": int64(f.Media["image"]), "audios": int64(f.Media["audio"]), "videos": int64(f.Media["video"]), "files": int64(f.Media["file"]),
+			"messages": int64(f.Messages), "stream": f.Stream, "json": f.JSON, "tools": f.Tools,
+		},
+		Target:   map[string]string{"name": call.Target.Name, "provider": call.Target.Provider.Name, "model": call.Target.Model},
+		Response: map[string]any{"status": int64(status), "headers": mapping.LowerHeader(h)},
+	}
+	var rules []config.CIntegrity
+	if d != nil {
+		rules = d.Integrity
+	}
+	for _, list := range [][]config.CIntegrity{rules, call.Integrity} {
+		for i := range list {
+			if ok, err := list[i].When.EvalIntegrity(vars); err == nil && ok {
+				return &list[i]
+			}
+		}
+	}
+	return nil
+}
+
+// usageReporter is a translator that reads the upstream's token counts.
+type usageReporter interface{ usage() Usage }
+
+// frameUsage reads the usage object of an OpenAI chunk frame, if any.
+func frameUsage(f []byte) (Usage, bool) {
+	if !bytes.Contains(f, []byte(`"usage"`)) {
+		return Usage{}, false
+	}
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(f), []byte("data: "))
+	if !ok {
+		return Usage{}, false
+	}
+	var c struct {
+		Usage *oaUsage `json:"usage"`
+	}
+	if json.Unmarshal(payload, &c) != nil || c.Usage == nil {
+		return Usage{}, false
+	}
+	return c.Usage.usage(), true
 }
 
 func emptyStream(tr translator) Result {

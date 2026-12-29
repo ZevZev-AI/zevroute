@@ -166,10 +166,7 @@ func costs(tokens []Sample, snap *config.Snapshot, key string) map[string][]cost
 		if t == nil || t.Spec.Pricing == nil {
 			continue
 		}
-		price := t.Spec.Pricing.InputPerMTok
-		if s.Labels["direction"] == "output" {
-			price = t.Spec.Pricing.OutputPerMTok
-		}
+		price := t.Spec.Pricing.PriceOf(s.Labels["direction"])
 		k := ""
 		if key != "" {
 			k = s.Labels[key]
