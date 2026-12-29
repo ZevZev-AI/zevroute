@@ -10,6 +10,7 @@ import { FleetError, StageView } from '../types';
 interface PlannedStage extends StageView {
   order: { target: string; provider: string; model: string; reserve_ms?: number }[];
   skipped: { target: string; reason: string }[];
+  spills?: { from: string; to: string; weight: number; hop: number }[];
   skip_all?: boolean;
   skip_note?: string;
 }
@@ -125,6 +126,18 @@ function PlanView({ r }: { r: PlanResult }) {
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {s.spills && s.spills.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div className="hint">份额溢出</div>
+                {s.spills.map((sp, j) => (
+                  <div key={j} className="cand row">
+                    <Badge status="neutral">第 {sp.hop} 跳</Badge>
+                    <span className="mono">{sp.from} → {sp.to}</span>
+                    {sp.weight > 0 && <span className="hint">份额 {sp.weight}</span>}
+                  </div>
+                ))}
               </div>
             )}
             {i > 0 && <p className="hint">进入条件：{s.enter_on.join(', ') || '–'}</p>}

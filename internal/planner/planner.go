@@ -57,11 +57,21 @@ type Attempt struct {
 	Fallback *config.CandidateFallback
 }
 
+// Spill is one spillover hop of a shed share.
+type Spill struct {
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Weight int    `json:"weight"`
+	Hop    int    `json:"hop"`
+}
+
 // Stage is a planned stage.
 type Stage struct {
-	Stage    *config.CStage
-	Order    []Attempt
-	Skipped  []Skip
+	Stage   *config.CStage
+	Order   []Attempt
+	Skipped []Skip
+	// Spills are the spillover hops of shares candidates gave up.
+	Spills   []Spill
 	SkipAll  bool   // lane default "skip": no attempt in this stage
 	SkipNote string // why the stage has no attempts
 }
@@ -366,13 +376,22 @@ func (e *env) planStage(st *config.CStage, override map[string]int) Stage {
 				reason = "adaptive_share"
 			}
 			out.Skipped = append(out.Skipped, Skip{chosen.Target.Name, reason})
-			if sp := chosen.Spillover; sp != nil {
-				if r := e.filter(sp); r == "" {
+			// Lanes are positional: past the first hop the request follows
+			// the chain only through spillover targets whose breaker is open.
+			from := chosen.Target
+			for hop, sp := 1, chosen.Spillover; sp != nil; hop++ {
+				out.Spills = append(out.Spills, Spill{From: from.Name, To: sp.Name, Hop: hop})
+				r := e.filter(sp)
+				if r == "" {
 					out.Order = append(out.Order, Attempt{Target: sp})
 					return out
-				} else {
-					out.Skipped = append(out.Skipped, Skip{sp.Name, r})
 				}
+				out.Skipped = append(out.Skipped, Skip{sp.Name, r})
+				next := st.SpillNext(sp)
+				if r != "breaker_open" || hop >= st.SpillDepth || next == nil {
+					break
+				}
+				from, sp = sp, next.Spillover
 			}
 			return toDefault()
 		}
@@ -401,18 +420,45 @@ func (e *env) planStage(st *config.CStage, override map[string]int) Stage {
 		}
 		spill[t] += w
 	}
+	// spillTo sends w shed by from along its spillover chain: past the
+	// first hop, an adaptive spillover target with a spillover of its own
+	// keeps its health factor of the share and passes the rest on (all of
+	// it while its breaker is open), up to the stage's depth.
+	spillTo := func(from *config.CTarget, to *config.CTarget, w int) {
+		for hop := 1; w > 0; hop++ {
+			out.Spills = append(out.Spills, Spill{From: from.Name, To: to.Name, Weight: w, Hop: hop})
+			next := st.SpillNext(to)
+			if hop >= st.SpillDepth || next == nil {
+				give(to, w)
+				return
+			}
+			pass := 0
+			switch e.filter(to) {
+			case "breaker_open":
+				pass = w
+			case "":
+				k := kept(w, factor(to))
+				give(to, k)
+				pass = w - k
+			default:
+				give(to, w) // unusable for another reason: dropped later
+				return
+			}
+			from, to, w = to, next.Spillover, pass
+		}
+	}
 	for _, c := range cands {
 		if reason := e.filter(c.Target); reason != "" {
 			out.Skipped = append(out.Skipped, Skip{c.Target.Name, reason})
 			if c.Adaptive && c.Spillover != nil && reason == "breaker_open" {
-				give(c.Spillover, c.Weight)
+				spillTo(c.Target, c.Spillover, c.Weight)
 			}
 			continue
 		}
 		if c.Adaptive {
 			if k := kept(c.Weight, factor(c.Target)); k < c.Weight {
 				if c.Spillover != nil {
-					give(c.Spillover, c.Weight-k)
+					spillTo(c.Target, c.Spillover, c.Weight-k)
 				}
 				c.Weight = k
 			}

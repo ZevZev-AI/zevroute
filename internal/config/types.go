@@ -616,6 +616,11 @@ type Stage struct {
 	// HedgeMaxRatio caps hedged requests as a share of the stage's
 	// requests on each instance (default 0.1).
 	HedgeMaxRatio float64 `json:"hedge_max_ratio,omitempty"`
+	// SpilloverMaxDepth is how many spillover hops a share may take
+	// (default 1, max 4). Beyond the first hop, a spillover target that is
+	// itself an adaptive candidate with a spillover keeps only its health
+	// factor of what it receives and passes the rest on.
+	SpilloverMaxDepth int `json:"spillover_max_depth,omitempty"`
 }
 
 // StringList accepts a single string or a list of strings.
