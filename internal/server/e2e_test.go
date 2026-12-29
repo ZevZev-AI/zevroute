@@ -25,6 +25,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/preprocess"
 	"github.com/ZevZev-AI/zevroute/internal/server"
 	"github.com/ZevZev-AI/zevroute/internal/shadow"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 	"github.com/ZevZev-AI/zevroute/internal/state"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 	"github.com/ZevZev-AI/zevroute/test/mockupstream"
@@ -234,6 +235,7 @@ type harness struct {
 	srv  *server.Server
 	// shadowRing holds shadow call traces.
 	shadowRing *telemetry.Ring
+	spool      *spool.Spool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -273,6 +275,11 @@ func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, 
 	keys := credential.NewPools()
 	keys.SetRand(func(int) int { return 0 }) // always the first available key
 	client := dialect.NewClient()
+	sp, err := spool.New(t.TempDir(), 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Spool = sp
 	if len(snap.Plugins) > 0 {
 		// One host for all tests: compiling a module is the slow part.
 		host := sharedPlugins
@@ -286,7 +293,7 @@ func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, 
 		State: st, Metrics: telemetry.NewMetrics(), Now: time.Now,
 	}
 	exec.Cache = &ctxcache.Manager{KV: st.(state.KV), Client: exec.Client, Metrics: exec.Metrics}
-	exec.Preprocess = &preprocess.Registry{Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) }, Metrics: exec.Metrics}
+	exec.Preprocess = &preprocess.Registry{Resolve: func(ref string) (string, error) { return keys.Resolve(ref, time.Now()) }, Metrics: exec.Metrics, Spool: sp}
 	ring := telemetry.NewRing(100)
 	shadowRing := telemetry.NewRing(100)
 	runner := &shadow.Runner{Client: exec.Client, Keys: keys, State: st, Snapshot: func() *config.Snapshot { return snap },
@@ -304,7 +311,7 @@ func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, 
 	}
 	gw := httptest.NewServer(srv.Handler())
 	t.Cleanup(gw.Close)
-	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv, shadowRing: shadowRing}
+	return &harness{t: t, mock: mock, ms: ms, url: gw.URL, exec: exec, ring: ring, srv: srv, shadowRing: shadowRing, spool: sp}
 }
 
 type reply struct {

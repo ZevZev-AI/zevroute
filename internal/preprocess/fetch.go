@@ -88,6 +88,21 @@ func (f *fetcher) load(ctx context.Context, ref string, max int64) ([]byte, stri
 	if strings.HasPrefix(ref, "data:") {
 		return decodeDataURL(ref, max)
 	}
+	body, ctype, err := f.open(ctx, ref, max)
+	if err != nil {
+		return nil, "", err
+	}
+	defer body.Close()
+	data, err := readLimited(body, max)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetch %s: %w", redacted(ref), err)
+	}
+	return data, sniffMIME(ctype, data), nil
+}
+
+// open starts downloading an http(s) asset; the caller reads at most max
+// bytes. ctype is the response's media type.
+func (f *fetcher) open(ctx context.Context, ref string, max int64) (io.ReadCloser, string, error) {
 	u, err := url.Parse(ref)
 	if err != nil {
 		return nil, "", fmt.Errorf("media URL: %w", err)
@@ -103,28 +118,48 @@ func (f *fetcher) load(ctx context.Context, ref string, max int64) ([]byte, stri
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch %s: %w", u.Redacted(), err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		return nil, "", fmt.Errorf("fetch %s: HTTP %d", u.Redacted(), resp.StatusCode)
 	}
 	if resp.ContentLength > max {
-		return nil, "", errTooLarge
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
-	if err != nil {
-		return nil, "", fmt.Errorf("fetch %s: %w", u.Redacted(), err)
-	}
-	if int64(len(data)) > max {
+		resp.Body.Close()
 		return nil, "", errTooLarge
 	}
 	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if mt == "" || mt == "application/octet-stream" || mt == "binary/octet-stream" {
-		mt = http.DetectContentType(data)
-		if i := strings.IndexByte(mt, ';'); i > 0 {
-			mt = mt[:i]
-		}
+	return resp.Body, mt, nil
+}
+
+func redacted(ref string) string {
+	if u, err := url.Parse(ref); err == nil {
+		return u.Redacted()
 	}
-	return data, mt, nil
+	return "media"
+}
+
+// readLimited reads r to the end, failing past max bytes.
+func readLimited(r io.Reader, max int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, errTooLarge
+	}
+	return data, nil
+}
+
+// sniffMIME keeps a specific declared type and otherwise detects one from
+// the first bytes.
+func sniffMIME(declared string, head []byte) string {
+	if declared != "" && declared != "application/octet-stream" && declared != "binary/octet-stream" {
+		return declared
+	}
+	mt := http.DetectContentType(head)
+	if i := strings.IndexByte(mt, ';'); i > 0 {
+		mt = mt[:i]
+	}
+	return mt
 }
 
 func decodeDataURL(ref string, max int64) ([]byte, string, error) {

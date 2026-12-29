@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M7**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M8**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -564,6 +564,27 @@ targets:
 - 远端后端的协议见 `docs/design.md` §8.3。HTTP 429 和不可用可以触发溢出，溢出只发生一次。
 - 指标：`zevroute_preprocess_total{pipeline, backend, result}` 和 `zevroute_preprocess_duration_seconds`。
 
+### 大媒体流式上传
+
+local 后端下载的媒体超过 `limits.stream_over_bytes`（默认 1MiB）时，会边下载边写入磁盘上的媒体暂存区，不在内存里保留完整内容：
+
+- `inline_base64`：请求体里只放一个固定长度的占位符；发往上游时，网关边读文件边做 base64 编码写进请求体，并预先算好 `Content-Length`，不使用分块传输。OpenAI、Anthropic、Gemini 三种协议族和映射操作都按普通 base64 字符串处理这个占位符。
+- `signed_https` / `object_uri`：从暂存文件直接流式上传到对象存储，SHA-256 在下载时就已算好，签名不需要再读一遍。
+- 上传到一半连接断开时记为 `broken`（请求可能已提交），按重放规则处理，不会当作"未发出"直接兜底。
+- 暂存文件在请求结束后删除（包括对冲和兜底的所有尝试结束之后）；网关重启时清理上次遗留的文件。
+
+```bash
+zevroute serve ... --media-spool-dir /var/cache/zevroute/spool --media-spool-max 4GiB
+# 默认目录：--lkg 所在目录下的 spool/，没有 --lkg 时用系统临时目录；默认目录不可写时自动退回内存模式
+# --media-spool-dir off：不使用暂存区，所有媒体都在内存里处理
+```
+
+- 暂存区总量超过 `--media-spool-max` 时，新请求的预处理失败（`preprocess_failed`），按兜底链继续。
+- 以下情况仍在内存中处理：调用方直接内联的 `data:` URL（本来就在请求体里）、远端后端返回的结果、小于阈值的媒体。
+- 前缀里含暂存媒体的请求不创建显式上下文缓存（Gemini `cachedContents`）：暂存媒体只属于当前请求，无法跨请求复用；`cache_control` 标记式缓存不受影响。
+- 目标的方言如果配置了 `transform_request` 或 `sign` 插件，发送前会在内存里展开完整请求体，因为插件需要看到（并签名）整个请求体。
+- 实测：一张 48MiB 图片以 `inline_base64` 发往上游，网关进程峰值内存约 36MB，关掉暂存区时约 480MB。
+
 ## 文本预处理：脱敏与裁剪
 
 `kind: text` 的预处理器在发给上游之前改写消息文本。一个 Target 可以用 `pipelines` 串起多个预处理器（至多一个 `media`），按顺序执行：
@@ -682,7 +703,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言 | 大媒体流式上传；SigV4 签名鉴权；音频 / 视频探测样本 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传） | SigV4 签名鉴权；音频 / 视频探测样本 |
 
 ## 许可
 

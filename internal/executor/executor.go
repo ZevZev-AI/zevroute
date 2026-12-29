@@ -93,7 +93,7 @@ type run struct {
 	// start is when execution began (attempt offsets are relative to it).
 	start time.Time
 	// prep holds this request's preprocessing results.
-	prep preprocess.Cache
+	prep *preprocess.Cache
 }
 
 // enterStage records that the request left its current stage for name.
@@ -158,6 +158,9 @@ func (h HealthView) Factor(t *config.CTarget, now time.Time) float64 {
 func (e *Executor) Execute(ctx context.Context, in Input, w http.ResponseWriter) Output {
 	r := &run{e: e, in: in, w: w, scene: in.Plan.Scene.Name, start: e.Now()}
 	r.out.Class = outcome.Skipped
+	// Every attempt (hedges included) has returned by now: spooled media
+	// can go.
+	defer func() { r.prep.Close() }()
 	r.execute(ctx)
 	return r.out
 }
@@ -408,7 +411,7 @@ func (r *run) preprocess(ctx context.Context, t *config.CTarget, limit time.Time
 	r.prepMu.Lock()
 	defer r.prepMu.Unlock()
 	if r.prep == nil {
-		r.prep = preprocess.Cache{}
+		r.prep = &preprocess.Cache{}
 	}
 	pctx, cancel := context.WithTimeout(ctx, t.Preprocess.Timeout)
 	defer cancel()

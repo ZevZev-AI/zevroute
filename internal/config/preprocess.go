@@ -22,6 +22,7 @@ type CPreprocessor struct {
 	SignedTTL   time.Duration
 	MaxAsset    int64
 	MaxBatch    int64
+	StreamOver  int64
 	// Weights are the backends' weights, defaults applied.
 	Weights []int
 	// Local is true when some backend runs in process (and so needs the
@@ -94,7 +95,7 @@ func luhn(s string) bool {
 var textRoles = map[string]bool{"system": true, "developer": true, "user": true, "assistant": true, "tool": true}
 
 func compileText(e *errs, w string, p Preprocessor, cp *CPreprocessor) {
-	if len(p.Backends) > 0 || len(p.Overflow) > 0 || p.Store != "" || p.SignedTTLMS != 0 || p.Limits.MaxAssetBytes != 0 || p.Limits.MaxBatchBytes != 0 || len(p.Limits.AllowedHosts) > 0 || p.Limits.AllowPrivate {
+	if len(p.Backends) > 0 || len(p.Overflow) > 0 || p.Store != "" || p.SignedTTLMS != 0 || p.Limits.MaxAssetBytes != 0 || p.Limits.MaxBatchBytes != 0 || p.Limits.StreamOverBytes != 0 || len(p.Limits.AllowedHosts) > 0 || p.Limits.AllowPrivate {
 		e.add("%s: backends, overflow, store, signed_ttl_ms and limits only apply to media preprocessors", w)
 	}
 	if p.Redact == nil && p.Trim == nil {
@@ -213,7 +214,7 @@ func compilePreprocessors(e *errs, doc *Document, stores map[string]*CObjectStor
 		if !namePattern.MatchString(name) {
 			e.add("%s: invalid name", w)
 		}
-		cp := &CPreprocessor{Name: name, Spec: p, SignedTTL: ms(p.SignedTTLMS), MaxAsset: int64(p.Limits.MaxAssetBytes), MaxBatch: int64(p.Limits.MaxBatchBytes)}
+		cp := &CPreprocessor{Name: name, Spec: p, SignedTTL: ms(p.SignedTTLMS), MaxAsset: int64(p.Limits.MaxAssetBytes), MaxBatch: int64(p.Limits.MaxBatchBytes), StreamOver: int64(p.Limits.StreamOverBytes)}
 		switch p.Kind {
 		case KindMedia:
 			if p.Redact != nil || p.Trim != nil {
@@ -238,6 +239,9 @@ func compilePreprocessors(e *errs, doc *Document, stores map[string]*CObjectStor
 		}
 		if cp.MaxBatch == 0 {
 			cp.MaxBatch = 200 << 20
+		}
+		if cp.StreamOver == 0 {
+			cp.StreamOver = 1 << 20
 		}
 		if cp.MaxAsset < 0 || cp.MaxBatch < cp.MaxAsset {
 			e.add("%s: limits need max_batch_bytes >= max_asset_bytes > 0", w)

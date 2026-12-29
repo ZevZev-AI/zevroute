@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 )
 
 // Context cache modes (design §8.2).
@@ -81,7 +82,8 @@ func isCached(msgs []oaMessage, prefix int) []bool {
 // CachePart identifies the cached part of call's request: a key that
 // changes whenever the cached content or the upstream model changes, and an
 // estimated token count. ok is false when there is nothing to cache or the
-// request cannot use an explicit cache (tools must live in the cache).
+// request cannot use an explicit cache (tools must live in the cache, and
+// spooled media cannot).
 func CachePart(call Call, mode string, prefix int) (key string, tokens int, ok bool) {
 	// The prompt variant is part of what gets cached.
 	pr, err := withPrompt(call.Req, call.Prompt)
@@ -105,6 +107,13 @@ func CachePart(call Call, mode string, prefix int) (key string, tokens int, ok b
 		}
 		any = true
 		raw, _ := json.Marshal(m)
+		if mode == CacheExplicit && spool.Has(raw) {
+			// Spooled media is request-scoped (its marker differs on every
+			// request and its file is gone once the request ends): such a
+			// prefix can neither be shared nor built in the background.
+			// Marker caches are fine: the body is expanded when sent.
+			return "", 0, false
+		}
 		h.Write(raw)
 		chars += len(m.Content)
 	}
@@ -161,10 +170,16 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 		return "", time.Time{}, err
 	}
 	base.RawQuery = u.RawQuery // query-style auth
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, base.String(), bytes.NewReader(data))
+	rb, size, err := c.Spool.Expand(data)
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	defer rb.Close()
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, base.String(), rb)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	hreq.ContentLength = size
 	hreq.Header = rd.Header.Clone()
 	hreq.Header.Del("Accept")
 	if err := c.authorizeToken(ctx, hreq.Header, rd.token); err != nil {

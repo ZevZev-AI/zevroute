@@ -26,6 +26,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/spool"
 )
 
 // MaxResponseBytes bounds a buffered (non-streaming) upstream response.
@@ -109,6 +110,9 @@ type Client struct {
 	// Plugins runs dialect plugins (nil: dialects with a plugin are sent
 	// without it, which the gateway never configures).
 	Plugins PluginHost
+	// Spool expands spooled media markers in request bodies, streaming
+	// each blob from disk (nil: bodies are sent as rendered).
+	Spool *spool.Spool
 
 	tokens tokenCache
 }
@@ -178,6 +182,12 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		}
 		return Result{Class: classifyTransport(parent, err), Detail: "token"}
 	}
+	if spool.Has(rd.Body) && (c.plugin(d, "transform_request") != nil || c.plugin(d, "sign") != nil) {
+		// Request plugins see (and sign) the whole body.
+		if rd.Body, err = c.Spool.Materialize(rd.Body); err != nil {
+			return Result{Class: outcome.Skipped, Detail: "media spool: " + err.Error()}
+		}
+	}
 	if err := c.pluginRequestHooks(ctx, &rd, call, stream); err != nil {
 		if parent.Err() != nil {
 			return Result{Class: outcome.Cancelled, Detail: "plugin"}
@@ -185,10 +195,18 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		// Nothing was sent: another candidate may still serve it.
 		return Result{Class: outcome.Skipped, Detail: "plugin: " + err.Error()}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rd.URL, bytes.NewReader(rd.Body))
+	// Spooled media streams from disk as the body is written; an upload cut
+	// off midway is a transport error after submission began (broken).
+	body, size, err := c.Spool.Expand(rd.Body)
+	if err != nil {
+		return Result{Class: outcome.Skipped, Detail: "media spool: " + err.Error()}
+	}
+	defer body.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rd.URL, body)
 	if err != nil {
 		return Result{Class: outcome.UpstreamAuth, Detail: "bad_url"}
 	}
+	req.ContentLength = size
 	req.GetBody = nil
 	req.Header = rd.Header
 
