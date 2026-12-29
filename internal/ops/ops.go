@@ -5,12 +5,14 @@ package ops
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,10 +35,14 @@ const (
 	PauseStage      Type = "pause_stage"
 	ForceTarget     Type = "force_target"
 	ScaleWeight     Type = "scale_weight"
+	// DisableKey takes one key of a provider's pool out of use. The
+	// gateway sets it (without expiry) for keys that keep failing
+	// authentication; deleting it restores the key.
+	DisableKey Type = "disable_key"
 )
 
 // Types lists every kind.
-var Types = []Type{DisableTarget, DisableProvider, DisableModel, PauseStage, ForceTarget, ScaleWeight}
+var Types = []Type{DisableTarget, DisableProvider, DisableModel, PauseStage, ForceTarget, ScaleWeight, DisableKey}
 
 // FailMode says what a switch does when the instance has lost the store.
 type FailMode string
@@ -66,6 +72,7 @@ type Switch struct {
 	Target    string     `json:"target,omitempty"`
 	Provider  string     `json:"provider,omitempty"`
 	Model     string     `json:"model,omitempty"` // glob on the target's upstream model
+	Key       string     `json:"key,omitempty"`   // key alias (disable_key)
 	Factor    float64    `json:"factor,omitempty"`
 	Exclusive bool       `json:"exclusive,omitempty"`
 	FailMode  FailMode   `json:"fail_mode,omitempty"`
@@ -83,6 +90,13 @@ func NewID(now time.Time) string {
 	var r [3]byte
 	_, _ = rand.Read(r[:])
 	return "sw-" + now.UTC().Format("20060102") + "-" + hex.EncodeToString(r[:])
+}
+
+// KeySwitchID is the id of the disable_key switch the gateway sets for
+// provider's key; every instance uses the same one.
+func KeySwitchID(provider, key string) string {
+	sum := sha256.Sum256([]byte(provider + "|" + key))
+	return "key-" + hex.EncodeToString(sum[:8])
 }
 
 // Mode returns the effective fail mode.
@@ -138,6 +152,12 @@ func (s *Switch) Validate() error {
 	case ForceTarget:
 		need("scene", s.Scene)
 		need("target", s.Target)
+	case DisableKey:
+		need("provider", s.Provider)
+		need("key", s.Key)
+		forbid("scene", s.Scene != "")
+		forbid("target", s.Target != "")
+		forbid("model", s.Model != "")
 	case ScaleWeight:
 		need("target", s.Target)
 		if s.Factor <= 0 || s.Factor > 10 {
@@ -145,6 +165,9 @@ func (s *Switch) Validate() error {
 		}
 	default:
 		add("unknown type %q", s.Type)
+	}
+	if s.Type != DisableKey && s.Key != "" {
+		add("%s does not take key", s.Type)
 	}
 	if s.Type != ScaleWeight && s.Factor != 0 {
 		add("%s does not take factor", s.Type)
@@ -181,6 +204,8 @@ func (s *Switch) Check(snap *config.Snapshot) error {
 	}
 	if s.Provider != "" && snap.Providers[s.Provider] == nil {
 		errs = append(errs, fmt.Sprintf("unknown provider %q", s.Provider))
+	} else if s.Key != "" && !slices.Contains(snap.Providers[s.Provider].KeyAliases(), s.Key) {
+		errs = append(errs, fmt.Sprintf("provider %q has no key %q", s.Provider, s.Key))
 	}
 	if s.Stage != "" && scene != nil && !sceneHasStage(scene, s.Stage) {
 		errs = append(errs, fmt.Sprintf("scene %q has no stage %q", s.Scene, s.Stage))
@@ -279,6 +304,18 @@ func (v *View) Disabled(scene string, t *config.CTarget, now time.Time) (id stri
 			id = s.ID
 		}
 		return hit
+	})
+	return id
+}
+
+// KeyDisabled returns the id of a switch disabling provider's key.
+func (v *View) KeyDisabled(provider, key string, now time.Time) (id string) {
+	v.each(now, func(s *Switch) bool {
+		if s.Type == DisableKey && s.Provider == provider && s.Key == key {
+			id = s.ID
+			return true
+		}
+		return false
 	})
 	return id
 }

@@ -14,11 +14,12 @@ const switchTypes: Record<string, string[]> = {
   pause_stage: ['scene', 'stage'],
   force_target: ['scene', 'target', 'exclusive'],
   scale_weight: ['target', 'factor', 'scene'],
+  disable_key: ['provider', 'key'],
 };
 const typeLabel: Record<string, string> = {
-  disable_target: '摘除 Target', disable_provider: '摘除渠道', disable_model: '摘除模型', pause_stage: '暂停 Stage', force_target: '强制 Target', scale_weight: '调整权重',
+  disable_target: '摘除 Target', disable_provider: '摘除渠道', disable_model: '摘除模型', pause_stage: '暂停 Stage', force_target: '强制 Target', scale_weight: '调整权重', disable_key: '禁用 Key',
 };
-const labels: Record<string, string> = { target: 'Target', provider: '渠道', model: '模型（glob）', scene: '场景（留空为全部）', stage: 'Stage', factor: '权重系数', exclusive: '独占（不兜底）' };
+const labels: Record<string, string> = { target: 'Target', provider: '渠道', model: '模型（glob）', scene: '场景（留空为全部）', stage: 'Stage', factor: '权重系数', exclusive: '独占（不兜底）', key: 'Key 别名' };
 const ttls = ['15m', '30m', '1h', '2h', '6h', '24h', '72h', '168h', 'none'];
 
 export function Switches({ me, query }: { me: Me; query: URLSearchParams }) {
@@ -40,7 +41,7 @@ export function Switches({ me, query }: { me: Me; query: URLSearchParams }) {
   return (
     <div>
       <h2>运维开关</h2>
-      <p className="sub">开关即时生效，不走发布流程，到期由 etcd 自动删除。用来止损：摘掉坏的 Target、暂停 Stage、强制走某个 Target。</p>
+      <p className="sub">开关即时生效，不走发布流程，到期由 etcd 自动删除。用来止损：摘掉坏的 Target、暂停 Stage、强制走某个 Target。网关自动禁用的 Key（操作人为 <span className="mono">zevroute/…</span>、类型为禁用 Key）不会过期，删除开关即恢复该 Key。</p>
       {!data ? <Empty>{error || '加载中…'}</Empty> : (
         <table>
           <thead><tr><th>ID</th><th>类型</th><th>作用范围</th><th>失效模式</th><th className="num">剩余</th><th>操作人</th><th>原因</th><th></th></tr></thead>
@@ -70,7 +71,7 @@ function SwitchForm({ me, query, onDone }: { me: Me; query: URLSearchParams; onD
   const init = (k: string) => query.get(k) || '';
   const [f, setF] = useState<Record<string, any>>({
     type: switchTypes[init('type')] ? init('type') : 'disable_target',
-    target: init('target'), provider: init('provider'), model: init('model'), scene: init('scene'), stage: init('stage'),
+    target: init('target'), provider: init('provider'), model: init('model'), scene: init('scene'), stage: init('stage'), key: init('key'),
     factor: '', exclusive: false, fail_mode: '', reason: '', ticket: '', ttl: '2h',
   });
   const { run, busy } = useAction();

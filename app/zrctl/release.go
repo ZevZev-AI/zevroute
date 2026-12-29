@@ -306,6 +306,7 @@ func switchSet(args []string) error {
 	f.fs.StringVar(&s.Target, "target", "", "target")
 	f.fs.StringVar(&s.Provider, "provider", "", "provider")
 	f.fs.StringVar(&s.Model, "model", "", "upstream model glob (disable_model)")
+	f.fs.StringVar(&s.Key, "key", "", "key alias (disable_key)")
 	f.fs.Float64Var(&s.Factor, "factor", 0, "weight factor (scale_weight)")
 	f.fs.BoolVar(&s.Exclusive, "exclusive", false, "force_target: no fallback to the scene's chain")
 	failMode := f.fs.String("fail-mode", "", "fail_closed | fail_open (default by type)")
@@ -386,6 +387,7 @@ func scope(s ops.Switch) string {
 	add("stage", s.Stage)
 	add("target", s.Target)
 	add("provider", s.Provider)
+	add("key", s.Key)
 	add("model", s.Model)
 	if s.Factor != 0 {
 		add("factor", fmt.Sprint(s.Factor))

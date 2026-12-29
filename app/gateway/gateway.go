@@ -224,6 +224,7 @@ func serve(role string, args []string) error {
 	keys := credential.NewPools()
 	var secretStore *secrets.Store
 	var switches *ops.Watcher
+	var keyGuard *credential.Guard
 	var registrar *instance.Registrar
 	kick := make(chan struct{}, 1)
 	kickRegistrar := func() {
@@ -289,6 +290,8 @@ func serve(role string, args []string) error {
 		if id == "" {
 			id = instance.NewID()
 		}
+		keyGuard = newKeyGuard(cli, *etcdPrefix, "zevroute/"+id, switches, metrics, log)
+		keys.Disabled = keyGuard.Disabled
 		adminAddr := *advertiseAdmin
 		if adminAddr == "" {
 			adminAddr = *adminListen
@@ -382,7 +385,7 @@ func serve(role string, args []string) error {
 		Snapshot:  loader.Current,
 		Admission: adm,
 		Executor: &executor.Executor{
-			Client: client, Breakers: breakers, Keys: keys,
+			Client: client, Breakers: breakers, Keys: keys, KeyGuard: keyGuard,
 			State: stateStore, Metrics: metrics, Now: time.Now,
 		},
 		Metrics: metrics,

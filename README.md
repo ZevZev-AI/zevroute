@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M11**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M12**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -408,11 +408,17 @@ zrctl rollback --wait 10s                      # 回到上一个 Release
 | `pause_stage` | 跳过某场景的某个 Stage | fail_closed |
 | `force_target` | 场景先走指定 target，原链作为兜底；`--exclusive` 时只走它。仍要过资格和禁用检查 | fail_open |
 | `scale_weight` | 临时把某 target 的权重乘以系数（0, 10]，对 lane 无效 | fail_open |
+| `disable_key` | 停用某渠道的一把 Key（`--provider P --key 别名`），同渠道其余 Key 照常；网关自动禁用 Key 时也用它 | fail_closed |
 
 - **必填项与有效期**：每个开关都必须带 `--reason`。`--ttl` 默认 2h，最长 7d，到期由 etcd lease 删除；`--ttl none` 表示永不过期，会打印警告。
 - **设置前校验**：设置时会对照当前活动 Release 检查引用的 target、场景、Stage 是否存在。
 - **生效检查点**：开关在选路时检查一次，真正发出上游请求前再检查一次，所以排队或重试期间打开的开关也能拦下还没提交的请求。
 - **etcd 失联时的行为**：网关 watch 开关，同时每 10s 全量重读一次。超过 `--switch-stale-after`（默认 60s）连不上 etcd 时，`fail_open` 的开关停止生效，回到 Release 里的静态策略；`fail_closed` 的开关保持生效（宁可不用，也不多用）。此时指标 `zevroute_switches_stale` 为 1。
+- **Key 自动禁用**：一把 Key 连续收到 `upstream_auth`（401/403、方言规则判定的余额耗尽）达到阈值、中间没有成功时，网关写一个 `disable_key` 开关把它停用，并进审计日志。开关 id 为 `key-<哈希>`，操作人为 `zevroute/<实例 id>`，不过期；Key 换好后删除开关即恢复（`zrctl switch delete` 或 Console）。
+  - 阈值在渠道上配：`key_auto_disable: {failures: 5, window_ms: 600000}` 为默认值，`off: true` 关闭。两次失败之间，扣掉 Key 的冷却时间后，间隔超过 `window_ms` 就重新计数，所以冷却 1 小时的余额耗尽同样能累计到阈值。
+  - 渠道最后一把可用的 Key 不会被自动禁用：所有 Key 同时失败时，原因多半不在 Key 本身，这时只冷却。
+  - 各实例分别计数，最先达到阈值的实例写开关，其他实例经 watch 生效。需要 etcd；只用 bootstrap 文件运行时不启用。
+  - 指标：`zevroute_key_auto_disabled_total{provider,key}` 可直接用于告警；`zevroute_key_auto_disable_spared_total` 记录因为是最后一把 Key 而保留的次数。
 - **可观测**：trace 的 `switches` 字段列出影响本次请求的开关；`zrctl plan --switches-from ENDPOINTS` 可以把线上开关代入计划模拟。
 
 ```bash
@@ -743,7 +749,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明） | 待定 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明）。**M12**：Key 自动禁用（`disable_key` 开关） | 全局模型规则 `model_rules` / `unknown_model` |
 
 ## 许可
 

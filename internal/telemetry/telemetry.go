@@ -123,6 +123,10 @@ type Metrics struct {
 	// Hedges counts hedged-stage decisions: primary_won, hedge_won,
 	// both_failed, limited (ratio cap reached) or not_needed.
 	Hedges *prometheus.CounterVec
+	// KeysDisabled counts keys this instance disabled after repeated
+	// authentication failures; KeysSpared counts last usable keys it kept.
+	KeysDisabled *prometheus.CounterVec
+	KeysSpared   *prometheus.CounterVec
 }
 
 // NewMetrics registers all metrics on a fresh registry.
@@ -170,10 +174,15 @@ func NewMetrics() *Metrics {
 			Buckets: []float64{.0001, .0005, .001, .005, .01, .05, .1, .5, 1}}, []string{"plugin", "hook"}),
 		Hedges: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_hedge_total",
 			Help: "hedged stages: not_needed, limited, primary_won, hedge_won, both_failed"}, []string{"scene", "stage", "result"}),
+		KeysDisabled: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_key_auto_disabled_total",
+			Help: "keys disabled (disable_key switch) after repeated upstream_auth results"}, []string{"provider", "key"}),
+		KeysSpared: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zevroute_key_auto_disable_spared_total",
+			Help: "times a failing key was kept because it was the provider's last usable key"}, []string{"provider", "key"}),
 	}
 	r.MustRegister(m.Requests, m.RequestDur, m.Attempts, m.AttemptDur, m.TTFT, m.Skips, m.Fallbacks,
 		m.Admission, m.Inflight, m.Tokens, m.ReleaseInfo, m.ConfigRejects, m.StateErrors, m.Secrets, m.Switches, m.SwitchesStale,
-		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges)
+		m.ShadowJobs, m.ShadowDur, m.ShadowAgreement, m.ShadowLenRatio, m.ShadowJSON, m.ShadowQueue, m.ContextCache, m.Preprocess, m.PreprocessDur, m.PluginCalls, m.PluginDur, m.Stages, m.Hedges,
+		m.KeysDisabled, m.KeysSpared)
 	return m
 }
 

@@ -29,6 +29,9 @@ type SecretSource interface {
 type Pools struct {
 	// Secrets resolves secret:// refs; nil means none are available.
 	Secrets SecretSource
+	// Disabled reports keys taken out of use (disable_key switches, keys
+	// the Guard is disabling); nil means none are.
+	Disabled func(provider, key string) bool
 
 	mu       sync.Mutex
 	cooldown map[string]time.Time
@@ -77,7 +80,7 @@ func (p *Pools) Pick(prov *config.CProvider, exclude map[string]bool, now time.T
 	p.mu.Lock()
 	for i, c := range creds {
 		a := alias(prov, i)
-		if exclude[a] {
+		if exclude[a] || p.off(prov, a) {
 			continue
 		}
 		if until, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(until) {
@@ -118,7 +121,7 @@ func (p *Pools) Available(prov *config.CProvider, exclude map[string]bool, now t
 	defer p.mu.Unlock()
 	for i := range prov.Spec.Credentials {
 		a := alias(prov, i)
-		if exclude[a] {
+		if exclude[a] || p.off(prov, a) {
 			continue
 		}
 		if until, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(until) {
@@ -127,6 +130,10 @@ func (p *Pools) Available(prov *config.CProvider, exclude map[string]bool, now t
 		return true
 	}
 	return false
+}
+
+func (p *Pools) off(prov *config.CProvider, key string) bool {
+	return p.Disabled != nil && p.Disabled(prov.Name, key)
 }
 
 // Cooling is one key on cooldown.

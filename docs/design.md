@@ -406,6 +406,10 @@ zevroute 使用密钥：   watch /zevroute/v1/secrets/ → 用私钥解密 → �
 
 **也可以完全不用托管密钥库**：`secrets.managed: false` 时 Console 的渠道向导只接受 `env://` / `file://` / 外部引用，适合"任何密钥都不能经过网关控制面"的组织。代价是上架新 Key 需要先在部署侧放好密钥文件。
 - **Key 自动禁用**：同一把 Key 在窗口内连续 `upstream_auth`（401/403）或明确的"余额不足"错误（方言错误规则可标记 `key_exhausted`）超过阈值时，置为 `auto_disabled` 并告警，需人工恢复；同渠道其余 Key 继续服务。
+  - 实现说明（M12）：停用由运维开关 `disable_key`（`provider` + `key` 别名，fail_closed，无 TTL）承载，复用开关的 watch、审计与 Console/`zrctl` 删除流程；开关 id `key-<sha256(provider|key) 前 8 字节>`，多实例同时触发时写同一个 key。
+  - 计数：渠道 `key_auto_disable: {failures, window_ms, off}`，默认 5 次、10 分钟。成功清零。前一次失败的 Key 冷却结束后超过 `window_ms` 才来的失败重新计数，因此冷却 1 小时的余额耗尽也能累计。计数在实例内存中，不共享。
+  - 保护：渠道最后一把可用 Key 不自动禁用（全体 Key 同时失败通常是上游鉴权故障），只冷却并计数 `zevroute_key_auto_disable_spared_total`。写开关期间（至多 1 分钟，开关到达后即以开关为准）该 Key 已不参与选择。
+  - 告警：`zevroute_key_auto_disabled_total{provider,key}` 与 error 日志；没有 etcd（仅 bootstrap 文件）时不启用。
 
 #### 2.9.6 发布与安全约束
 
@@ -1181,6 +1185,7 @@ zevroute/
 | **M9 SigV4** | 方言 `sigv4` 鉴权（会话令牌、暂存媒体流式哈希、非 S3 路径编码）；`stream.format: aws_eventstream`；内置 `bedrock-anthropic`；SigV4 签名器抽到 `internal/sigv4` 与对象存储共用 | 签名通过 AWS 官方测试向量；网关发出的非流式、流式与含暂存媒体的请求，上游按收到的内容重新签名结果一致；事件流 CRC 校验、截断与异常映射有用例；凭据格式错误时不发出并兜底 |
 | **M10 多模态探测** | `audio`（代码生成的 WAV）与 `video`（内嵌 1 秒 MP4）探测项；晋级时按模态去掉未通过的能力 | OpenAI 与 Gemini 形状的请求携带正确的样本与 MIME；上游拒绝某一模态时只该项失败；无法表达该模态的协议族不发出请求并注明；未声明模态的 Target 跳过 |
 | **M11 ndjson 流** | `stream.format: ndjson`；`generic_json` 流式与流字段位置（`text`、`finish_reason`、`usage`、`done_when`） | 三大协议族的事件经 ndjson 送达时转换结果与 SSE 一致；`generic_json` 流按声明的路径拼出增量文本、结束原因与用量；结束标记前 EOF 记断流；首个文本前的错误事件与非 JSON 行可兜底；未声明流字段的 `generic_json` 目标仍判 `ineligible:stream` |
+| **M12 Key 自动禁用** | 运维开关 `disable_key`；网关按渠道 `key_auto_disable` 阈值自动写开关（审计、无 TTL、多实例同 id）；最后一把可用 Key 保留；指标 `zevroute_key_auto_disabled_total` | 连续 `upstream_auth` 达到阈值的 Key 被停用并进审计，其后请求不再使用它；成功或超出窗口后重新计数；长冷却不阻断累计；最后一把 Key 不被停用；写开关失败时 Key 恢复可用；删除开关后 Key 立即恢复 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 
