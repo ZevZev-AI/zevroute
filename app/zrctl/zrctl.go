@@ -229,6 +229,13 @@ func plan(args []string) error {
 		for _, s := range st.Skipped {
 			fmt.Printf("    - skip %s: %s\n", s.Target, s.Reason)
 		}
+		for _, s := range st.Spills {
+			share := ""
+			if s.Weight > 0 {
+				share = fmt.Sprintf(" share %d", s.Weight)
+			}
+			fmt.Printf("    ~ spill %s -> %s (hop %d)%s\n", s.From, s.To, s.Hop, share)
+		}
 	}
 	return nil
 }

@@ -166,6 +166,7 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `name` | 例：`discount-pool` / `official` / `degraded` |
 | `pick` | `weighted`（按权重 + 稳定哈希排序，默认，失败后按剩余权重继续尝试同层其他候选）/ `lane`（按桶**只选一个**候选，失败即离开本 Stage，用于"互斥车道"）/ `ordered`（按声明顺序）/ `hedged`（对冲，见 §4.5） |
 | `candidates[]` | `{target, weight, adaptive: bool, spillover: target, fallback: {...}}` |
+| `spillover_max_depth` | 让出的份额最多溢出几跳，默认 1，上限 4，见 §5 |
 | `default` | 可选：权重总和不足 100%（或兼容分桶的模数）时余量的去处。可以是一个候选，也可以是 `skip`——余量请求**不在本 Stage 发起尝试**，直接进入下一 Stage（"本场景 30% 走折扣车道，其余走普通路由"） |
 | `hash` | 可选：覆盖场景级分桶设置（§3.4），用于不同 Stage 需要不同分桶输入的情况 |
 | `exclude_tried` | 默认 `true`：进入本 Stage 时剔除本请求已尝试过的目标与（可选）同一 `exclude_group` 的目标（"车道失败后普通路由不再选任何车道渠道"） |
@@ -701,7 +702,7 @@ type Budget struct {
 - **探针只用真实请求**，不制造额外上游调用；探针被客户端取消不算失败。
 - **防止旧结果清除新故障**：每次状态转换递增 generation，迟到的成功样本若属于旧 generation 则丢弃。
 - **发送前再检查一次**：排队或做预处理期间熔断打开的请求，在真正发出前会被拦下并按 `skipped` 处理。
-- **自适应份额**：RAMPING 阶段的比例即 planner 中的 `adaptiveFactor`；被让出的份额流向候选声明的 `spillover`，未声明则按比例分给同 Stage 其他候选。
+- **自适应份额**：RAMPING 阶段的比例即 planner 中的 `adaptiveFactor`；被让出的份额流向候选声明的 `spillover`，未声明则按比例分给同 Stage 其他候选。实现说明（M18）：Stage `spillover_max_depth`（默认 1，上限 4）允许多跳。第 2 跳起，收到份额的目标若是本 Stage 中带 `spillover` 的 adaptive 候选，只保留"收到份额 × 自身 `adaptiveFactor`"，其余继续溢出（熔断打开时全部继续），直到链尾或深度用完；车道（`pick: lane`）按位置分配，只越过熔断打开的目标。深度大于 1 时编译期拒绝成环与超长的链。规划结果记录每一跳（`from / to / weight / hop`），`zrctl plan` 与 Console 计划模拟展示。
 - **状态存储 `state: local | shared`**（每个 breaker 可选）：
   - `local`（默认）：进程本地，零依赖、反应最快。适合端点级快速熔断（`fast_trip`）。
   - `shared`：窗口计数与状态机存放在 `StateStore`（§8.1，参考实现 Redis），所有副本看到同一个 HEALTHY / OPEN / RAMPING 状态和同一个份额因子。适合自适应份额这类"全集群应当一致"的控制。实现要点：按时间窗分桶计数（`INCR` + TTL），状态用版本号做乐观并发写；每个进程缓存状态 5s；存储 I/O 超时 200ms。

@@ -310,6 +310,8 @@ type CStage struct {
 	// HedgeAfter and HedgeMaxRatio apply to pick: hedged.
 	HedgeAfter    time.Duration
 	HedgeMaxRatio float64
+	// SpillDepth is spillover_max_depth (1 when unset).
+	SpillDepth int
 }
 
 // CCandidate is a compiled candidate.
@@ -1143,6 +1145,15 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 				dst[c] = true
 			}
 		}
+		cs.SpillDepth = st.SpilloverMaxDepth
+		if cs.SpillDepth == 0 {
+			cs.SpillDepth = 1
+		}
+		if cs.SpillDepth < 1 || cs.SpillDepth > 4 {
+			e.add("%s: spillover_max_depth must be 1..4", sw)
+		} else if cs.SpillDepth > 1 {
+			checkSpillChains(e, sw, cs)
+		}
 		fill(cs.RetryOn, st.RetryOn, defaultRetryOn, "retry_on")
 		outcomes, elapsed := []string{}, false
 		for _, item := range st.EnterOn {
@@ -1178,6 +1189,50 @@ func compileChain(e *errs, snap *Snapshot, where string, stages []Stage) []*CSta
 		out = append(out, cs)
 	}
 	return out
+}
+
+// SpillNext is the spillover a share arriving at t continues to within st:
+// t's first candidate entry, when adaptive with a spillover (nil
+// otherwise).
+func (st *CStage) SpillNext(t *CTarget) *CCandidate {
+	for i := range st.Candidates {
+		if c := &st.Candidates[i]; c.Target == t {
+			if c.Adaptive && c.Spillover != nil {
+				return c
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// checkSpillChains rejects spillover cycles and chains longer than the
+// stage's spillover_max_depth.
+func checkSpillChains(e *errs, where string, st *CStage) {
+	for _, c := range st.Candidates {
+		if !c.Adaptive || c.Spillover == nil {
+			continue
+		}
+		path := []string{c.Target.Name}
+		seen := map[*CTarget]bool{c.Target: true}
+		for t := c.Spillover; t != nil; {
+			path = append(path, t.Name)
+			if seen[t] {
+				e.add("%s: spillover cycle %s", where, strings.Join(path, " -> "))
+				return
+			}
+			seen[t] = true
+			if len(path)-1 > st.SpillDepth {
+				e.add("%s: spillover chain %s is longer than spillover_max_depth %d", where, strings.Join(path, " -> "), st.SpillDepth)
+				return
+			}
+			next := st.SpillNext(t)
+			if next == nil {
+				break
+			}
+			t = next.Spillover
+		}
+	}
 }
 
 func checkBudget(e *errs, where string, budget time.Duration, chain []*CStage) {

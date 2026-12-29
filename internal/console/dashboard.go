@@ -821,6 +821,7 @@ type plannedStage struct {
 	stageView
 	Order    []plannedCandidate `json:"order"`
 	Skipped  []planner.Skip     `json:"skipped"`
+	Spills   []planner.Spill    `json:"spills,omitempty"`
 	SkipAll  bool               `json:"skip_all,omitempty"`
 	SkipNote string             `json:"skip_note,omitempty"`
 }
@@ -935,7 +936,7 @@ func (s *Server) dashPlan(r *http.Request) (any, error) {
 	out.BudgetMS, out.Priority, out.Replay, out.OnExhausted, out.First = p.Budget.Milliseconds(), p.Priority, string(p.Replay), p.OnExhausted, p.First()
 	for _, st := range p.Stages {
 		ps := plannedStage{stageView: stagesView(in.Scene, []*config.CStage{st.Stage}, hv)[0], Order: []plannedCandidate{},
-			Skipped: st.Skipped, SkipAll: st.SkipAll, SkipNote: st.SkipNote}
+			Skipped: st.Skipped, Spills: st.Spills, SkipAll: st.SkipAll, SkipNote: st.SkipNote}
 		if ps.Skipped == nil {
 			ps.Skipped = []planner.Skip{}
 		}
