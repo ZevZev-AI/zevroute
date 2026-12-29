@@ -18,6 +18,8 @@ providers:
   pds: {dialect: deepseek, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_A1", alias: k1}, {ref: "env://ZR_T_A2", alias: k2}]}
   pzp: {dialect: zhipu, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_T_A1"}]}
   pgn: {dialect: plain-api, base_url: "{{MOCK}}", credentials: [{ref: "env://ZR_T_GM"}]}
+  pgs: {dialect: plain-stream, base_url: "{{MOCK}}", credentials: [{ref: "env://ZR_T_GM"}]}
+  pnd: {dialect: openai-ndjson, base_url: "{{MOCK}}/v1"}
 targets:
   red:  {provider: pm, model: m-red, preprocess: {pipelines: [pii]}}
   trm:  {provider: pm, model: m-trm, preprocess: {pipelines: [pii, tiny]}}
@@ -25,7 +27,22 @@ targets:
   ds:   {provider: pds, model: ds-chat}
   zp:   {provider: pzp, model: glm-x}
   gen:  {provider: pgn, model: g-1, capabilities: {tools: true}}
+  gst:  {provider: pgs, model: g-2}
+  nd:   {provider: pnd, model: m-nd}
 dialects:
+  plain-stream:
+    extends: plain-api
+    request:
+      - {op: copy, from: "$.zr_input.stream", to: "$.stream"}
+    stream:
+      format: ndjson
+      text: "$.delta.text"
+      finish_reason: "$.stop"
+      usage: {input: "$.meter.in", output: "$.meter.out"}
+      done_when: "event.done == true"
+  openai-ndjson:
+    extends: openai
+    stream: {format: ndjson}
   plain-api:
     family: generic_json
     endpoint: {path: "/generic/{model}"}
@@ -66,6 +83,14 @@ scenes:
     budget_ms: 3000
     chain:
       - {name: s1, pick: ordered, candidates: [{target: gen}, {target: raw}]}
+  generic-stream:
+    budget_ms: 3000
+    chain:
+      - {name: s1, pick: ordered, candidates: [{target: gst}, {target: raw}]}
+  ndjson:
+    budget_ms: 3000
+    chain:
+      - {name: s1, candidates: [{target: nd}]}
 `
 
 const piiBody = `{"messages":[{"role":"system","content":"ops@corp.example runs this"},{"role":"user","content":"I am li@mail.example, phone 13812345678, order ORD-123456"}]}`
@@ -133,7 +158,7 @@ func TestGenericJSONDialect(t *testing.T) {
 		t.Fatalf("auth = %q", got)
 	}
 
-	// generic_json does not stream: the target is ineligible, not tried.
+	// plain-api declares no stream paths: the target is ineligible, not tried.
 	r = h.call("generic", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	expect(t, r, 200, "raw", "L2")
 	if h.mock.Calls("g-1") != 1 || r.trace.Attempts[0].Reason != "ineligible:stream" {
@@ -146,6 +171,99 @@ func TestGenericJSONDialect(t *testing.T) {
 		t.Fatalf("trace = %s", got)
 	}
 
+}
+
+// sseData returns the data payloads of an SSE body, without [DONE].
+func sseData(body string) []string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		if d, ok := strings.CutPrefix(line, "data: "); ok && d != "[DONE]" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// streamedText joins the delta content of chat.completion chunks.
+func streamedText(t *testing.T, body string) (string, map[string]any) {
+	t.Helper()
+	var text string
+	var last map[string]any
+	for _, d := range sseData(body) {
+		c := decode(t, []byte(d))
+		last = c
+		if ch, _ := c["choices"].([]any); len(ch) > 0 {
+			if s, ok := ch[0].(map[string]any)["delta"].(map[string]any)["content"].(string); ok {
+				text += s
+			}
+		}
+	}
+	return text, last
+}
+
+func TestGenericJSONStreamsNDJSON(t *testing.T) {
+	h := buildHarness(t, nil, nil, state.NewLocal(), m5dTmpl)
+	r := h.call("generic-stream", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	expect(t, r, 200, "gst", "none")
+	text, last := streamedText(t, r.body)
+	if text != "generic g-2: hi[0]generic g-2: hi[1]generic g-2: hi[2]" || !strings.HasSuffix(strings.TrimSpace(r.body), "data: [DONE]") {
+		t.Fatalf("stream = %s", r.body)
+	}
+	if get(t, last, "choices", 0, "finish_reason") != "stop" || get(t, last, "usage", "prompt_tokens") != 7.0 || get(t, last, "usage", "completion_tokens") != 3.0 {
+		t.Fatalf("last chunk = %v", last)
+	}
+	if up := decode(t, h.mock.LastBody("g-2")); up["stream"] != true {
+		t.Fatalf("upstream body = %s", h.mock.LastBody("g-2"))
+	}
+	if got := h.mock.LastHeader("g-2").Get("Accept"); got != "application/x-ndjson" {
+		t.Fatalf("accept = %q", got)
+	}
+	// Without stream the same dialect answers from the response paths.
+	r = h.call("generic-stream", `{"messages":[{"role":"user","content":"hi"}]}`)
+	expect(t, r, 200, "gst", "none")
+	if get(t, decode(t, []byte(r.body)), "choices", 0, "message", "content") != "generic g-2: hi" {
+		t.Fatalf("answer = %s", r.body)
+	}
+
+	// A stream that ends before done_when is broken once committed.
+	h.mock.Set("g-2", mockupstream.Behavior{StreamRaw: `{"delta":{"text":"par"},"done":false}` + "\n" + `{"delta":{"text":"tial"}}`})
+	r = h.call("generic-stream", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if text, last := streamedText(t, r.body); r.status != 200 || text != "partial" || get(t, last, "error", "code") != "stream_broken" {
+		t.Fatalf("truncated stream = %d %s %+v", r.status, r.body, r.trace.Attempts)
+	}
+	if r.trace.Attempts[0].Outcome != "stream_broken" {
+		t.Fatalf("trace = %s", outcomes(r.trace))
+	}
+	// Garbage instead of JSON is invalid output and falls back.
+	h.mock.Set("g-2", mockupstream.Behavior{StreamRaw: "not json\n"})
+	r = h.call("generic-stream", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	expect(t, r, 200, "raw", "")
+	if got := outcomes(r.trace); got != "gst:invalid_output raw:ok" || r.trace.Attempts[0].Reason != "malformed_event" {
+		t.Fatalf("trace = %s %+v", got, r.trace.Attempts[0])
+	}
+	// An error event before any text falls back (and cools the only key).
+	h.mock.Set("g-2", mockupstream.Behavior{StreamRaw: `{"error":{"message":"rate limit exceeded"}}` + "\n"})
+	r = h.call("generic-stream", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	expect(t, r, 200, "raw", "")
+	if got := outcomes(r.trace); got != "gst:overloaded raw:ok" || r.trace.Attempts[0].Reason != "stream_error_event" {
+		t.Fatalf("trace = %s %+v", got, r.trace.Attempts[0])
+	}
+}
+
+func TestFamilyStreamOverNDJSON(t *testing.T) {
+	h := buildHarness(t, nil, nil, state.NewLocal(), m5dTmpl)
+	h.mock.Set("m-nd", mockupstream.Behavior{NDJSON: true, Content: "nd"})
+	r := h.call("ndjson", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	expect(t, r, 200, "nd", "none")
+	if text, _ := streamedText(t, r.body); text != "nd[0]nd[1]nd[2]" {
+		t.Fatalf("stream = %s", r.body)
+	}
+	// An SSE answer to an ndjson dialect is not the declared framing.
+	h.mock.Set("m-nd", mockupstream.Behavior{})
+	r = h.call("ndjson", `{"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if r.status == 200 || r.trace.Attempts[0].Reason != "not_event_stream" {
+		t.Fatalf("sse answer = %d %s", r.status, outcomes(r.trace))
+	}
 }
 
 func TestDeepSeekExhaustedKeyRotates(t *testing.T) {

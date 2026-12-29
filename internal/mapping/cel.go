@@ -34,6 +34,7 @@ var (
 		cel.Variable("header", cel.MapType(cel.StringType, cel.StringType)),
 		cel.Variable("stream", cel.BoolType),
 	)
+	eventEnv = mustEnv(cel.Variable("event", cel.DynType))
 )
 
 func mustEnv(opts ...cel.EnvOption) *cel.Env {
@@ -64,6 +65,15 @@ func CompileRequest(src string) (*Condition, error) { return compile(requestEnv,
 
 // CompileResponse compiles a condition over an upstream response (error rules).
 func CompileResponse(src string) (*Condition, error) { return compile(responseEnv, src) }
+
+// CompileEvent compiles a condition over one parsed stream event (`event`).
+func CompileEvent(src string) (*Condition, error) { return compile(eventEnv, src) }
+
+// EvalEvent evaluates an event condition over a JSON value decoded with
+// encoding/json defaults (numbers as float64). A missing field is an error.
+func (c *Condition) EvalEvent(event any) (bool, error) {
+	return c.eval(map[string]any{"event": event})
+}
 
 // RequestVars are the inputs of request conditions.
 type RequestVars struct {

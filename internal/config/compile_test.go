@@ -131,7 +131,11 @@ func TestDialectRejections(t *testing.T) {
 		"sigv4 name":    {`d: {extends: openai, auth: {type: sigv4, service: s, region: r, name: X-Key}}`, "no name or prefix"},
 		"region misuse": {`d: {extends: openai, auth: {type: bearer, region: r}}`, "are for auth sigv4"},
 		"sigv4 var":     {`d: {extends: openai, auth: {type: sigv4, service: s, region: "{zone}"}}`, "undefined variables [zone]"},
-		"stream format": {`d: {extends: openai, stream: {format: ndjson}}`, "sse or aws_eventstream"},
+		"stream format": {`d: {extends: openai, stream: {format: jsonseq}}`, "sse, ndjson or aws_eventstream"},
+		"stream paths":  {`d: {extends: openai, stream: {text: "$.t"}}`, "are for the generic_json family"},
+		"stream text":   {`d: {family: generic_json, endpoint: {path: /g}, response: {text: "$.t"}, stream: {done_when: "event.done"}}`, "needs stream.text"},
+		"stream path":   {`d: {family: generic_json, endpoint: {path: /g, stream_path: /s}, response: {text: "$.t"}}`, "streams only with stream.text"},
+		"done when":     {`d: {family: generic_json, endpoint: {path: /g}, response: {text: "$.t"}, stream: {text: "$.t", done_when: "event.done +"}}`, "stream.done_when"},
 		"bad op":        {`d: {extends: openai, request: [{op: set, path: "$.a"}]}`, "value is required"},
 		"bad path":      {`d: {extends: openai, response: {usage: {input: "usage.in"}}}`, "must start with $"},
 	}

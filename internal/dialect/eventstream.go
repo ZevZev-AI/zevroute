@@ -2,6 +2,7 @@ package dialect
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -12,9 +13,48 @@ import (
 	"strings"
 )
 
-// eventReader yields stream events; sseReader and awsEventReader both are.
+// eventReader yields stream events; sseReader, ndjsonReader and
+// awsEventReader all are.
 type eventReader interface {
 	next() (sseEvent, error)
+}
+
+// ndjsonMedia are the content types accepted for ndjson streams.
+var ndjsonMedia = map[string]bool{
+	"application/x-ndjson": true, "application/ndjson": true, "application/jsonl": true,
+	"application/x-jsonlines": true, "application/json": true, "text/plain": true,
+}
+
+// maxNDJSONLine bounds one ndjson event.
+const maxNDJSONLine = 16 << 20
+
+// ndjsonReader reads newline-delimited JSON: each non-blank line is one
+// event (a family event, or a generic_json stream event).
+type ndjsonReader struct{ r *bufio.Reader }
+
+func (n *ndjsonReader) next() (sseEvent, error) {
+	var line []byte
+	for {
+		chunk, err := n.r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > maxNDJSONLine {
+			return sseEvent{}, fmt.Errorf("ndjson: line over %d bytes", maxNDJSONLine)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if t := bytes.TrimSpace(line); len(t) > 0 {
+			if err != nil && err != io.EOF {
+				return sseEvent{}, err
+			}
+			// A final line without a newline still counts.
+			return sseEvent{data: t}, nil
+		}
+		if err != nil {
+			return sseEvent{}, err
+		}
+		line = line[:0]
+	}
 }
 
 // maxEventStreamMessage bounds one binary event-stream message.

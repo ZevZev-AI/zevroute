@@ -423,17 +423,28 @@ func stripFence(s string) string {
 
 func (c *Client) stream(parent context.Context, resp *http.Response, tr translator, call Call, w http.ResponseWriter, firstByte func() time.Duration) Result {
 	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	format := config.StreamSSE
+	if d := call.Target.Provider.Dialect; d != nil {
+		format = d.StreamFormat
+	}
 	var reader eventReader
-	if d := call.Target.Provider.Dialect; d != nil && d.StreamFormat == config.StreamAWSEventStream {
+	br := bufio.NewReaderSize(resp.Body, 32<<10)
+	switch format {
+	case config.StreamAWSEventStream:
 		if media != "application/vnd.amazon.eventstream" {
 			return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
 		}
-		reader = &awsEventReader{r: bufio.NewReaderSize(resp.Body, 32<<10)}
-	} else {
+		reader = &awsEventReader{r: br}
+	case config.StreamNDJSON:
+		if !ndjsonMedia[media] {
+			return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
+		}
+		reader = &ndjsonReader{r: br}
+	default:
 		if media != "text/event-stream" {
 			return Result{Class: outcome.InvalidOutput, Detail: "not_event_stream"}
 		}
-		reader = newSSEReader(bufio.NewReaderSize(resp.Body, 32<<10))
+		reader = newSSEReader(br)
 	}
 	var pending [][]byte
 	pendingBytes := 0
