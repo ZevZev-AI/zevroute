@@ -229,7 +229,7 @@ scenes:
 
 命中后可以：`chain_ref` 换整条链；`override` 局部覆盖场景字段（`budget_ms`、`priority`、`replay`、`on_exhausted`、单个 stage 的候选权重）。**覆盖是显式字段级替换，不做隐式深合并**——"某层只改了一个 flag，结果把别的字段清掉了"这类问题从模型上杜绝。
 
-此外提供**全局模型规则** `model_rules`（与 §2.9.4 的模型能力库配合）：按模型声明它在哪些目标上可用（`model: flash-3.8 → targets: [...]`），作为所有场景的资格过滤底线。未知模型可以配置 `unknown_model: {targets: [...]}`（例如只允许官方渠道），避免新模型被路由到尚未验证的渠道。
+此外提供**全局模型规则** `model_rules`（与 §2.9.4 的模型能力库配合）：按模型声明它在哪些目标上可用（`model: flash-3.8 → targets: [...]`），作为所有场景的资格过滤底线。未知模型可以配置 `unknown_model: {targets: [...]}`（例如只允许官方渠道），避免新模型被路由到尚未验证的渠道。实现说明（M13）：`model_rules: [{model: <glob>, targets: [<名字或 glob>]}]` 按序匹配请求模型（与 `match.model` 相同的归一化：小写、去掉 `models/` 等前缀），第一条命中的决定可用 Target；`unknown_model: {targets: [...]}` 用于没有规则命中的模型，不配时不限制。每个 `targets` 项须至少匹配一个 Target，同一模型 glob 不能重复。规划器在每个候选（含 `force_target` 与 `spillover`）上检查，剔除原因为 `ineligible:model_rule` / `ineligible:unknown_model`。请求不带模型名时不受限；影子规则不受限（影子目标是显式的评估对象）。
 
 ### 2.8 Dialect（协议方言）：厂商差异用数据描述
 
@@ -1186,6 +1186,7 @@ zevroute/
 | **M10 多模态探测** | `audio`（代码生成的 WAV）与 `video`（内嵌 1 秒 MP4）探测项；晋级时按模态去掉未通过的能力 | OpenAI 与 Gemini 形状的请求携带正确的样本与 MIME；上游拒绝某一模态时只该项失败；无法表达该模态的协议族不发出请求并注明；未声明模态的 Target 跳过 |
 | **M11 ndjson 流** | `stream.format: ndjson`；`generic_json` 流式与流字段位置（`text`、`finish_reason`、`usage`、`done_when`） | 三大协议族的事件经 ndjson 送达时转换结果与 SSE 一致；`generic_json` 流按声明的路径拼出增量文本、结束原因与用量；结束标记前 EOF 记断流；首个文本前的错误事件与非 JSON 行可兜底；未声明流字段的 `generic_json` 目标仍判 `ineligible:stream` |
 | **M12 Key 自动禁用** | 运维开关 `disable_key`；网关按渠道 `key_auto_disable` 阈值自动写开关（审计、无 TTL、多实例同 id）；最后一把可用 Key 保留；指标 `zevroute_key_auto_disabled_total` | 连续 `upstream_auth` 达到阈值的 Key 被停用并进审计，其后请求不再使用它；成功或超出窗口后重新计数；长冷却不阻断累计；最后一把 Key 不被停用；写开关失败时 Key 恢复可用；删除开关后 Key 立即恢复 |
+| **M13 全局模型规则** | `model_rules`（按请求模型 glob 限定 Target）与 `unknown_model`；剔除原因 `ineligible:model_rule` / `ineligible:unknown_model` | 第一条命中的规则生效；未知模型只走 `unknown_model` 列出的 Target；不带模型名或未配置时不受限；目标列表拼写错误、重复规则在发布校验时被拒 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

@@ -34,6 +34,24 @@ type Document struct {
 	ObjectStores map[string]ObjectStore `json:"object_stores,omitempty"`
 	// Plugins are sandboxed WebAssembly modules dialects can use (§2.8).
 	Plugins map[string]Plugin `json:"plugins,omitempty"`
+	// ModelRules say, per requested model, which targets may serve it; they
+	// bound every scene's candidates (design §2.7). The first rule whose
+	// model glob matches applies.
+	ModelRules []ModelRule `json:"model_rules,omitempty"`
+	// UnknownModel bounds requests naming a model no rule matches.
+	UnknownModel *ModelScope `json:"unknown_model,omitempty"`
+}
+
+// ModelRule limits a model (a glob on the requested model, compared in
+// lower case) to the targets listed.
+type ModelRule struct {
+	Model string `json:"model"`
+	ModelScope
+}
+
+// ModelScope lists targets by name or glob on the name.
+type ModelScope struct {
+	Targets []string `json:"targets"`
 }
 
 // Preprocessor is a named pipeline; kind media downloads, re-hosts, signs
