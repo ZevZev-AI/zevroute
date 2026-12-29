@@ -135,7 +135,7 @@ func (g genericFamily) normalize(data []byte, model string) ([]byte, Result) {
 		}
 	}
 	u := usageFrom(g.d, data, Usage{})
-	return completionJSON("", model, strings.Join(parts, ""), nil, finish, u.Input, u.Output), Result{Class: outcome.OK}
+	return completionJSON("", model, strings.Join(parts, ""), nil, finish, u), Result{Class: outcome.OK, Usage: u}
 }
 
 func scalarString(v any) (string, bool) {
@@ -204,7 +204,7 @@ func (s *genericStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 		}
 		return nil, &res, false
 	}
-	s.usage = usageAt(doc, s.d.StreamUsageIn, s.d.StreamUsageOut, s.usage)
+	s.usage = usageAt(doc, s.d.StreamUsageIn, s.d.StreamUsageOut, s.d.StreamUsageCached, s.usage)
 	if s.d.StreamFinish != nil {
 		if v, ok := s.d.StreamFinish.Get(doc); ok {
 			if k, ok := scalarString(v); ok && k != "" {
@@ -243,7 +243,7 @@ func (s *genericStream) end() [][]byte {
 	}
 	var usage *oaUsage
 	if s.usage.Input+s.usage.Output > 0 {
-		usage = &oaUsage{PromptTokens: s.usage.Input, CompletionTokens: s.usage.Output, TotalTokens: s.usage.Input + s.usage.Output}
+		usage = s.usage.oa()
 	}
 	return [][]byte{s.ch.finish(finish, usage), doneFrame}
 }

@@ -34,7 +34,13 @@ var (
 		cel.Variable("header", cel.MapType(cel.StringType, cel.StringType)),
 		cel.Variable("stream", cel.BoolType),
 	)
-	eventEnv = mustEnv(cel.Variable("event", cel.DynType))
+	eventEnv     = mustEnv(cel.Variable("event", cel.DynType))
+	integrityEnv = mustEnv(
+		cel.Variable("usage", cel.MapType(cel.StringType, cel.IntType)),
+		cel.Variable("features", cel.MapType(cel.StringType, cel.DynType)),
+		cel.Variable("target", cel.MapType(cel.StringType, cel.StringType)),
+		cel.Variable("response", cel.MapType(cel.StringType, cel.DynType)),
+	)
 )
 
 func mustEnv(opts ...cel.EnvOption) *cel.Env {
@@ -65,6 +71,28 @@ func CompileRequest(src string) (*Condition, error) { return compile(requestEnv,
 
 // CompileResponse compiles a condition over an upstream response (error rules).
 func CompileResponse(src string) (*Condition, error) { return compile(responseEnv, src) }
+
+// CompileIntegrity compiles an integrity rule over a successful response:
+// usage, features, target and response (see IntegrityVars).
+func CompileIntegrity(src string) (*Condition, error) { return compile(integrityEnv, src) }
+
+// IntegrityVars are the inputs of integrity rules.
+type IntegrityVars struct {
+	// Usage: input, output, cached_input, cache_write (0 when unknown).
+	Usage map[string]int64
+	// Features: images, audios, videos, files, messages (ints) and
+	// stream, json, tools (bools).
+	Features map[string]any
+	// Target: name, provider, model.
+	Target map[string]string
+	// Response: status (int), headers (lower-case keys).
+	Response map[string]any
+}
+
+// EvalIntegrity evaluates an integrity rule.
+func (c *Condition) EvalIntegrity(v IntegrityVars) (bool, error) {
+	return c.eval(map[string]any{"usage": v.Usage, "features": v.Features, "target": orEmpty(v.Target), "response": v.Response})
+}
 
 // CompileEvent compiles a condition over one parsed stream event (`event`).
 func CompileEvent(src string) (*Condition, error) { return compile(eventEnv, src) }

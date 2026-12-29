@@ -216,16 +216,19 @@ type gmResponse struct {
 		Prompt     int `json:"promptTokenCount"`
 		Candidates int `json:"candidatesTokenCount"`
 		Thoughts   int `json:"thoughtsTokenCount"`
+		Cached     int `json:"cachedContentTokenCount"`
 	} `json:"usageMetadata"`
 	ResponseID string          `json:"responseId"`
 	Error      json.RawMessage `json:"error"`
 }
 
-func (r *gmResponse) usage() (in, out int) {
-	if r.UsageMetadata == nil {
-		return 0, 0
+// usage reads usageMetadata: promptTokenCount includes the cached content.
+func (r *gmResponse) usage() Usage {
+	m := r.UsageMetadata
+	if m == nil {
+		return Usage{}
 	}
-	return r.UsageMetadata.Prompt, r.UsageMetadata.Candidates + r.UsageMetadata.Thoughts
+	return Usage{Input: m.Prompt, Output: m.Candidates + m.Thoughts, CachedInput: m.Cached}
 }
 
 func geminiFinish(reason string) string {
@@ -249,9 +252,9 @@ func (geminiFamily) normalize(data []byte, model string) ([]byte, Result) {
 	if len(r.Error) > 0 && string(r.Error) != "null" {
 		return nil, Result{Class: outcome.Unavailable, Detail: "embedded_error"}
 	}
-	in, out := r.usage()
+	u := r.usage()
 	if r.PromptFeedback != nil && r.PromptFeedback.BlockReason != "" {
-		return nil, Result{Class: outcome.ContentFiltered, Detail: "prompt_blocked_" + strings.ToLower(r.PromptFeedback.BlockReason), Usage: Usage{Input: in}}
+		return nil, Result{Class: outcome.ContentFiltered, Detail: "prompt_blocked_" + strings.ToLower(r.PromptFeedback.BlockReason), Usage: Usage{Input: u.Input, CachedInput: u.CachedInput}}
 	}
 	if len(r.Candidates) == 0 {
 		return nil, Result{Class: outcome.InvalidOutput, Detail: "no_candidates"}
@@ -278,7 +281,7 @@ func (geminiFamily) normalize(data []byte, model string) ([]byte, Result) {
 	if len(calls) > 0 && finish == "stop" {
 		finish = "tool_calls"
 	}
-	return completionJSON(r.ResponseID, model, b.String(), calls, finish, in, out), Result{Class: outcome.OK}
+	return completionJSON(r.ResponseID, model, b.String(), calls, finish, u), Result{Class: outcome.OK, Usage: u}
 }
 
 func (geminiFamily) newStream(model string) translator {
@@ -344,8 +347,8 @@ func (s *geminiStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 			finish = "tool_calls"
 		}
 		var usage *oaUsage
-		if in, out := r.usage(); in+out > 0 {
-			usage = &oaUsage{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out}
+		if u := r.usage(); u.Input+u.Output > 0 {
+			usage = u.oa()
 		}
 		frames = append(frames, s.ch.finish(finish, usage))
 		s.finished = true

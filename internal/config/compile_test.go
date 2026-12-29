@@ -468,3 +468,59 @@ scenes:
 		})
 	}
 }
+
+func TestIntegrityAndPricingConfig(t *testing.T) {
+	const doc = `
+schema_version: 1
+dialects:
+  d:
+    extends: openai
+    response: {usage: {input: "$.u.in", output: "$.u.out", cached_input: "$.u.cached"}}
+    integrity: [{name: fingerprint, when: "response.headers['x-backend'] == 'stub'", outcome: unavailable}]
+providers:
+  p: {dialect: d, base_url: "https://up.example.com/v1"}
+targets:
+  t: {provider: p, model: m, pricing: {input_per_mtok: 2, output_per_mtok: 8, cached_input_per_mtok: 0.5}}
+scenes:
+  s:
+    budget_ms: 1000
+    integrity:
+      - {name: media_ingestion, when: "features.images > 0 && usage.input < features.images * 200"}
+    chain: [{name: s1, candidates: [{target: t}]}]
+`
+	snap, err := Load([]byte(doc), "r1", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ir := snap.Scenes["s"].Integrity; len(ir) != 1 || ir[0].Class != "invalid_output" || ir[0].Detail != "media_ingestion" {
+		t.Fatalf("scene integrity %+v", ir)
+	}
+	d := snap.Targets["t"].Provider.Dialect
+	if len(d.Integrity) != 1 || d.Integrity[0].Class != "unavailable" || d.UsageCached == nil {
+		t.Fatalf("dialect %+v", d.Integrity)
+	}
+	pr := snap.Targets["t"].Spec.Pricing
+	if pr.Currency != "USD" || pr.PriceOf("input") != 2 || pr.PriceOf("output") != 8 || pr.PriceOf("cached_input") != -1.5 || pr.PriceOf("cache_write") != 0 {
+		t.Fatalf("pricing %+v", pr)
+	}
+	cases := map[string][2]string{
+		"bad cel":        {"usage.input < features.images * 200", "usage.input < "},
+		"not bool":       {`"features.images > 0 && usage.input < features.images * 200"`, `"usage.input"`},
+		"unknown var":    {"usage.input < features.images * 200", "usage.input < body.size"},
+		"bad outcome":    {"outcome: unavailable", "outcome: timeout"},
+		"bad name":       {"name: media_ingestion", "name: Media-Ingestion"},
+		"duplicate name": {`- {name: media_ingestion, when: "features.images > 0 && usage.input < features.images * 200"}`, `- {name: a, when: "true"}` + "\n      - {name: a, when: \"false\"}"},
+		"cached price":   {"cached_input_per_mtok: 0.5", "cached_input_per_mtok: -1"},
+		"usage path":     {`cached_input: "$.u.cached"`, `cached_input: "u.cached["`},
+	}
+	for name, c := range cases {
+		d := strings.Replace(doc, c[0], c[1], 1)
+		if d == doc {
+			t.Errorf("%s: replacement did not apply", name)
+			continue
+		}
+		if _, err := Load([]byte(d), "r1", 1, "test"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

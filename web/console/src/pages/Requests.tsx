@@ -4,7 +4,7 @@ import { ms, time } from '../format';
 import { useData } from '../hooks';
 import { go, href } from '../router';
 import { Badge, Card, Empty, FleetErrors } from '../ui';
-import { FleetError, Trace } from '../types';
+import { Attempt, FleetError, Trace } from '../types';
 import { resultStatus, TraceTable } from './Scenes';
 
 type FT = Trace & { instance: string };
@@ -72,7 +72,7 @@ function TraceDetail({ t }: { t: FT }) {
             <Row key={i} label={<><span className="hint">{a.stage}</span> <span className="mono">{a.target}</span>{a.key ? <span className="hint"> · {a.key}</span> : null}{a.hedge ? <span className="hint"> · 对冲</span> : null}</>}>
               <div className="lane">
                 <div
-                  title={`${a.outcome}${a.reason ? ' · ' + a.reason : ''}${a.status ? ' · HTTP ' + a.status : ''} · 开始 ${a.start_ms}ms${a.ms ? ' · 耗时 ' + a.ms + 'ms' : ''}${a.ttft_ms ? ' · 首字 ' + a.ttft_ms + 'ms' : ''}`}
+                  title={`${a.outcome}${a.reason ? ' · ' + a.reason : ''}${a.status ? ' · HTTP ' + a.status : ''} · 开始 ${a.start_ms}ms${a.ms ? ' · 耗时 ' + a.ms + 'ms' : ''}${a.ttft_ms ? ' · 首字 ' + a.ttft_ms + 'ms' : ''}${attemptExtra(a)}`}
                   style={{ left: x(a.start_ms), width: x(a.ms || 0), background: a.outcome === 'skipped' ? 'var(--axis)' : outcomeColor(a.outcome) }}
                 />
                 {a.ttft_ms ? <div style={{ left: x(a.start_ms + a.ttft_ms), width: 2, background: 'var(--ink)' }} title={`首字 ${a.ttft_ms}ms`} /> : null}
@@ -101,4 +101,16 @@ function Row({ label, children }: { label: React.ReactNode; children: React.Reac
       {children}
     </>
   );
+}
+
+// attemptExtra is the tooltip tail: tokens, integrity rule, upstream error.
+function attemptExtra(a: Attempt): string {
+  const parts: string[] = [];
+  if (a.tokens) {
+    const t = a.tokens;
+    parts.push(`token 入 ${t.in ?? 0} / 出 ${t.out ?? 0}${t.cached_in ? ' / 缓存命中 ' + t.cached_in : ''}${t.cache_write ? ' / 写缓存 ' + t.cache_write : ''}`);
+  }
+  if (a.integrity) parts.push(`完整性规则 ${a.integrity}`);
+  if (a.error) parts.push(`上游错误 ${[a.error.code, a.error.type, a.error.message].filter(Boolean).join(' ')}`);
+  return parts.map(p => ' · ' + p).join('');
 }

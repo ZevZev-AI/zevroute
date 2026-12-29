@@ -250,9 +250,26 @@ type oaChoiceMessage struct {
 }
 
 type oaUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens        int              `json:"prompt_tokens"`
+	CompletionTokens    int              `json:"completion_tokens"`
+	TotalTokens         int              `json:"total_tokens"`
+	PromptTokensDetails *oaPromptDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+type oaPromptDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// usage converts an OpenAI usage object.
+func (o *oaUsage) usage() Usage {
+	if o == nil {
+		return Usage{}
+	}
+	u := Usage{Input: o.PromptTokens, Output: o.CompletionTokens}
+	if o.PromptTokensDetails != nil {
+		u.CachedInput = o.PromptTokensDetails.CachedTokens
+	}
+	return u
 }
 
 // completionID is used when the upstream returns no response id.
@@ -263,7 +280,7 @@ func completionID(id string) string {
 	return "chatcmpl-zr" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
-func completionJSON(id, model, content string, calls []oaToolCall, finish string, in, out int) []byte {
+func completionJSON(id, model, content string, calls []oaToolCall, finish string, u Usage) []byte {
 	id = completionID(id)
 	msg := oaChoiceMessage{Role: "assistant", ToolCalls: calls}
 	if content != "" || len(calls) == 0 {
@@ -275,7 +292,7 @@ func completionJSON(id, model, content string, calls []oaToolCall, finish string
 		"created": time.Now().Unix(),
 		"model":   model,
 		"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finish}},
-		"usage":   oaUsage{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out},
+		"usage":   u.oa(),
 	})
 	return b
 }

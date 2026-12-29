@@ -299,12 +299,12 @@ func usageFrom(d *config.CDialect, data []byte, cur Usage) Usage {
 	if err != nil {
 		return cur
 	}
-	return usageAt(obj, d.UsageIn, d.UsageOut, cur)
+	return usageAt(obj, d.UsageIn, d.UsageOut, d.UsageCached, cur)
 }
 
 // usageAt reads token counts at in and out (either may be nil) from a
 // document decoded with json.Number.
-func usageAt(obj any, in, out mapping.Path, cur Usage) Usage {
+func usageAt(obj any, in, out, cached mapping.Path, cur Usage) Usage {
 	num := func(p mapping.Path) (int, bool) {
 		if p == nil {
 			return 0, false
@@ -328,6 +328,9 @@ func usageAt(obj any, in, out mapping.Path, cur Usage) Usage {
 	}
 	if n, ok := num(out); ok {
 		cur.Output = n
+	}
+	if n, ok := num(cached); ok {
+		cur.CachedInput = n
 	}
 	return cur
 }

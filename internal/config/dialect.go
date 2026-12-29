@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -51,20 +52,25 @@ type CDialect struct {
 	RespFinish mapping.Path
 	FinishMap  map[string]string
 	UsageOut   mapping.Path
-	RequestID  string
-	Errors     []CErrorRule
-	Models     *ModelsEndpoint
-	ModelsList mapping.Path
-	Plugin     *CPlugin
+	// UsageCached locates prompt tokens served from the upstream's cache
+	// (a part of the input count).
+	UsageCached mapping.Path
+	RequestID   string
+	Errors      []CErrorRule
+	Integrity   []CIntegrity
+	Models      *ModelsEndpoint
+	ModelsList  mapping.Path
+	Plugin      *CPlugin
 	// StreamFormat is sse, ndjson or aws_eventstream.
 	StreamFormat string
 	// StreamText, StreamFinish, StreamUsageIn, StreamUsageOut and StreamDone
 	// read generic_json stream events; StreamText != nil means it streams.
-	StreamText     mapping.Path
-	StreamFinish   mapping.Path
-	StreamUsageIn  mapping.Path
-	StreamUsageOut mapping.Path
-	StreamDone     *mapping.Condition
+	StreamText        mapping.Path
+	StreamFinish      mapping.Path
+	StreamUsageIn     mapping.Path
+	StreamUsageOut    mapping.Path
+	StreamUsageCached mapping.Path
+	StreamDone        *mapping.Condition
 	// SchemaField is where the gemini family puts the response schema
 	// (responseJsonSchema or responseSchema) and Lowering what it does to
 	// it first (nil: sent as given).
@@ -85,6 +91,50 @@ type CErrorRule struct {
 	RetryAfterHeader string
 	KeyCooldown      time.Duration
 	On2xx            bool
+}
+
+// CIntegrity is a compiled integrity rule.
+type CIntegrity struct {
+	Name   string
+	When   *mapping.Condition
+	Class  outcome.Class
+	Detail string
+}
+
+var integrityName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+var integrityOutcomes = map[outcome.Class]bool{outcome.InvalidOutput: true, outcome.Unavailable: true, outcome.ContentFiltered: true}
+
+// compileIntegrity compiles integrity rules; names are unique per list.
+func compileIntegrity(e *errs, where string, rules []IntegrityRule) []CIntegrity {
+	var out []CIntegrity
+	seen := map[string]bool{}
+	for i, r := range rules {
+		rw := fmt.Sprintf("%s integrity[%d]", where, i)
+		if !integrityName.MatchString(r.Name) {
+			e.add("%s: name %q must be lower-case letters, digits or '_' (at most 64)", rw, r.Name)
+		} else if seen[r.Name] {
+			e.add("%s: duplicate name %q", rw, r.Name)
+		}
+		seen[r.Name] = true
+		cond, err := mapping.CompileIntegrity(r.When)
+		if err != nil {
+			e.add("%s: %v", rw, err)
+		}
+		c := outcome.InvalidOutput
+		if r.Outcome != "" {
+			c = outcome.Class(r.Outcome)
+		}
+		if !integrityOutcomes[c] {
+			e.add("%s: outcome must be invalid_output, unavailable or content_filtered", rw)
+		}
+		detail := r.Detail
+		if detail == "" {
+			detail = r.Name
+		}
+		out = append(out, CIntegrity{Name: r.Name, When: cond, Class: c, Detail: detail})
+	}
+	return out
 }
 
 // builtinDialects decodes the embedded catalog once.
@@ -208,6 +258,7 @@ func mergeDialect(p, c Dialect) Dialect {
 	// Parent operations run first; child error rules are checked first.
 	out.Request = append(append([]mapping.OpSpec(nil), p.Request...), c.Request...)
 	out.Errors = append(append([]DialectErrorRule(nil), c.Errors...), p.Errors...)
+	out.Integrity = append(append([]IntegrityRule(nil), c.Integrity...), p.Integrity...)
 	if c.Response != nil {
 		out.Response = c.Response
 	}
@@ -393,6 +444,11 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 					e.add("%s: stream.usage.output: %v", where, err)
 				}
 			}
+			if u.CachedInput != "" {
+				if d.StreamUsageCached, err = mapping.ParsePath(u.CachedInput, false); err != nil {
+					e.add("%s: stream.usage.cached_input: %v", where, err)
+				}
+			}
 		}
 		if st.DoneWhen != "" {
 			if d.StreamDone, err = mapping.CompileEvent(st.DoneWhen); err != nil {
@@ -443,6 +499,11 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 					e.add("%s: usage.output: %v", where, err)
 				}
 			}
+			if u.CachedInput != "" {
+				if d.UsageCached, err = mapping.ParsePath(u.CachedInput, false); err != nil {
+					e.add("%s: usage.cached_input: %v", where, err)
+				}
+			}
 		}
 	}
 	for i, rule := range s.Errors {
@@ -461,6 +522,7 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 		d.Errors = append(d.Errors, CErrorRule{When: cond, Class: c, Detail: rule.Detail, RetryAfterHeader: rule.RetryAfterHeader,
 			KeyCooldown: ms(rule.KeyCooldownMS), On2xx: rule.On2xx})
 	}
+	d.Integrity = compileIntegrity(e, where, s.Integrity)
 	if m := s.ModelsEndpoint; m != nil && !m.Disabled {
 		d.Models = m
 		if !strings.HasPrefix(m.Path, "/") {

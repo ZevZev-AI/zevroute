@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ZevZev-AI/zevroute/internal/breaker"
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/instance"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
@@ -317,5 +318,22 @@ func TestDashboardPrometheusDown(t *testing.T) {
 	o := get[overviewView](t, c, "/api/dashboard/overview")
 	if !o.Prom.Enabled || o.Prom.Error == "" {
 		t.Fatalf("an unreachable Prometheus must be reported, not fail the page: %+v", o.Prom)
+	}
+}
+
+func TestCostsWithCachedTokens(t *testing.T) {
+	cached := 0.5
+	snap := &config.Snapshot{Targets: map[string]*config.CTarget{
+		"t": {Name: "t", Spec: config.Target{Pricing: &config.Pricing{InputPerMTok: 2, OutputPerMTok: 8, CachedInputPerMTok: &cached, Currency: "USD"}}},
+	}}
+	tokens := []Sample{
+		{Labels: map[string]string{"target": "t", "direction": "input"}, Value: 1e6},
+		{Labels: map[string]string{"target": "t", "direction": "cached_input"}, Value: 4e5},
+		{Labels: map[string]string{"target": "t", "direction": "output"}, Value: 1e5},
+	}
+	// 0.6M uncached at 2 + 0.4M cached at 0.5 + 0.1M output at 8.
+	got := costs(tokens, snap, "")[""]
+	if len(got) != 1 || got[0].Amount < 2.199999 || got[0].Amount > 2.200001 {
+		t.Fatalf("costs %+v", got)
 	}
 }

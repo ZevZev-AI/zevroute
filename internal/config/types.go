@@ -378,8 +378,35 @@ type Target struct {
 type Pricing struct {
 	InputPerMTok  float64 `json:"input_per_mtok"`
 	OutputPerMTok float64 `json:"output_per_mtok"`
+	// CachedInputPerMTok prices prompt tokens read from the upstream's
+	// cache, CacheWritePerMTok those written to it (both default to the
+	// input price).
+	CachedInputPerMTok *float64 `json:"cached_input_per_mtok,omitempty"`
+	CacheWritePerMTok  *float64 `json:"cache_write_per_mtok,omitempty"`
 	// Currency labels the prices (default USD).
 	Currency string `json:"currency,omitempty"`
+}
+
+// PriceOf is the price per million tokens of one zevroute_tokens_total
+// direction, as a share of the input price for the cached parts: input
+// counts every prompt token, so cached_input and cache_write carry the
+// difference from the input price.
+func (p *Pricing) PriceOf(direction string) float64 {
+	switch direction {
+	case "output":
+		return p.OutputPerMTok
+	case "cached_input":
+		if p.CachedInputPerMTok != nil {
+			return *p.CachedInputPerMTok - p.InputPerMTok
+		}
+		return 0
+	case "cache_write":
+		if p.CacheWritePerMTok != nil {
+			return *p.CacheWritePerMTok - p.InputPerMTok
+		}
+		return 0
+	}
+	return p.InputPerMTok
 }
 
 // Capabilities describe what a target can serve; used for eligibility.
@@ -429,6 +456,23 @@ type Scene struct {
 	ContextCache *ContextCache `json:"context_cache,omitempty"`
 	// Output checks answers against the caller's JSON Schema.
 	Output *Output `json:"output,omitempty"`
+	// Integrity rules flag successful answers that are not (an upstream
+	// that ignored the media, say); they run after the dialect's own.
+	Integrity []IntegrityRule `json:"integrity,omitempty"`
+}
+
+// IntegrityRule turns a successful response into a failure when its CEL
+// condition holds. Variables: usage (input, output, cached_input,
+// cache_write), features (images, audios, videos, files, messages, stream,
+// json, tools), target (name, provider, model) and response (status,
+// headers).
+type IntegrityRule struct {
+	Name string `json:"name"`
+	When string `json:"when"`
+	// Outcome is invalid_output (default), unavailable or content_filtered.
+	Outcome string `json:"outcome,omitempty"`
+	// Detail is the attempt's reason (default: the rule's name).
+	Detail string `json:"detail,omitempty"`
 }
 
 // Output configures output checks of a scene.
@@ -722,6 +766,7 @@ type Dialect struct {
 	Request        []mapping.OpSpec   `json:"request,omitempty"`
 	Response       *DialectResponse   `json:"response,omitempty"`
 	Errors         []DialectErrorRule `json:"errors,omitempty"`
+	Integrity      []IntegrityRule    `json:"integrity,omitempty"`
 	ModelsEndpoint *ModelsEndpoint    `json:"models_endpoint,omitempty"`
 	Stream         *DialectStream     `json:"stream,omitempty"`
 	// Plugin names a WebAssembly plugin for what the declarative fields
@@ -874,6 +919,9 @@ type DialectResponse struct {
 type UsagePaths struct {
 	Input  string `json:"input,omitempty"`
 	Output string `json:"output,omitempty"`
+	// CachedInput locates prompt tokens served from the upstream's cache,
+	// counted within input.
+	CachedInput string `json:"cached_input,omitempty"`
 }
 
 // DialectErrorRule maps a response to an outcome; the first match wins and

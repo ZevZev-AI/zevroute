@@ -363,7 +363,7 @@ func messagesBody(c Completion, id string) []byte {
 	b, _ := json.Marshal(map[string]any{
 		"id": "msg_" + id, "type": "message", "role": "assistant", "model": c.Model,
 		"content": content, "stop_reason": anStop(c.Finish), "stop_sequence": nil,
-		"usage": map[string]int{"input_tokens": c.InputTokens, "output_tokens": c.OutputTokens},
+		"usage": anUsage(c),
 	})
 	return b
 }
@@ -474,3 +474,13 @@ func (s *anStream) Fail(e GatewayError) []byte {
 }
 
 func (s *anStream) Finished() bool { return s.finish != "" }
+
+// anUsage reports usage in Anthropic's shape, where input_tokens excludes
+// the prompt read from the cache.
+func anUsage(c Completion) map[string]int {
+	u := map[string]int{"input_tokens": c.InputTokens - c.CachedTokens, "output_tokens": c.OutputTokens}
+	if c.CachedTokens > 0 {
+		u["cache_read_input_tokens"] = c.CachedTokens
+	}
+	return u
+}

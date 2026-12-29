@@ -254,12 +254,9 @@ type anResponse struct {
 		Name  string          `json:"name"`
 		Input json.RawMessage `json:"input"`
 	} `json:"content"`
-	StopReason string `json:"stop_reason"`
-	Usage      struct {
-		Input  int `json:"input_tokens"`
-		Output int `json:"output_tokens"`
-	} `json:"usage"`
-	Error *struct {
+	StopReason string  `json:"stop_reason"`
+	Usage      anUsage `json:"usage"`
+	Error      *struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -306,8 +303,22 @@ func (anthropicFamily) normalize(data []byte, model string) ([]byte, Result) {
 			calls = append(calls, tc)
 		}
 	}
-	out := completionJSON(r.ID, model, b.String(), calls, anthropicFinish(r.StopReason), r.Usage.Input, r.Usage.Output)
-	return out, Result{Class: outcome.OK}
+	u := r.Usage.usage()
+	out := completionJSON(r.ID, model, b.String(), calls, anthropicFinish(r.StopReason), u)
+	return out, Result{Class: outcome.OK, Usage: u}
+}
+
+// anUsage is Anthropic's usage block: input_tokens excludes the cached
+// prompt, which is reported apart.
+type anUsage struct {
+	Input       int `json:"input_tokens"`
+	Output      int `json:"output_tokens"`
+	CacheRead   int `json:"cache_read_input_tokens"`
+	CacheCreate int `json:"cache_creation_input_tokens"`
+}
+
+func (a anUsage) usage() Usage {
+	return Usage{Input: a.Input + a.CacheRead + a.CacheCreate, Output: a.Output, CachedInput: a.CacheRead, CacheWrite: a.CacheCreate}
 }
 
 func (anthropicFamily) newStream(model string) translator {
@@ -315,22 +326,22 @@ func (anthropicFamily) newStream(model string) translator {
 }
 
 type anthropicStream struct {
-	ch       *chunker
-	begun    bool
-	refused  bool
-	tools    map[int]int // content block index -> tool call index
-	inTokens int
+	ch      *chunker
+	begun   bool
+	refused bool
+	tools   map[int]int // content block index -> tool call index
+	tokens  Usage
 }
+
+func (s *anthropicStream) usage() Usage { return s.tokens }
 
 func (s *anthropicStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 	var e struct {
 		Type    string `json:"type"`
 		Index   int    `json:"index"`
 		Message struct {
-			ID    string `json:"id"`
-			Usage struct {
-				Input int `json:"input_tokens"`
-			} `json:"usage"`
+			ID    string  `json:"id"`
+			Usage anUsage `json:"usage"`
 		} `json:"message"`
 		ContentBlock struct {
 			Type string `json:"type"`
@@ -344,9 +355,7 @@ func (s *anthropicStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 			PartialJSON string `json:"partial_json"`
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
-		Usage struct {
-			Output int `json:"output_tokens"`
-		} `json:"usage"`
+		Usage *anUsage `json:"usage"`
 		Error struct {
 			Type string `json:"type"`
 		} `json:"error"`
@@ -357,7 +366,7 @@ func (s *anthropicStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 	switch e.Type {
 	case "message_start":
 		s.ch.id = e.Message.ID
-		s.inTokens = e.Message.Usage.Input
+		s.tokens = e.Message.Usage.usage()
 	case "content_block_start":
 		switch e.ContentBlock.Type {
 		case "text":
@@ -391,8 +400,17 @@ func (s *anthropicStream) event(ev sseEvent) ([][]byte, *Result, bool) {
 		if e.Delta.StopReason == "refusal" && !s.begun {
 			s.refused = true
 		}
-		usage := &oaUsage{PromptTokens: s.inTokens, CompletionTokens: e.Usage.Output, TotalTokens: s.inTokens + e.Usage.Output}
-		return [][]byte{s.ch.finish(anthropicFinish(e.Delta.StopReason), usage)}, nil, false
+		if e.Usage != nil {
+			// message_delta carries the final output count (and, on some
+			// versions, the input counts again).
+			s.tokens.Output = e.Usage.Output
+			if e.Usage.Input+e.Usage.CacheRead+e.Usage.CacheCreate > 0 {
+				out := s.tokens.Output
+				s.tokens = e.Usage.usage()
+				s.tokens.Output = out
+			}
+		}
+		return [][]byte{s.ch.finish(anthropicFinish(e.Delta.StopReason), s.tokens.oa())}, nil, false
 	case "message_stop":
 		return [][]byte{doneFrame}, nil, true
 	case "error":

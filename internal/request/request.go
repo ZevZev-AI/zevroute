@@ -40,6 +40,10 @@ type Features struct {
 	// PartMIME marks requests whose media parts carry mime_type, which the
 	// gateway reads and removes before OpenAI-family upstreams.
 	PartMIME bool
+	// Media counts content parts by modality (image, audio, video, file)
+	// and Messages the messages, for integrity rules.
+	Media    map[string]int
+	Messages int
 }
 
 // ModalityList returns modalities sorted, for traces.
@@ -227,6 +231,7 @@ func Parse(data []byte) (*Request, error) {
 	if err := json.Unmarshal(body["messages"], &messages); err != nil || len(messages) == 0 {
 		return nil, invalid("messages must be a non-empty array")
 	}
+	f.Messages = len(messages)
 	for _, m := range messages {
 		if len(m.Content) == 0 || m.Content[0] != '[' {
 			continue
@@ -250,15 +255,23 @@ func Parse(data []byte) (*Request, error) {
 					f.PartMIME = true
 				}
 			}
+			mod := ""
 			switch p.Type {
 			case "image_url", "image":
-				f.Modalities["image"] = true
+				mod = "image"
 			case "input_audio", "audio", "audio_url":
-				f.Modalities["audio"] = true
+				mod = "audio"
 			case "video_url", "video":
-				f.Modalities["video"] = true
+				mod = "video"
 			case "file":
-				f.Modalities["file"] = true
+				mod = "file"
+			}
+			if mod != "" {
+				f.Modalities[mod] = true
+				if f.Media == nil {
+					f.Media = map[string]int{}
+				}
+				f.Media[mod]++
 			}
 		}
 	}

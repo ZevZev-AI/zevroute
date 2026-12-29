@@ -53,6 +53,20 @@ type Behavior struct {
 	// NoAudio and NoVideo answer 400 to requests carrying audio or video.
 	NoAudio bool `json:"no_audio,omitempty"`
 	NoVideo bool `json:"no_video,omitempty"`
+	// PromptTokens overrides the reported prompt tokens (default 10) and
+	// Cached reports that many of them as read from the prompt cache, in
+	// each protocol's own fields (OpenAI streams then end with a usage
+	// chunk).
+	PromptTokens int `json:"prompt_tokens,omitempty"`
+	Cached       int `json:"cached,omitempty"`
+}
+
+// prompt is the reported prompt token count.
+func (b Behavior) prompt() int {
+	if b.PromptTokens > 0 {
+		return b.PromptTokens
+	}
+	return 10
 }
 
 // Server is the mock upstream.
@@ -444,12 +458,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	text, _ := json.Marshal(content)
 	switch proto {
 	case openai:
-		fmt.Fprintf(w, `{"id":"mock","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, body.Model, text)
+		fmt.Fprintf(w, `{"id":"mock","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%s},"finish_reason":"stop"}],"usage":%s}`, body.Model, text, b.oaUsage())
 	case anthropic:
-		fmt.Fprintf(w, `{"id":"msg_mock","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":%s}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`, body.Model, text)
+		// input_tokens excludes the cached part on this protocol.
+		fmt.Fprintf(w, `{"id":"msg_mock","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":%s}],"stop_reason":"end_turn","usage":{"input_tokens":%d,"output_tokens":5,"cache_read_input_tokens":%d}}`, body.Model, text, b.prompt()-b.Cached, b.Cached)
 	case gemini:
-		fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":%s}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5},"responseId":"gm_mock"}`, text)
+		fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":%s}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":%d,"candidatesTokenCount":5,"cachedContentTokenCount":%d},"responseId":"gm_mock"}`, text, b.prompt(), b.Cached)
 	}
+}
+
+func (b Behavior) oaUsage() string {
+	return fmt.Sprintf(`{"prompt_tokens":%d,"completion_tokens":5,"total_tokens":%d,"prompt_tokens_details":{"cached_tokens":%d}}`, b.prompt(), b.prompt()+5, b.Cached)
 }
 
 func (s *Server) generic(w http.ResponseWriter, r *http.Request) {
@@ -681,7 +700,7 @@ func (s *Server) stream(rw http.ResponseWriter, r *http.Request, proto protocol,
 		return
 	}
 	if proto == anthropic {
-		fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"model\":%q,\"usage\":{\"input_tokens\":10}}}\n\n", model)
+		fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"model\":%q,\"usage\":{\"input_tokens\":%d,\"cache_read_input_tokens\":%d}}}\n\n", model, b.prompt()-b.Cached, b.Cached)
 		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
 		fmt.Fprint(w, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
 		_ = rc.Flush()
@@ -712,12 +731,15 @@ func (s *Server) stream(rw http.ResponseWriter, r *http.Request, proto protocol,
 			if i == chunks-1 {
 				finish = `,"finishReason":"STOP"`
 			}
-			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":%s}]}%s}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":%d}}\r\n\r\n", piece, finish, i+1)
+			fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":%s}]}%s}],\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"cachedContentTokenCount\":%d}}\r\n\r\n", piece, finish, b.prompt(), i+1, b.Cached)
 		}
 		_ = rc.Flush()
 	}
 	switch proto {
 	case openai:
+		if b.Cached > 0 || b.PromptTokens > 0 {
+			fmt.Fprintf(w, "data: {\"id\":\"mock\",\"model\":%q,\"choices\":[],\"usage\":%s}\n\n", model, b.oaUsage())
+		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	case anthropic:
 		fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
