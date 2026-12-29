@@ -62,6 +62,12 @@ type Call struct {
 	// Integrity are the scene's integrity rules, checked after the
 	// dialect's on successful chat responses.
 	Integrity []config.CIntegrity
+	// Priority is the request's effective priority level, sent upstream as
+	// the target's tier value when it has one.
+	Priority string
+	// ResponseModel, when set, replaces the model name in the answer
+	// (scene response.model: logical).
+	ResponseModel string
 }
 
 // OutputCheck is the scene's output schema check for one request.
@@ -142,6 +148,10 @@ type Result struct {
 	// Integrity names the integrity rule that matched; on a stream (already
 	// delivered) it is recorded without changing the class.
 	Integrity string
+	// Tier is the tier value sent upstream; TrafficType what the upstream
+	// reported serving the request with.
+	Tier        string
+	TrafficType string
 }
 
 // family adapts one upstream protocol.
@@ -211,9 +221,14 @@ func hasAny(s string, hints []string) bool {
 
 // Do performs the attempt. parent is the caller's context; ctx carries the
 // attempt deadline.
-func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWriter) Result {
+func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWriter) (res Result) {
 	start := time.Now()
 	stream := call.Req.Features.Stream
+	var tier, traffic string
+	defer func() {
+		// Every attempt records the tier it asked for, failures included.
+		res.Tier, res.TrafficType = tier, traffic
+	}()
 	rd, err := Render(call)
 	if err != nil {
 		// A request this dialect cannot express is skipped, not terminal:
@@ -222,6 +237,17 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	}
 	fam, d := rd.fam, rd.dialect
 	call.Model = rd.Model
+	tier = rd.Tier
+	commit := call.Commit
+	call.Commit = func(h http.Header) {
+		if commit != nil {
+			commit(h)
+		}
+		h.Set("X-ZR-Upstream-Model", rd.Model)
+		if traffic != "" {
+			h.Set("X-ZR-Upstream-Traffic-Type", traffic)
+		}
+	}
 	if isEmbed(call) {
 		stream = false
 	}
@@ -294,6 +320,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	if d != nil && d.RequestID != "" {
 		upstreamID = resp.Header.Get(d.RequestID)
 	}
+	if d != nil && d.Priority != nil && d.Priority.TrafficHeader != "" {
+		traffic = safeTraffic(resp.Header.Get(d.Priority.TrafficHeader))
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		ttft := firstByte()
@@ -317,6 +346,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 		tr := fam.newStream(call.Model)
 		if p := c.plugin(d, "transform_response"); p != nil {
 			tr = &pluginStream{translator: tr, c: c, ctx: ctx, p: p, headers: flat(resp.Header)}
+		}
+		if call.ResponseModel != "" {
+			tr = &modelStream{translator: tr, model: call.ResponseModel}
 		}
 		r := c.stream(parent, resp, tr, call, w, firstByte)
 		if ur, ok := tr.(usageReporter); ok && r.Committed {
@@ -353,6 +385,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	if r, ok := applyRules(d, resp.StatusCode, resp.Header, data, false, true); ok {
 		r.TTFT, r.UpstreamID = ttft, upstreamID
 		return r
+	}
+	if traffic == "" && d != nil && d.Priority != nil && d.Priority.TrafficField != nil {
+		traffic = trafficAt(data, d.Priority.TrafficField)
 	}
 	var normalized []byte
 	var r Result
@@ -392,6 +427,9 @@ func (c *Client) Do(parent, ctx context.Context, call Call, w http.ResponseWrite
 	}
 	if isEmbed(call) && d != nil && (d.UsageIn != nil || d.UsageOut != nil || d.UsageCached != nil) {
 		r.Usage = usageFrom(d, data, r.Usage)
+	}
+	if call.ResponseModel != "" {
+		normalized = withModel(normalized, call.ResponseModel)
 	}
 	call.Commit(w.Header())
 	w.Header().Set("Content-Type", "application/json")

@@ -1,3 +1,6 @@
 description: OpenAI Chat Completions and compatible APIs (most vendors, aggregators, resellers, vLLM, SGLang).
 family: openai
 models_endpoint: {path: /models, list: "$.data[*].id"}
+# Tier values (e.g. batch: flex, critical: priority) are opted into with
+# priority_values on the provider or target.
+priority: {field: "$.service_tier", traffic_field: "$.service_tier"}

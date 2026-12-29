@@ -21,7 +21,7 @@ func (s *Server) planOnly(w http.ResponseWriter, snap *config.Snapshot, plan *pl
 	trace := telemetry.Trace{
 		RequestID: f.RequestID, Time: start, Scene: f.Scene, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches,
 		Caller: f.Caller, Release: snap.Release, Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(ModePlanOnly),
-		Result: "planned", FallbackLayer: "none", TotalMS: s.Now().Sub(start).Milliseconds(),
+		Priority: plan.Priority, Result: "planned", FallbackLayer: "none", TotalMS: s.Now().Sub(start).Milliseconds(),
 	}
 	if sum.First != "" {
 		trace.Attempts = []telemetry.Attempt{{Stage: firstStage(sum), Target: sum.First, Outcome: "planned"}}

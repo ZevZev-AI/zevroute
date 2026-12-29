@@ -141,7 +141,9 @@ Provider 1──* Target *──* Stage *──1 Chain *──1 Scene
 | `budget_ms` | 场景总预算（绝对截止时间的上限）；调用方 `X-ZR-Deadline` 只能缩短不能延长 |
 | `contract` | 允许的输入模态、是否要求结构化输出（JSON Schema）、是否流式；用于请求校验与输出校验 |
 | `replay` | `full` / `definite_only` / `pre_submit_only`，见 §4.4 |
-| `priority` | 准入优先级：`critical` / `standard` / `batch` |
+| `priority` | 准入优先级：`critical` / `standard` / `batch`。实现说明（M21）：调用方可用 `X-ZR-Priority` 指定本次请求的级别，上限为 `priority`（含规则覆盖后的值）与 `max_priority` 中较高者，越级按上限处理，未知值 400。生效级别用于准入、经方言 `priority` 发往上游（§2.8），并回显在 `X-ZR-Priority-Effective` 与 trace `priority` |
+| `max_priority` | `X-ZR-Priority` 可请求的最高级别（默认等于 `priority`），见上 |
+| `response` | `{model: upstream \| logical}`。实现说明（M21）：默认 `upstream`，即上游回答的模型名，与 M20 及之前的行为一致；`logical` 改写为请求的 `model`（缓冲体、每个流式 chunk、Embedding；兼容入口随之变化），请求未带 `model` 时不改。上游名总在 `X-ZR-Upstream-Model` 头里 |
 | `callers` | 允许调用的调用方（可选，按 token/身份匹配） |
 | `routing_key` | 粘性分桶键：`request_id`（默认）/ `header:X-ZR-Route-Key`（例如按用户粘性做 A/B） |
 | `salt` | 分桶盐；改盐 = 全量重新分桶。**显式字段**，不再是隐式写死的命名空间前缀 |
@@ -217,6 +219,7 @@ chain:
 - 一个 Provider 可挂多把 Key：`[{ref, weight}]`，可按 `schedules` 在 busy/idle 时段使用不同 Key 组。
 - **Key 级冷却**：某 Key 返回 429/401/403 时只冷却这把 Key（带 `Retry-After` 则尊重），同 Provider 其余 Key 继续服务 —— 这是 §4 中的 L3。
 - 日志/trace 只记录 Key 别名，不记录值。
+- 实现说明（M21）：provider 配了 `key_base_url_hosts` 时，凭据值可以是 `{"key", "base_url"}`，用这把 Key 的请求发往 `base_url`（每次请求解析，Key 与地址一起轮换）。`base_url` 必须是 http(s)、不带用户信息 / 查询 / 片段，主机为 provider `base_url` 的主机或列表中的一项；provider 是 https 时不能降为 http。不满足的 Key 视为不可解析，池里其他 Key 继续服务。模型列表与显式上下文缓存也用这把 Key 的地址，缓存键随地址区分。没配列表时 JSON 值原样作为凭据。
 
 ### 2.7 Scene Rules（场景内匹配规则）
 
@@ -294,9 +297,10 @@ dialects:
 | `endpoint` | 路径模板（非流式 / 流式分别声明），可用 `{model}`、`{api_version}` 等变量 |
 | `auth` | 内置鉴权方式：Bearer、自定义头、查询参数、Basic、云厂商签名（SigV4）、服务账号 OAuth（自动换取并缓存短期令牌）、Azure 风格（key + api-version）；凭据值来自 §2.6 凭据池。实现说明（M7）：服务账号为 `service_account`（JSON 密钥文件 → RS256 JWT bearer 断言，RFC 7523）与 `client_credentials`（client id + secret，`client_auth: body` 或 `basic`），可配 `token_url`（可用方言变量）、`scope`、`audience`；token 按"凭据 + token 地址 + scope"缓存，同一份凭据同时只有一次换取，剩余寿命 1/5（10 秒 ~ 5 分钟）时提前刷新，刷新失败而旧 token 未过期时继续使用。换取被拒（4xx）记 `upstream_auth`（冷却凭据并换 Key，30 秒内不重试），授权服务器 429 记 `overloaded`，不可达或 5xx 记 `connect_failed`（请求未发往模型上游）；trace 只记 OAuth 错误码。M9 内置 `sigv4`（`service`、`region` 可用方言变量；凭据为访问密钥对，可带会话令牌）：在插件钩子之后对最终请求签名，请求体含暂存媒体时流式计算 SHA-256；非 S3 服务按 AWS 规则对路径段严格编码后二次编码签名；凭据格式错误记 `upstream_auth` 且不发出。与对象存储共用 `internal/sigv4` |
 | `model` | 模型名模板（加前缀、换命名空间） |
-| `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件 |
+| `request` / `response` | 有序映射操作：`set` / `default` / `rename` / `move` / `delete` / `map`（枚举转换）/ `template`；可带 CEL 条件。实现说明（M21）：`gemini` 协议族在映射操作和原生参数之后清理最终请求体：去掉只有 `text: ""` 的 part、因此变空的 content，以及只剩空 part 的 `systemInstruction`；带其他字段（如 `thoughtSignature`）的 part 保留 |
 | `stream` | `sse`（OpenAI / Messages / Gemini 三种事件结构内置）/ `ndjson`；可声明增量文本、用量、结束条件的位置。实现说明（M9）：`format: aws_eventstream` 读取 AWS 二进制事件流（校验 prelude 与消息 CRC32，事件载荷直接或经 `bytes` 字段 base64 携带协议族事件，异常转换为协议族错误事件：限流类为 `overloaded`，其余为 `unavailable`）；M11 实现 `format: ndjson`（每个非空行一个 JSON 事件，单行上限 16MiB；三大协议族每行是该协议族的事件，`generic_json` 每行是一个流事件），以及 `generic_json` 的流字段位置：`text`（增量文本，必填）、`finish_reason`（经 `response.finish_map`）、`usage`（取最后值）、`done_when`（CEL，变量 `event` 为当前事件，缺字段视为未结束）。结束判定依次为 `done_when`、结束原因、EOF；声明了结束标记却先到 EOF 记断流。首个文本前的 `error` 事件按内容分为 `overloaded` / `content_filtered` / `unavailable` 并兜底 |
 | `schema_lowering` | 发往上游前改写调用方的响应 schema（`openai` / `gemini` 协议族）。实现说明（M16）：`ops` 可选 `drop_unique_items`、`nullable_union`（`type: [T, "null"]` 与 `anyOf/oneOf [S, {type: null}]` → `T` + `nullable: true`）、`strip_null_enum`、`numeric_enum_to_range`（全数字 `enum` → `minimum` / `maximum`），`drop_keywords` 删除任意关键字（不能删 `type` / `properties` / `items`）；只沿子 schema 递归，属性名与 `enum` / `const` 的值不会被当成关键字。`gemini` 协议族可设 `field: responseSchema`（默认 `responseJsonSchema`），降级后仍含 `additionalProperties` 的 schema 一律放进 `responseJsonSchema`。输出校验始终用原 schema。内置方言不带默认降级 |
+| `priority` | 优先级档位：`header` 或 `field`（二选一）承载档位值，`values` 为级别 → 档位值，`traffic_header` / `traffic_field` 读上游回报的流量类型。实现说明（M21）：档位值按 target `priority_values` → provider `priority_values` → 方言 `values` 取第一个有值的；没有值不发送。`field` 在映射操作之后写入，不作用于 Embedding。`traffic_field` 只在缓冲响应上读；流式只读 `traffic_header`。内置 `openai` / `anthropic`（`service_tier`）与 `vertex-gemini`（`X-Vertex-AI-LLM-Request-Type`）只声明位置，不带档位值。attempt 记录 `tier` 与 `traffic_type`，后者通过 `X-ZR-Upstream-Traffic-Type` 回显 |
 | `errors` | 状态码 + 响应头 + 响应体 → Outcome 的有序规则（含"HTTP 200 但响应体里是错误"的识别），`retry_after` 来源 |
 | `rate_limit_headers` | 解析剩余额度头，提前冷却（可选） |
 | `media` | 渠道接受的媒体形式与大小上限，决定预处理输出（§8.3） |

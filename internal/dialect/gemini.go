@@ -1,6 +1,7 @@
 package dialect
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/mapping"
 	"github.com/ZevZev-AI/zevroute/internal/outcome"
 	jsonschema "github.com/ZevZev-AI/zevroute/internal/schema"
 )
@@ -449,4 +451,56 @@ func or(a, b string) string {
 		return a
 	}
 	return b
+}
+
+var emptyText = []byte(`"text":""`)
+
+// dropEmptyGeminiParts removes parts that are only an empty text from the
+// final body (native fields and dialect operations included), contents
+// left without parts, and a systemInstruction left without parts: the API
+// rejects empty text parts.
+func dropEmptyGeminiParts(body []byte) ([]byte, error) {
+	if !bytes.Contains(body, emptyText) {
+		return body, nil
+	}
+	obj, err := mapping.DecodeObject(body)
+	if err != nil {
+		return body, nil // not ours to judge; send as rendered
+	}
+	changed := false
+	clean := func(c map[string]any) bool {
+		ps, ok := c["parts"].([]any)
+		if !ok {
+			return true
+		}
+		kept := ps[:0:0]
+		for _, p := range ps {
+			if m, ok := p.(map[string]any); ok && len(m) == 1 && m["text"] == "" {
+				changed = true
+				continue
+			}
+			kept = append(kept, p)
+		}
+		c["parts"] = kept
+		return len(kept) > 0
+	}
+	if si, ok := obj["systemInstruction"].(map[string]any); ok && !clean(si) {
+		delete(obj, "systemInstruction")
+		changed = true
+	}
+	if cs, ok := obj["contents"].([]any); ok {
+		kept := cs[:0:0]
+		for _, c := range cs {
+			if m, ok := c.(map[string]any); ok && !clean(m) {
+				changed = true
+				continue
+			}
+			kept = append(kept, c)
+		}
+		obj["contents"] = kept
+	}
+	if !changed {
+		return body, nil
+	}
+	return json.Marshal(obj)
 }

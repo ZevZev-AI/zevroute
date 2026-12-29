@@ -524,3 +524,63 @@ scenes:
 		}
 	}
 }
+
+func TestCompatConfig(t *testing.T) {
+	const doc = `
+schema_version: 1
+dialects:
+  d:
+    extends: openai
+    priority: {header: X-Tier, values: {batch: flex}, traffic_header: X-Traffic}
+providers:
+  p: {dialect: d, base_url: "https://up.example.com/v1", key_base_url_hosts: ["eu.example.com", "10.0.0.1:8443"], priority_values: {critical: priority}}
+  q: {dialect: openai, base_url: "https://up.example.com/v1"}
+  g: {dialect: gemini, base_url: "https://up.example.com/v1beta"}
+targets:
+  t: {provider: p, model: m, priority_values: {batch: dedicated}}
+  u: {provider: q, model: m}
+  w: {provider: g, model: m}
+scenes:
+  s:
+    budget_ms: 1000
+    max_priority: critical
+    response: {model: logical}
+    chain: [{name: s1, candidates: [{target: t}]}]
+`
+	snap, err := Load([]byte(doc), "r1", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := snap.Scenes["s"]
+	if !s.LogicalModel || s.MaxPriority != "critical" {
+		t.Fatalf("scene %+v", s)
+	}
+	tg := snap.Targets["t"]
+	if tg.TierValue("batch") != "dedicated" || tg.TierValue("critical") != "priority" || tg.TierValue("standard") != "" {
+		t.Fatalf("tiers %q %q", tg.TierValue("batch"), tg.TierValue("critical"))
+	}
+	if p := snap.Targets["u"].Provider.Dialect.Priority; p == nil || p.Field == nil || p.TrafficField == nil {
+		t.Fatalf("built-in openai priority %+v", p)
+	}
+	cases := map[string][2]string{
+		"response model":   {"model: logical", "model: alias"},
+		"max priority":     {"max_priority: critical", "max_priority: urgent"},
+		"level":            {"values: {batch: flex}", "values: {slow: flex}"},
+		"tier value":       {"values: {batch: flex}", `values: {batch: "a b"}`},
+		"header and field": {"header: X-Tier,", `header: X-Tier, field: "$.tier",`},
+		"sensitive header": {"header: X-Tier,", "header: Authorization,"},
+		"values nowhere":   {"header: X-Tier, ", ""},
+		"host":             {`"eu.example.com"`, `"https://eu.example.com"`},
+		"target values":    {"w: {provider: g, model: m}", "w: {provider: g, model: m, priority_values: {batch: x}}"},
+	}
+	for name, c := range cases {
+		d := strings.Replace(doc, c[0], c[1], 1)
+		if d == doc {
+			t.Errorf("%s: replacement did not apply", name)
+			continue
+		}
+		if _, err := Load([]byte(d), "r1", 1, "test"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

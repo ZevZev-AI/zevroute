@@ -1,11 +1,11 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：M16–M20 已完成，M21 起规划中。M1–M20 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16–M21 已完成。M1–M21 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
 
-M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、影子与发布治理的主干。对照生产网关近期的演进，剩下的缺口集中在五类：
+M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、影子与发布治理的主干。对照生产网关近期的演进，剩下的缺口集中在六类：
 
 | 类别 | 现状 | 缺口 |
 |---|---|---|
@@ -15,6 +15,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 | 份额溢出 | M18 已补：`spillover_max_depth` | — |
 | 媒体前置检查 | M19 已补：`probe_size`、`public_https`、`rehost_hosts`、`original_refs_hosts` | — |
 | 计量与错误脱敏 | M20 已补：缓存 token、`integrity`、用量事件、错误摘要 | — |
+| 兼容性小项 | M21 已补：`response.model`、Gemini 空 part 清理、优先级档位、Key 与地址一起轮换 | — |
 
 原则不变：
 
@@ -117,14 +118,33 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ---
 
-## M21：兼容性小项
+## M21：兼容性小项（已完成）
 
-| 项 | 说明 |
+落地内容（细节见 README「响应模型名与优先级档位」「托管密钥」、design.md §2.6 / §2.8 / §2.3）：
+
+| 项 | 落地 |
 |---|---|
-| 响应里的 model 字段 | 增加 `response.model: logical | upstream`（默认 `logical`，先核实当前行为）；upstream 模型名放在 `X-ZR-Upstream-Model` 头 |
-| Gemini 空内容清理 | 原生 Gemini 请求去掉空 text part，以及只含空 part 的 `systemInstruction` |
-| 优先级档位 | 入口头 `X-ZR-Priority` 映射到 Target `class` / 方言头；响应回显 `X-ZR-Priority-Effective` 和上游返回的流量类型 |
-| Key 与地址一起轮换 | 托管 secret 可以是 `{key, base_url}` 结构，每个请求解析；`base_url` 只能是 Release 中该 provider 允许的 host 之一 |
+| 响应里的 model 字段 | 场景 `response.model: upstream \| logical`；上游模型名总在 `X-ZR-Upstream-Model` 头 |
+| Gemini 空内容清理 | `gemini` 协议族的最终请求体去掉空 text part、变空的 content、只剩空 part 的 `systemInstruction` |
+| 优先级档位 | `X-ZR-Priority` → 方言 `priority`（头或字段）+ provider / target `priority_values`；回显 `X-ZR-Priority-Effective` 与 `X-ZR-Upstream-Traffic-Type` |
+| Key 与地址一起轮换 | provider `key_base_url_hosts`；凭据值 `{key, base_url}`，每次请求解析 |
+
+与规划的差异：
+
+- **model 默认值是 `upstream`**，规划写的是 `logical`。核实后，当前行为是返回上游名：OpenAI 协议族原样透传，转译协议族也填上游名。默认改成 `logical` 会让已有调用方看到的 `model` 变掉，所以默认保持现状，需要时按场景打开。
+- **Target `class` 没有单独做**：用 target 上的 `priority_values` 覆盖档位值来表达（例如预置吞吐量的 target 把 `critical` 映射成 `dedicated`）。路由上不按档位挑 target。
+- **`X-ZR-Priority` 不能越级升**：上限是场景 `priority` 与新增的 `max_priority` 中较高者。生效的级别也用于准入排队。
+- **内置方言只声明档位位置，不带档位值**：`service_tier=priority` 这类档位会改变计费，必须显式配置。
+- **流式响应的流量类型只从响应头读**：流量类型在响应体里的上游（OpenAI、Vertex）流式时拿不到，因为响应头在第一个内容帧前就已发出。
+- `base_url` 的约束比规划多两条：不能从 https 降为 http；provider 自己 `base_url` 的主机总是允许。
+- `zrctl import` 的对齐报告不在本仓库：具体转译器在私有仓库，本仓库只提供通用框架，字段状态由转译器自己报告。
+
+验收：
+
+- e2e 覆盖两种 model 模式（缓冲、流式、Gemini 转译、`/v1/messages` 入口）。
+- 优先级：降级、越级被限、`max_priority` 放开、未知值 400、头与字段两种承载、target 覆盖、流量类型（字段与头）。
+- Gemini 清理：经方言映射写入的空 `systemInstruction` 被去掉。
+- Key 地址：请求发往 Key 的地址；不在白名单内的地址使 Key 不可用；池里其他 Key 继续服务。
 
 ---
 
@@ -135,9 +155,9 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 | M16 | — | 大 | 已完成 |
 | M17 | — | 中 | 已完成 |
 | M18 | M17（作用域落地后再加衰减） | 中 | 已完成 |
-| M19 | — | 中 | |
-| M20 | M16（完整性规则复用输出校验的 outcome 路径） | 中 | |
-| M21 | — | 小 | 可以穿插在任意里程碑之间 |
+| M19 | — | 中 | 已完成 |
+| M20 | M16（完整性规则复用输出校验的 outcome 路径） | 中 | 已完成 |
+| M21 | — | 小 | 已完成 |
 
 每个里程碑统一要求：
 

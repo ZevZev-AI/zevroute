@@ -1,3 +1,6 @@
 description: Anthropic Messages API.
 family: anthropic
 models_endpoint: {path: /models, list: "$.data[*].id"}
+# Tier values (e.g. batch: standard_only) are opted into with
+# priority_values on the provider or target.
+priority: {field: "$.service_tier", traffic_field: "$.usage.service_tier"}

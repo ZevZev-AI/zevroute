@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)，后续里程碑见 [docs/roadmap.md](docs/roadmap.md)。
 
-> 状态：**M20**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M21**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -116,7 +116,7 @@ Provider 的 `dialect` 决定网关如何与上游通信。方言 = **协议族*
 | `gemini` | `{base_url}/models/{model}:generateContent`（流式为 `:streamGenerateContent?alt=sse`，Embedding 为 `:batchEmbedContents`） | `x-goog-api-key` |
 | `generic_json` | 方言的 `endpoint.path`（必填） | `Authorization: Bearer` |
 
-`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。
+`anthropic` 与 `gemini` 会把请求（system、多模态内容、工具调用与工具结果、`tool_choice`、`max_tokens`、`stop`、JSON 输出）转成上游格式，再把响应和流式事件转回 OpenAI 的 `chat.completion` / `chat.completion.chunk`。同一条兜底链可以跨协议切换。原生参数通过 `zr_native` 传入，只有 Target 的 `native` 白名单允许才会生效：`thinking_budget` 会映射为 Anthropic 的 `thinking` 和 Gemini 的 `thinkingConfig`，`media_resolution` 会映射为 Gemini 的 `mediaResolution`，其余参数原样放到上游请求体顶层。某个协议表达不了的请求内容（例如向 Anthropic 发音频）会跳过该目标，交给链上的下一个候选。发给 `gemini` 协议族的最终请求体（含原生参数和方言映射的结果）会去掉只有空文本的 part、因此变空的 content，以及只剩空 part 的 `systemInstruction`，因为上游会拒绝空文本。带其他字段的 part（例如 `thoughtSignature`）保留。
 
 内置方言（[catalog/dialects](catalog/dialects)，`zrctl dialect list` 查看）：
 
@@ -507,6 +507,54 @@ zevroute serve ... --usage-webhook https://billing.internal/v1/usage --usage-web
   - 邮箱；
   - 引号里 24 个字符以上的片段（上游经常在这里回显请求内容）。
 - 摘要进 trace、日志和 OTel；原始错误体不落盘。拉取上游模型列表的错误信息也按同一规则脱敏。
+
+## 响应模型名与优先级档位
+
+### 响应里的 model
+
+场景的 `response.model` 决定返回给调用方的 `model` 字段：
+
+```yaml
+scenes:
+  chat:
+    response: {model: logical}   # upstream（默认）/ logical
+```
+
+- `upstream`（默认）：上游实际回答的模型名，和以往一样。
+- `logical`：调用方请求里写的 `model`。缓冲响应、流式的每个 chunk、Embedding，以及 `/v1/messages`、`/v1/responses` 入口都会改写。请求里没写 `model` 时仍返回上游名。
+- 不论哪种模式，上游模型名都在响应头 `X-ZR-Upstream-Model` 里。
+
+### 优先级档位
+
+调用方用请求头 `X-ZR-Priority: critical | standard | batch` 指定这次请求的优先级。
+
+- **只能降，不能越级升**：上限是场景的 `priority`（默认 `standard`）和 `max_priority` 中较高的一个，超过上限按上限处理；不认识的值返回 400。
+- 生效的级别同时用于准入排队，并在响应头 `X-ZR-Priority-Effective`、trace 的 `priority` 里回显。
+- 级别映射到上游档位，靠方言的 `priority` 块和 provider / target 的 `priority_values`（target 覆盖 provider，provider 覆盖方言）：
+
+```yaml
+dialects:
+  my-vendor:
+    extends: openai
+    priority:
+      header: X-Vendor-Tier          # 或 field: "$.service_tier"，二选一
+      values: {batch: flex}
+      traffic_header: X-Vendor-Traffic   # 上游回报的流量类型；traffic_field 按响应体路径读（仅缓冲响应）
+providers:
+  openai-main:
+    dialect: openai
+    priority_values: {critical: priority, batch: flex}
+targets:
+  gemini-pt:
+    provider: vertex-main
+    priority_values: {critical: dedicated}   # 预置吞吐量的 target
+```
+
+- 内置方言已经声明好位置，但不带档位值，需要在 provider 或 target 上显式写 `priority_values` 才会发送：
+  - `openai`：`service_tier` 字段；
+  - `anthropic`：`service_tier` 字段，流量类型读 `usage.service_tier`；
+  - `vertex-gemini`：`X-Vertex-AI-LLM-Request-Type` 头，流量类型读 `usageMetadata.trafficType`。
+- 某个级别没有档位值就什么都不发。实际发出的档位记在 attempt 的 `tier`。上游回报的流量类型记在 `traffic_type`，并通过响应头 `X-ZR-Upstream-Traffic-Type` 回显。流式响应只能从响应头读流量类型。
 
 ## Embedding 场景
 
@@ -962,6 +1010,22 @@ func main() { gateway.Main() }
   - 某个值解不开时（例如重新密封到了本实例还没有的新密钥），网关会继续用最后一次解开的值，同时报 WARN，并在指标 `zevroute_secrets{state="failed"}` 中计数。
   - Key 池里解不开或已删除的 Key 会被跳过，改用池里的其他 Key；整池都不可用时，该目标以 `no_credential` 跳过（L2）。
 
+**Key 与地址一起轮换**。有的渠道每把 Key 对应不同的接入地址（不同区域、不同账号）。provider 写了 `key_base_url_hosts` 时，secret 的值可以是 `{"key": "...", "base_url": "https://..."}`：
+
+```yaml
+providers:
+  relay:
+    dialect: openai
+    base_url: https://api.relay.example/v1
+    key_base_url_hosts: [eu.relay.example, us.relay.example]
+    credentials: [{ref: "secret://relay-eu"}, {ref: "secret://relay-us"}]
+```
+
+- 每次请求都重新解析，换 Key 时连地址一起换，不需要发布 Release。
+- `base_url` 的主机必须是 provider 自己 `base_url` 的主机，或列在 `key_base_url_hosts` 里；不能带用户信息、查询参数，也不能从 https 降到 http。不满足的 Key 按不可用处理，改用池里其他 Key。
+- 没写 `key_base_url_hosts` 时，JSON 形式的值按原样当作凭据（服务账号 JSON 等不受影响）。
+- 只有 `{"key"}`、没有 `base_url` 时，用 provider 的地址。
+
 ```bash
 export ZEVROUTE_ETCD=http://127.0.0.1:2379
 zrctl secrets init --out /secure/zevroute-k1.pem      # 生成私钥（0600）并登记公钥；请立即备份
@@ -982,7 +1046,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明）。**M12**：Key 自动禁用（`disable_key` 开关）。**M13**：全局模型规则 `model_rules` / `unknown_model`。**M14**：影子输出对比（业务字段一致率、语义相似度）。**M15**：`vertex-gemini` 的 Embedding（`:predict`）与显式上下文缓存。**M16**：输出 JSON Schema 校验（`output.schema`、`schema_mismatch`）与方言 schema 降级（`schema_lowering`）。**M17**：按失败耗时分流（`fallback.max_elapsed_ms`、`enter_on` 耗时条件）、`max_peer_hops`、熔断作用域（`scope: provider | target_scene`）与 `count_on`。**M18**：多跳溢出链（`spillover_max_depth`）。**M19**：媒体前置检查（`probe_size`、`media_too_large`）、`public_https` 输出、`rehost_hosts` / `original_refs_hosts`、按输出模式的超时上限、显式 `mime_type`。**M20**：缓存 token（三种协议族、指标、定价）、完整性规则（`integrity`）、用量事件（日志 / webhook / OTel 属性）、上游错误摘要脱敏 | 见 [docs/roadmap.md](docs/roadmap.md)（M21 起） |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本）。**M11**：方言流 `ndjson` 格式；`generic_json` 流式（流字段位置与 `done_when` 声明）。**M12**：Key 自动禁用（`disable_key` 开关）。**M13**：全局模型规则 `model_rules` / `unknown_model`。**M14**：影子输出对比（业务字段一致率、语义相似度）。**M15**：`vertex-gemini` 的 Embedding（`:predict`）与显式上下文缓存。**M16**：输出 JSON Schema 校验（`output.schema`、`schema_mismatch`）与方言 schema 降级（`schema_lowering`）。**M17**：按失败耗时分流（`fallback.max_elapsed_ms`、`enter_on` 耗时条件）、`max_peer_hops`、熔断作用域（`scope: provider | target_scene`）与 `count_on`。**M18**：多跳溢出链（`spillover_max_depth`）。**M19**：媒体前置检查（`probe_size`、`media_too_large`）、`public_https` 输出、`rehost_hosts` / `original_refs_hosts`、按输出模式的超时上限、显式 `mime_type`。**M20**：缓存 token（三种协议族、指标、定价）、完整性规则（`integrity`）、用量事件（日志 / webhook / OTel 属性）、上游错误摘要脱敏。**M21**：响应 `model` 字段模式（`response.model`、`X-ZR-Upstream-Model`）、Gemini 空 part 清理、优先级档位（`X-ZR-Priority`、`max_priority`、方言 `priority`、`priority_values`、流量类型回显）、Key 与地址一起轮换（`key_base_url_hosts`） | 见 [docs/roadmap.md](docs/roadmap.md) |
 
 ## 许可
 

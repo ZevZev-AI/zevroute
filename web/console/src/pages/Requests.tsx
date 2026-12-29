@@ -111,6 +111,7 @@ function attemptExtra(a: Attempt): string {
     parts.push(`token 入 ${t.in ?? 0} / 出 ${t.out ?? 0}${t.cached_in ? ' / 缓存命中 ' + t.cached_in : ''}${t.cache_write ? ' / 写缓存 ' + t.cache_write : ''}`);
   }
   if (a.integrity) parts.push(`完整性规则 ${a.integrity}`);
+  if (a.tier || a.traffic_type) parts.push(`档位 ${a.tier || '—'}${a.traffic_type ? ' / 上游流量类型 ' + a.traffic_type : ''}`);
   if (a.error) parts.push(`上游错误 ${[a.error.code, a.error.type, a.error.message].filter(Boolean).join(' ')}`);
   return parts.map(p => ' · ' + p).join('');
 }

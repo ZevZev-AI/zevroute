@@ -612,6 +612,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		TTFT:         st.TTFTTimeout,
 		Output:       r.output,
 		Integrity:    r.in.Plan.Scene.Integrity,
+		Priority:     r.in.Plan.Priority,
 		Commit: func(h http.Header) {
 			r.mu.Lock()
 			n, resends := len(r.out.Attempts), r.cacheResends
@@ -625,10 +626,16 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 			}
 			h.Set("X-ZR-Fallback", fallback)
 			h.Set("X-ZR-Release", r.in.Snapshot.Release)
+			if p := r.in.Plan.Priority; p != "" {
+				h.Set("X-ZR-Priority-Effective", p)
+			}
 			if v := r.in.Plan.Variant; v != "" {
 				h.Set("X-ZR-Variant", v)
 			}
 		},
+	}
+	if r.in.Plan.Scene.LogicalModel {
+		call.ResponseModel = req.Features.Model
 	}
 	var cacheHandle ctxcache.Handle
 	if r.e.Cache != nil {
@@ -651,7 +658,8 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	if hw, ok := w.(*hedgeWriter); ok && hw.lost() {
 		// The other attempt of the hedge answered first; this one was
 		// cancelled (or its answer discarded) and is not a failure.
-		res = dialect.Result{Class: outcome.Cancelled, Detail: detailHedgeLost, Status: res.Status, TTFT: res.TTFT, Usage: res.Usage, UpstreamID: res.UpstreamID}
+		res = dialect.Result{Class: outcome.Cancelled, Detail: detailHedgeLost, Status: res.Status, TTFT: res.TTFT, Usage: res.Usage, UpstreamID: res.UpstreamID,
+			Tier: res.Tier, TrafficType: res.TrafficType}
 	}
 	end := r.e.Now()
 	res.Elapsed = end.Sub(now)
@@ -663,7 +671,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	att := telemetry.Attempt{
 		Stage: stage, Target: t.Name, Key: key.Alias, Outcome: string(res.Class), Reason: res.Detail, StartMS: now.Sub(r.start).Milliseconds(),
 		Status: res.Status, MS: end.Sub(now).Milliseconds(), TTFTMS: res.TTFT.Milliseconds(), Probe: permit.Probe(), UpstreamID: res.UpstreamID,
-		Hedge: hedge, Schema: res.Schema, Integrity: res.Integrity, Error: res.Error,
+		Hedge: hedge, Schema: res.Schema, Integrity: res.Integrity, Error: res.Error, Tier: res.Tier, TrafficType: res.TrafficType,
 	}
 	if u := res.Usage; !u.IsZero() {
 		att.Tokens = &telemetry.Tokens{In: u.Input, Out: u.Output, CachedIn: u.CachedInput, CacheWrite: u.CacheWrite}

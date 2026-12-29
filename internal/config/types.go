@@ -260,6 +260,14 @@ type Provider struct {
 	// KeyAutoDisable tunes when a key that keeps failing authentication is
 	// disabled until an operator restores it (design §2.9.5).
 	KeyAutoDisable *KeyAutoDisable `json:"key_auto_disable,omitempty"`
+	// KeyBaseURLHosts lets a credential carry its own address: a secret of
+	// the form {"key": "...", "base_url": "https://..."} sends requests
+	// made with that key to base_url, whose host must be base_url's own or
+	// one of these. Without the list a credential is always a plain value.
+	KeyBaseURLHosts []string `json:"key_base_url_hosts,omitempty"`
+	// PriorityValues map priority levels (critical, standard, batch) to the
+	// upstream's tier values, over the dialect's priority.values.
+	PriorityValues map[string]string `json:"priority_values,omitempty"`
 }
 
 // KeyAutoDisable: a key is disabled after Failures consecutive
@@ -372,6 +380,9 @@ type Target struct {
 	Preprocess *TargetPreprocess `json:"preprocess,omitempty"`
 	// Pricing estimates cost on the Dashboard (not billing).
 	Pricing *Pricing `json:"pricing,omitempty"`
+	// PriorityValues map priority levels to this target's tier values, over
+	// the provider's and the dialect's (a provisioned-capacity target, say).
+	PriorityValues map[string]string `json:"priority_values,omitempty"`
 }
 
 // Pricing is a target's price per million tokens.
@@ -459,7 +470,27 @@ type Scene struct {
 	// Integrity rules flag successful answers that are not (an upstream
 	// that ignored the media, say); they run after the dialect's own.
 	Integrity []IntegrityRule `json:"integrity,omitempty"`
+	// MaxPriority is the highest level a caller may ask for with
+	// X-ZR-Priority (default: the scene's priority). Lower levels are
+	// always allowed.
+	MaxPriority string `json:"max_priority,omitempty"`
+	// Response shapes what callers get back.
+	Response *SceneResponse `json:"response,omitempty"`
 }
+
+// SceneResponse shapes responses of a scene.
+type SceneResponse struct {
+	// Model is the model name in response bodies: upstream (default, the
+	// name the upstream answered with) or logical (the model the caller
+	// asked for). X-ZR-Upstream-Model always carries the upstream name.
+	Model string `json:"model,omitempty"`
+}
+
+// Response model modes.
+const (
+	ResponseModelUpstream = "upstream"
+	ResponseModelLogical  = "logical"
+)
 
 // IntegrityRule turns a successful response into a failure when its CEL
 // condition holds. Variables: usage (input, output, cached_input,
@@ -775,6 +806,23 @@ type Dialect struct {
 	// SchemaLowering rewrites the caller's response schema into what the
 	// upstream accepts (openai and gemini families).
 	SchemaLowering *SchemaLowering `json:"schema_lowering,omitempty"`
+	// Priority carries the request's priority level upstream and reads the
+	// traffic type the upstream served it with.
+	Priority *DialectPriority `json:"priority,omitempty"`
+}
+
+// DialectPriority maps the request's priority level (critical, standard,
+// batch) to the upstream's tier, sent as a header or a body field. Levels
+// without a value send nothing.
+type DialectPriority struct {
+	Header string `json:"header,omitempty"`
+	// Field is a body path such as $.service_tier.
+	Field  string            `json:"field,omitempty"`
+	Values map[string]string `json:"values,omitempty"`
+	// TrafficHeader and TrafficField locate the traffic type the upstream
+	// reports (a header; a body path, read on buffered responses only).
+	TrafficHeader string `json:"traffic_header,omitempty"`
+	TrafficField  string `json:"traffic_field,omitempty"`
 }
 
 // SchemaLowering rewrites the response schema sent upstream. Output is

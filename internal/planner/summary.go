@@ -8,6 +8,7 @@ type Summary struct {
 	Schedules []string       `json:"schedules,omitempty"`
 	Switches  []string       `json:"switches,omitempty"`
 	BudgetMS  int64          `json:"budget_ms"`
+	Priority  string         `json:"priority,omitempty"`
 	First     string         `json:"first,omitempty"`
 	Stages    []StageSummary `json:"stages"`
 }
@@ -33,7 +34,7 @@ func (p *Plan) First() string {
 // Summary renders the plan.
 func (p *Plan) Summary() Summary {
 	s := Summary{Scene: p.Scene.Name, Rule: p.Rule, Variant: p.Variant, Schedules: p.Schedules, Switches: p.Switches,
-		BudgetMS: p.Budget.Milliseconds(), First: p.First()}
+		BudgetMS: p.Budget.Milliseconds(), Priority: p.Priority, First: p.First()}
 	for _, st := range p.Stages {
 		ss := StageSummary{Name: st.Stage.Spec.Name, Skipped: st.Skipped, Note: st.SkipNote}
 		if !st.SkipAll {

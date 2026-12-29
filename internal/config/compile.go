@@ -156,6 +156,10 @@ type CScene struct {
 	SchemaMaxErrors int
 	// Integrity are the scene's integrity rules (after the dialect's).
 	Integrity []CIntegrity
+	// MaxPriority caps X-ZR-Priority ("": the plan's priority).
+	MaxPriority string
+	// LogicalModel answers with the caller's model name.
+	LogicalModel bool
 }
 
 // CModelRules are the compiled model_rules and unknown_model.
@@ -517,6 +521,17 @@ func Compile(doc *Document) (*Snapshot, error) {
 		if p.Priority < -1000 || p.Priority > 1000 || p.Weight < 0 || p.Weight > 10000 {
 			e.add("provider %q: priority must be in [-1000, 1000] and weight in [0, 10000]", name)
 		}
+		if len(p.PriorityValues) > 0 {
+			checkPriorityValues(&e, fmt.Sprintf("provider %q: priority_values", name), p.PriorityValues)
+			if dialect != nil && !dialect.Priority.Sends() {
+				e.add("provider %q: priority_values need the dialect's priority.header or priority.field", name)
+			}
+		}
+		for i, h := range p.KeyBaseURLHosts {
+			if !hostPattern.MatchString(h) {
+				e.add("provider %q: key_base_url_hosts[%d] must be a lower-case host name (optionally :port)", name, i)
+			}
+		}
 		br := mergeBreaker(snap.Defaults.Breaker, p.Breaker)
 		validateBreaker(&e, "provider "+name, br)
 		kad := CKeyAutoDisable{Failures: 5, Window: 10 * time.Minute}
@@ -586,6 +601,12 @@ func Compile(doc *Document) (*Snapshot, error) {
 				e.add("target %q: pricing currency must be a 3-letter code such as USD", name)
 			}
 		}
+		if len(t.PriorityValues) > 0 {
+			checkPriorityValues(&e, fmt.Sprintf("target %q: priority_values", name), t.PriorityValues)
+			if p.Dialect != nil && !p.Dialect.Priority.Sends() {
+				e.add("target %q: priority_values need the dialect's priority.header or priority.field", name)
+			}
+		}
 		snap.Targets[name] = &CTarget{Name: name, Provider: p, Model: t.Model, Modalities: mods, Spec: t, native: native,
 			Preprocess: compileTargetPreprocess(&e, "target "+name, t.Preprocess, snap.Preprocessors)}
 	}
@@ -626,6 +647,19 @@ func Compile(doc *Document) (*Snapshot, error) {
 		}
 		if !validPriority(cs.Priority) {
 			e.add("%s: unknown priority %q", where, s.Priority)
+		}
+		cs.MaxPriority = s.MaxPriority
+		if s.MaxPriority != "" && !validPriority(s.MaxPriority) {
+			e.add("%s: unknown max_priority %q", where, s.MaxPriority)
+		}
+		if r := s.Response; r != nil {
+			switch r.Model {
+			case "", ResponseModelUpstream:
+			case ResponseModelLogical:
+				cs.LogicalModel = true
+			default:
+				e.add("%s: response.model must be upstream or logical", where)
+			}
 		}
 		if s.OnContentFilter != "" && s.OnContentFilter != "terminal" && s.OnContentFilter != "next" {
 			e.add("%s: on_content_filter must be terminal or next", where)
@@ -1421,6 +1455,37 @@ func validReplay(r outcome.Replay) bool {
 }
 
 func validPriority(p string) bool { return p == "critical" || p == "standard" || p == "batch" }
+
+// PriorityRank orders priority levels: batch < standard < critical (0 for
+// anything else).
+func PriorityRank(p string) int {
+	switch p {
+	case "batch":
+		return 1
+	case "standard":
+		return 2
+	case "critical":
+		return 3
+	}
+	return 0
+}
+
+var hostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,252}[a-z0-9])?(:[0-9]{1,5})?$`)
+
+// TierValue is the upstream tier for level on t: the target's value, then
+// the provider's, then the dialect's ("" sends nothing).
+func (t *CTarget) TierValue(level string) string {
+	if v, ok := t.Spec.PriorityValues[level]; ok {
+		return v
+	}
+	if v, ok := t.Provider.Spec.PriorityValues[level]; ok {
+		return v
+	}
+	if d := t.Provider.Dialect; d != nil && d.Priority != nil {
+		return d.Priority.Values[level]
+	}
+	return ""
+}
 
 func isSensitiveHeader(h string) bool {
 	switch strings.ToLower(h) {

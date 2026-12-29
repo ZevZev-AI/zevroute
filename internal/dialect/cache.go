@@ -101,6 +101,10 @@ func CachePart(call Call, mode string, prefix int) (key string, tokens int, ok b
 	cached := isCached(req.Messages, prefix)
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00", call.Target.Name, call.Target.Model)
+	if call.Key.BaseURL != "" {
+		// A key with its own address has its own caches.
+		fmt.Fprintf(h, "base\x00%s\x00", call.Key.BaseURL)
+	}
 	chars, any := 0, false
 	for i, m := range req.Messages {
 		if !cached[i] {
@@ -181,7 +185,7 @@ func (c *Client) CreateCache(ctx context.Context, call Call, prefix int, ttl tim
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	base, err := url.Parse(strings.TrimRight(call.Target.Provider.Spec.BaseURL, "/") + cachePath)
+	base, err := url.Parse(baseURL(call) + cachePath)
 	if err != nil {
 		return "", time.Time{}, err
 	}

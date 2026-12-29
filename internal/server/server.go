@@ -216,7 +216,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	ids, err := s.Executor.Client.ListModels(ctx, prov, key.Value)
+	ids, err := s.Executor.Client.ListModels(ctx, prov, key)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, dialect.ErrNoModelsEndpoint) {
@@ -300,7 +300,8 @@ func (s *Server) serveOpenAI(w http.ResponseWriter, r *http.Request, op string) 
 		writeError(w, code, apiError{Code: bodyErrorCode(code), RequestID: reqID})
 		return
 	}
-	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: data, op: op}
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: data, op: op,
+		priority: r.Header.Get("X-ZR-Priority")}
 	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
 		in.routeKey = rk
 	}
@@ -339,7 +340,8 @@ func (s *Server) serveSurface(w http.ResponseWriter, r *http.Request, sf *compat
 		Model string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &m)
-	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: body, op: config.OpChat}
+	in := chatInput{start: start, caller: caller, scene: r.Header.Get("X-ZR-Scene"), reqID: reqID, deadline: callerDeadline(r, start), data: body, op: config.OpChat,
+		priority: r.Header.Get("X-ZR-Priority")}
 	if rk := r.Header.Get("X-ZR-Route-Key"); requestIDPattern.MatchString(rk) {
 		in.routeKey = rk
 	}
@@ -380,6 +382,8 @@ type chatInput struct {
 	buffered bool
 	// op is chat ("" too) or embeddings.
 	op string
+	// priority is the caller's X-ZR-Priority ("" none).
+	priority string
 }
 
 // handleChat routes and executes one request and writes the response.
@@ -406,6 +410,10 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	op := in.op
 	if op == "" {
 		op = config.OpChat
+	}
+	if in.priority != "" && config.PriorityRank(in.priority) == 0 {
+		writeError(w, http.StatusBadRequest, apiError{Code: "invalid_request", Message: "X-ZR-Priority must be critical, standard or batch", RequestID: reqID})
+		return
 	}
 	if op != scene.Operation {
 		writeError(w, http.StatusBadRequest, apiError{Code: "operation_mismatch", Message: "scene " + sceneName + " serves " + scene.Operation, RequestID: reqID})
@@ -442,6 +450,9 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 		penv.Switches = s.Executor.Switches()
 	}
 	plan := planner.BuildEnv(scene, *f, penv, start)
+	if in.priority != "" {
+		plan.Priority = effectivePriority(in.priority, plan.Priority, scene.MaxPriority)
+	}
 	if s.Mode == ModePlanOnly {
 		s.planOnly(w, snap, plan, *f, start)
 		return
@@ -512,7 +523,7 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	layer := executor.LayerName(res.Layer)
 	trace := telemetry.Trace{
 		RequestID: reqID, Time: start, Scene: sceneName, Rule: plan.Rule, Variant: plan.Variant, Schedules: plan.Schedules, Switches: plan.Switches, Caller: in.caller, Release: snap.Release,
-		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(s.Mode), Operation: f.Op,
+		Model: f.Model, Modalities: f.ModalityList(), Stream: f.Stream, Mode: string(s.Mode), Operation: f.Op, Priority: plan.Priority,
 		DeadlineMS: b.Deadline.Sub(start).Milliseconds(), Result: result, FallbackLayer: layer,
 		TotalMS: end.Sub(start).Milliseconds(), Attempts: res.Attempts,
 	}
@@ -527,6 +538,20 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(mirrorResult{RequestID: reqID, Result: result, FallbackLayer: layer, Target: sink.h.Get("X-ZR-Target"), TotalMS: trace.TotalMS, Attempts: res.Attempts})
 	}
+}
+
+// effectivePriority is the level a caller asked for, capped at the higher
+// of the plan's own priority and the scene's max_priority: lowering is
+// always allowed.
+func effectivePriority(asked, plan, max string) string {
+	ceiling := plan
+	if config.PriorityRank(max) > config.PriorityRank(ceiling) {
+		ceiling = max
+	}
+	if config.PriorityRank(asked) > config.PriorityRank(ceiling) {
+		return ceiling
+	}
+	return asked
 }
 
 func callerDeadline(r *http.Request, now time.Time) time.Time {
