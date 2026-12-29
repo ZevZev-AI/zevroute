@@ -17,12 +17,17 @@ schema_version: 1
 providers:
   good: {dialect: openai, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_PROBE_KEY"}], status: testing}
   wrap: {dialect: openai, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_PROBE_KEY"}], status: testing}
+  gem: {dialect: gemini, base_url: "{{MOCK}}/v1beta", credentials: [{ref: "env://ZR_PROBE_KEY"}], status: testing}
+  ant: {dialect: anthropic, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_PROBE_KEY"}], status: testing}
   strict: {dialect: openai-compatible-strict, base_url: "{{MOCK}}/v1", credentials: [{ref: "env://ZR_PROBE_KEY"}], status: testing}
 targets:
   good-m: {provider: good, model: m-good}
   wrap-m: {provider: wrap, model: m-wrap}
   strict-m: {provider: strict, model: m-wrap}
   emb-m: {provider: good, model: m-emb, capabilities: {embedding: true}}
+  av-m: {provider: good, model: m-av, capabilities: {modalities: [text, audio, video]}}
+  gav-m: {provider: gem, model: g-av, capabilities: {modalities: [text, audio, video]}}
+  aav-m: {provider: ant, model: a-av, capabilities: {modalities: [text, audio, video]}}
   vis-m: {provider: good, model: m-vis, capabilities: {modalities: [text, image]}, native: {reasoning_effort: [], seed: [], custom_knob: [], verbosity: [low, high]}}
 scenes:
   s:
@@ -138,5 +143,57 @@ func TestProbeImageAndNative(t *testing.T) {
 	rep = p.Run(context.Background(), snap.Targets["good-m"], []Item{Image, Native}, "r")
 	if res := results(rep); !res[Image].Skipped || !res[Native].Skipped || !rep.Pass {
 		t.Fatalf("report = %+v", rep.Results)
+	}
+}
+
+func TestProbeAudioAndVideo(t *testing.T) {
+	snap, mock := setup(t)
+	p := &Prober{Client: dialect.NewClient(), Keys: credential.NewPools()}
+	items := []Item{Audio, Video}
+	rep := p.Run(context.Background(), snap.Targets["av-m"], items, "r")
+	if res := results(rep); !rep.Pass || !res[Audio].Pass || !res[Video].Pass {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+	if b := string(mock.LastBody("m-av")); !strings.Contains(b, `"video_url":{"url":"data:video/mp4;base64,AAAA`) {
+		t.Fatalf("video request = %.200s", b)
+	}
+
+	// Gemini carries both as inlineData with their MIME types.
+	rep = p.Run(context.Background(), snap.Targets["gav-m"], []Item{Audio}, "r")
+	if !rep.Pass || !strings.Contains(string(mock.LastBody("g-av")), `"mimeType":"audio/wav"`) {
+		t.Fatalf("gemini audio: %+v %.300s", rep.Results, mock.LastBody("g-av"))
+	}
+	rep = p.Run(context.Background(), snap.Targets["gav-m"], []Item{Video}, "r")
+	if !rep.Pass || !strings.Contains(string(mock.LastBody("g-av")), `"mimeType":"video/mp4"`) {
+		t.Fatalf("gemini video: %+v", rep.Results)
+	}
+
+	// An upstream that refuses a modality fails just that item.
+	mock.Set("m-av", mockupstream.Behavior{NoVideo: true})
+	rep = p.Run(context.Background(), snap.Targets["av-m"], items, "r")
+	if res := results(rep); rep.Pass || !res[Audio].Pass || res[Video].Pass || !strings.Contains(res[Video].Detail, "request_invalid") {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+
+	// A family that cannot express audio says so instead of calling.
+	rep = p.Run(context.Background(), snap.Targets["aav-m"], []Item{Audio}, "r")
+	if res := results(rep); res[Audio].Pass || !strings.Contains(res[Audio].Detail, "the dialect cannot send audio input") || mock.Calls("a-av") != 0 {
+		t.Fatalf("anthropic audio: %+v calls=%d", rep.Results, mock.Calls("a-av"))
+	}
+
+	// Targets without the modality skip the items.
+	rep = p.Run(context.Background(), snap.Targets["good-m"], items, "r")
+	if res := results(rep); !res[Audio].Skipped || !res[Video].Skipped {
+		t.Fatalf("report = %+v", rep.Results)
+	}
+}
+
+func TestProbeSamples(t *testing.T) {
+	wav := probeWAV()
+	if string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" || len(wav) != 44+16000 {
+		t.Fatalf("wav header %q, %d bytes", wav[:12], len(wav))
+	}
+	if len(probeMP4) < 1000 || string(probeMP4[4:8]) != "ftyp" {
+		t.Fatalf("mp4 sample: %d bytes, box %q", len(probeMP4), probeMP4[4:8])
 	}
 }

@@ -343,7 +343,7 @@ dialects:
 实现约定（M6）：
 - 模型列表：网关管理端点 `POST /admin/models {"provider"}` 用渠道 Key 池里的一把 Key、按方言的鉴权方式调用 `models_endpoint`，用 `list` 路径（可带 `[*]`）取出 id，去掉 `strip_prefix`，去重排序后返回；只有网关能解开托管密钥，所以 `zrctl provider models` 与 Console 都经由在线网关调用。错误信息里不出现 Key。`models_endpoint` 随 `extends` 继承，子方言可用 `{disabled: true}` 关闭（`azure-openai` 如此，其 Target 是部署名）。
 - 发现结果标出已有 Target 与能力库条目；按模型添加 Target 时能力从能力库预填。渠道处于 `enabled` / `canary` 时添加需要显式 `force`（Console 需管理员），因为标签选择器可能在探测前就选中新 Target。`provider add` 允许不带模型。
-- 多模态探测当前只覆盖图片（`image`：32×32 内联 PNG；仅对声明 `image` 的非 Embedding、非 `generic_json` Target 执行），失败时晋级去掉 `image` 模态。音频 / 视频样本尚未实现。
+- 多模态探测（`image` / `audio` / `video`）：分别发送 32×32 内联 PNG、0.5 秒 16 kHz 单声道 WAV（`input_audio`，440 Hz 正弦波，代码生成）、1 秒 64×64 H.264 MP4（`video_url` data URL，约 2 KB，随二进制内嵌）；只对声明了相应模态的非 Embedding、非 `generic_json` Target 执行，失败时晋级去掉该模态。协议族无法表达该模态（例如 Anthropic 的音频 / 视频）时不发出请求，结果注明"方言无法发送"。样本只验证上游接受该输入，不评估理解质量。
 - 原生参数探测（`native`）：白名单每个参数单独发一次请求，取白名单第一个值；不限取值的参数用内置样例值（`thinking_budget`、`media_resolution`、`reasoning_effort`、`task_type`、`top_k`、`seed`），没有样例值的只报告未检查。当前只验证"被接受"，不验证"生效"。失败的参数记入 `failed_keys`，晋级时从白名单移除。
 
 #### 2.9.3 选择器：新渠道自动入池
@@ -1179,6 +1179,7 @@ zevroute/
 | **M7 部署与鉴权** | `serve --with-console` 单进程模式；方言 `service_account` / `client_credentials` 鉴权（token 换取、缓存、提前刷新、失败分类）；内置 `vertex-gemini` 方言 | 单进程下调用与 Console 操作（含经网关的模型列表）正常；两种换取方式端到端通过，token 复用、错误凭据换 Key、授权服务器不可用时兜底均有用例 |
 | **M8 大媒体** | 媒体磁盘暂存区；`inline_base64` 请求体流式 base64；对象存储流式上传；上传中断记 `broken` | 大媒体在 OpenAI 与 Gemini 协议下逐字节正确送达；对象存储内容与 SHA-256 一致；上传中断记为 `broken`；请求结束后暂存区清空；48MiB 媒体经 inline_base64 发送时进程峰值内存远低于媒体大小 |
 | **M9 SigV4** | 方言 `sigv4` 鉴权（会话令牌、暂存媒体流式哈希、非 S3 路径编码）；`stream.format: aws_eventstream`；内置 `bedrock-anthropic`；SigV4 签名器抽到 `internal/sigv4` 与对象存储共用 | 签名通过 AWS 官方测试向量；网关发出的非流式、流式与含暂存媒体的请求，上游按收到的内容重新签名结果一致；事件流 CRC 校验、截断与异常映射有用例；凭据格式错误时不发出并兜底 |
+| **M10 多模态探测** | `audio`（代码生成的 WAV）与 `video`（内嵌 1 秒 MP4）探测项；晋级时按模态去掉未通过的能力 | OpenAI 与 Gemini 形状的请求携带正确的样本与 MIME；上游拒绝某一模态时只该项失败；无法表达该模态的协议族不发出请求并注明；未声明模态的 Target 跳过 |
 
 > 渠道上架、开关、发布这三页是日常操作入口，随 M2 交付；观测类页面排在能力对齐之后，迁移阶段观测依赖既有监控即可。
 

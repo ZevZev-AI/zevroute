@@ -160,17 +160,17 @@ func TestDiscoverAndAddModels(t *testing.T) {
 			t.Errorf("%v: err = %v, want %q", c.models, err, c.want)
 		}
 	}
-	// Probe failures trim image input and native parameters.
+	// Probe failures trim media inputs (image, audio, video) and native parameters.
 	_, err = m.Derive(ctx, func(doc *config.Document) error {
 		tg := doc.Targets["acme-acme-x"]
-		tg.Capabilities.Modalities = []string{"text", "image"}
+		tg.Capabilities.Modalities = []string{"text", "image", "audio", "video"}
 		tg.Native = map[string][]string{"seed": nil, "reasoning_effort": nil}
 		doc.Targets["acme-acme-x"] = tg
 		notes := ApplyProbe(doc, "acme", map[string]probe.Report{"acme-acme-x": {Results: []probe.Result{
-			{Item: probe.Image}, {Item: probe.Native, FailedKeys: []string{"seed"}},
+			{Item: probe.Image}, {Item: probe.Audio, Pass: true}, {Item: probe.Video}, {Item: probe.Native, FailedKeys: []string{"seed"}},
 		}}})
 		tg = doc.Targets["acme-acme-x"]
-		if len(notes) != 2 || strings.Join(tg.Capabilities.Modalities, ",") != "text" || len(tg.Native) != 1 || !hasKey(tg.Native, "reasoning_effort") {
+		if len(notes) != 3 || strings.Join(tg.Capabilities.Modalities, ",") != "text,audio" || len(tg.Native) != 1 || !hasKey(tg.Native, "reasoning_effort") {
 			t.Fatalf("notes = %v target = %+v", notes, tg)
 		}
 		return nil

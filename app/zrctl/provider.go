@@ -259,7 +259,7 @@ func pickInstance(f *ctl) (string, error) {
 func providerTest(args []string) error {
 	f := newCtl("provider test")
 	targets := f.fs.String("targets", "", "comma-separated targets (default: all of the provider's)")
-	items := f.fs.String("items", "", "comma-separated items: auth,chat,stream,json,tools,image,native,invalid,latency,embed (default: all but tools)")
+	items := f.fs.String("items", "", "comma-separated items: auth,chat,stream,json,tools,image,audio,video,native,invalid,latency,embed (default: all but tools)")
 	samples := f.fs.Int("samples", 3, "latency samples")
 	via := f.fs.String("via", "", "gateway admin URL to run the probe on (default: a live instance)")
 	jsonOut := f.fs.Bool("json", false, "JSON output")

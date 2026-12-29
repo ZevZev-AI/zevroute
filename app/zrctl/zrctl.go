@@ -88,7 +88,7 @@ func usage() {
   zrctl audit [--limit 50] [--json]
   zrctl provider add NAME --base-url URL [--models m1,m2] [--dialect openai|--dialect-file F] [--keys-stdin|--keys-from-env V1,V2]
                           [--tags a,b] [--priority N] [--weight N] [--fault-domain D] [--dialect-vars k=v] [--dry-run]
-  zrctl provider test NAME [--targets t1,t2] [--items auth,chat,stream,json,tools,image,native,invalid,latency,embed] [--via ADMIN_URL]
+  zrctl provider test NAME [--targets t1,t2] [--items auth,chat,stream,json,tools,image,audio,video,native,invalid,latency,embed] [--via ADMIN_URL]
   zrctl provider models NAME [--add m1,m2 | --add-new] [--force] [--via ADMIN_URL] [--dry-run] [--json]
   zrctl provider promote NAME --to canary|enabled [--force] [--dry-run]
   zrctl provider disable NAME | remove NAME [--delete-secrets] | list
