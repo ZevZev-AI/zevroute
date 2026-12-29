@@ -80,9 +80,9 @@ func usage() {
   zrctl rollback [RELEASE] [--note TEXT] [--wait 30s]
   zrctl releases [--json]
   zrctl status [--wait 30s] [--json]
-  zrctl switch set TYPE --reason TEXT [--scene S] [--stage S] [--target T] [--provider P] [--model GLOB]
+  zrctl switch set TYPE --reason TEXT [--scene S] [--stage S] [--target T] [--provider P] [--key ALIAS] [--model GLOB]
                         [--factor F] [--exclusive] [--fail-mode fail_open|fail_closed] [--ttl 2h|none] [--ticket T] [--id ID] [--force]
-       TYPE: disable_target | disable_provider | disable_model | pause_stage | force_target | scale_weight
+       TYPE: disable_target | disable_provider | disable_model | pause_stage | force_target | scale_weight | disable_key
   zrctl switch list [--json]
   zrctl switch delete ID [--note TEXT]
   zrctl audit [--limit 50] [--json]

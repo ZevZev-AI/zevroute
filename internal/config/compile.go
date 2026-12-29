@@ -64,6 +64,28 @@ type CProvider struct {
 	Dialect     *CDialect
 	// Vars are the dialect vars with the provider's dialect_vars applied.
 	Vars map[string]string
+	// KeyAutoDisable has defaults applied.
+	KeyAutoDisable CKeyAutoDisable
+}
+
+// CKeyAutoDisable is the effective key auto-disable policy.
+type CKeyAutoDisable struct {
+	Off      bool
+	Failures int
+	Window   time.Duration
+}
+
+// KeyAliases lists the provider's key aliases in order (k1, k2, ... where
+// no alias is given).
+func (p *CProvider) KeyAliases() []string {
+	out := make([]string, len(p.Spec.Credentials))
+	for i, c := range p.Spec.Credentials {
+		out[i] = c.Alias
+		if out[i] == "" {
+			out[i] = fmt.Sprintf("k%d", i+1)
+		}
+	}
+	return out
 }
 
 // CTarget is a compiled target.
@@ -415,7 +437,24 @@ func Compile(doc *Document) (*Snapshot, error) {
 		}
 		br := mergeBreaker(snap.Defaults.Breaker, p.Breaker)
 		validateBreaker(&e, "provider "+name, br)
-		snap.Providers[name] = &CProvider{Name: name, Spec: p, Status: status, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars}
+		kad := CKeyAutoDisable{Failures: 5, Window: 10 * time.Minute}
+		if k := p.KeyAutoDisable; k != nil {
+			kad.Off = k.Off
+			if k.Failures != 0 {
+				kad.Failures = k.Failures
+			}
+			if k.WindowMS != 0 {
+				kad.Window = ms(k.WindowMS)
+			}
+			if kad.Failures < 1 || kad.Failures > 1000 {
+				e.add("provider %q: key_auto_disable failures must be in [1, 1000]", name)
+			}
+			if kad.Window < time.Second || kad.Window > 24*time.Hour {
+				e.add("provider %q: key_auto_disable window_ms must be in [1000, 86400000]", name)
+			}
+		}
+		snap.Providers[name] = &CProvider{Name: name, Spec: p, Status: status, FaultDomain: fd, Semantics: sem, Breaker: br, Dialect: dialect, Vars: vars,
+			KeyAutoDisable: kad}
 	}
 
 	snap.ObjectStores = compileObjectStores(&e, doc)

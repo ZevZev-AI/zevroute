@@ -218,6 +218,19 @@ type Provider struct {
 	// splits by weight.
 	Priority int `json:"priority,omitempty"`
 	Weight   int `json:"weight,omitempty"`
+	// KeyAutoDisable tunes when a key that keeps failing authentication is
+	// disabled until an operator restores it (design §2.9.5).
+	KeyAutoDisable *KeyAutoDisable `json:"key_auto_disable,omitempty"`
+}
+
+// KeyAutoDisable: a key is disabled after Failures consecutive
+// upstream_auth results (401/403, exhausted balance) with no success in
+// between, each within WindowMS after the key's cooldown from the previous
+// one ended. Off turns it off.
+type KeyAutoDisable struct {
+	Failures int  `json:"failures,omitempty"`  // default 5
+	WindowMS int  `json:"window_ms,omitempty"` // default 600000 (10 minutes)
+	Off      bool `json:"off,omitempty"`
 }
 
 // Provider statuses.

@@ -10,7 +10,7 @@ export interface RequestStats {
 export interface BreakerStatus { state: string; local: string; shared?: string; factor: number }
 export interface HealthView { state: string; factor: number; instances: Record<string, BreakerStatus> }
 export interface Switch {
-  id: string; type: string; scene?: string; stage?: string; target?: string; provider?: string; model?: string;
+  id: string; type: string; scene?: string; stage?: string; target?: string; provider?: string; model?: string; key?: string;
   factor?: number; exclusive?: boolean; fail_mode?: string; reason: string; ticket?: string; by?: string;
   created_at: string; expires_at?: string;
 }

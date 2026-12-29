@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const valid = `
@@ -242,5 +243,30 @@ dialects:
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestKeyAutoDisableConfig(t *testing.T) {
+	snap, err := Load([]byte(valid), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := snap.Providers["p"].KeyAutoDisable; k.Off || k.Failures != 5 || k.Window != 10*time.Minute {
+		t.Fatalf("defaults = %+v", k)
+	}
+	with := func(v string) string {
+		return strings.Replace(valid, `base_url: "https://up.example.com/v1"}`, `base_url: "https://up.example.com/v1", key_auto_disable: `+v+`}`, 1)
+	}
+	snap, err = Load([]byte(with("{failures: 2, window_ms: 60000}")), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := snap.Providers["p"].KeyAutoDisable; k.Failures != 2 || k.Window != time.Minute {
+		t.Fatalf("set = %+v", k)
+	}
+	for _, bad := range []string{"{failures: -1}", "{failures: 1001}", "{window_ms: 10}"} {
+		if _, err := Load([]byte(with(bad)), "r", 1, "test"); err == nil || !strings.Contains(err.Error(), "key_auto_disable") {
+			t.Errorf("%s: %v", bad, err)
+		}
 	}
 }

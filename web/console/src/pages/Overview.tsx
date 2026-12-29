@@ -125,7 +125,7 @@ export function Overview() {
 }
 
 export const scope = (s: Switch) => {
-  const out = (['scene', 'stage', 'target', 'provider', 'model'] as const).filter(k => s[k]).map(k => `${k}=${s[k]}`);
+  const out = (['scene', 'stage', 'target', 'provider', 'key', 'model'] as const).filter(k => s[k]).map(k => `${k}=${s[k]}`);
   if (s.factor) out.push('factor=' + s.factor);
   if (s.exclusive) out.push('exclusive');
   return out.join(' ');

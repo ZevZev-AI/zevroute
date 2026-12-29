@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ZevZev-AI/zevroute/internal/config"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
 )
 
@@ -30,6 +31,9 @@ func TestValidate(t *testing.T) {
 		"bad glob":          {Switch{ID: "a", Type: DisableModel, Model: "[", Reason: "r"}, "glob"},
 		"bad fail mode":     {Switch{ID: "a", Type: DisableTarget, Target: "t", FailMode: "maybe", Reason: "r"}, "fail_mode"},
 		"ttl too long":      {Switch{ID: "a", Type: DisableTarget, Target: "t", Reason: "r", CreatedAt: now, ExpiresAt: &long}, "ttl"},
+		"key needs key":     {Switch{ID: "a", Type: DisableKey, Provider: "p", Reason: "r"}, "needs key"},
+		"key not scoped":    {Switch{ID: "a", Type: DisableKey, Provider: "p", Key: "k1", Scene: "s", Reason: "r"}, "does not take scene"},
+		"stray key":         {Switch{ID: "a", Type: DisableProvider, Provider: "p", Key: "k1", Reason: "r"}, "does not take key"},
 	}
 	for name, c := range cases {
 		err := c.s.Validate()
@@ -43,6 +47,43 @@ func TestValidate(t *testing.T) {
 	}
 	if (&Switch{Type: PauseStage}).Mode() != FailClosed {
 		t.Fatal("pause defaults to fail_closed")
+	}
+}
+
+func TestDisableKey(t *testing.T) {
+	s := Switch{ID: KeySwitchID("p", "k2"), Type: DisableKey, Provider: "p", Key: "k2", Reason: "auto"}
+	if err := s.Validate(); err != nil || s.Mode() != FailClosed {
+		t.Fatalf("valid: %v %s", err, s.Mode())
+	}
+	if KeySwitchID("p", "k2") != s.ID || KeySwitchID("p", "k1") == s.ID {
+		t.Fatal("switch ids are not stable per key")
+	}
+	now := time.Now()
+	v := NewView([]Switch{s}, true) // stale: fail-closed still applies
+	if v.KeyDisabled("p", "k2", now) != s.ID || v.KeyDisabled("p", "k1", now) != "" || v.KeyDisabled("q", "k2", now) != "" {
+		t.Fatal("KeyDisabled")
+	}
+	snap, err := config.Load([]byte(`schema_version: 1
+providers:
+  p: {dialect: openai, base_url: "http://x", credentials: [{ref: "env://A"}, {ref: "env://B", alias: k2}]}
+targets:
+  t: {provider: p, model: m}
+scenes:
+  s: {budget_ms: 1000, chain: [{name: s1, candidates: [{target: t}]}]}
+`), "r", 1, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(snap); err != nil {
+		t.Fatal(err)
+	}
+	s.Key = "k3"
+	if err := s.Check(snap); err == nil || !strings.Contains(err.Error(), `no key "k3"`) {
+		t.Fatalf("unknown key: %v", err)
+	}
+	// A disable_key switch does not remove the provider's targets.
+	if v.Disabled("s", snap.Targets["t"], now) != "" {
+		t.Fatal("disable_key removed a target")
 	}
 }
 

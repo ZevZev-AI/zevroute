@@ -30,6 +30,8 @@ type Executor struct {
 	Client   *dialect.Client
 	Breakers *breaker.Registry
 	Keys     *credential.Pools
+	// KeyGuard disables keys that keep failing authentication (nil: off).
+	KeyGuard *credential.Guard
 	State    state.Store
 	Metrics  *telemetry.Metrics
 	Now      func() time.Time
@@ -357,6 +359,7 @@ func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, 
 	}
 	switch {
 	case res.Class == outcome.OK:
+		r.e.KeyGuard.Observe(t.Provider, key.Alias, res.Class, 0)
 		r.out.Committed, r.out.Class = true, outcome.OK
 		if escalated {
 			r.layer(5)
@@ -376,18 +379,20 @@ func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, 
 		return true
 	}
 
+	var cool time.Duration
 	if res.KeyCooldown > 0 {
-		r.e.Keys.Cool(t.Provider, key.Alias, res.KeyCooldown, r.e.Now())
+		cool = res.KeyCooldown
 	} else if res.Class == outcome.Overloaded || res.Class == outcome.UpstreamAuth {
-		cool := res.RetryAfter
+		cool = res.RetryAfter
 		if cool <= 0 || cool > time.Minute {
 			cool = 5 * time.Second
 			if res.Class == outcome.UpstreamAuth {
 				cool = time.Minute
 			}
 		}
-		r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
 	}
+	r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
+	r.e.KeyGuard.Observe(t.Provider, key.Alias, res.Class, cool)
 
 	eff := outcome.Effective(plan.Replay, t.Provider.Semantics)
 	if !outcome.MayReplay(res.Class, eff) {
