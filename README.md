@@ -8,7 +8,7 @@
 
 完整设计见 [docs/design.md](docs/design.md)。
 
-> 状态：**M9**，尚未发布正式版本，配置格式可能变化。
+> 状态：**M10**，尚未发布正式版本，配置格式可能变化。
 
 ## 快速体验
 
@@ -417,8 +417,8 @@ printf '%s\n' "$KEY1" "$KEY2" | zrctl provider add acme --base-url https://api.a
 zrctl provider models acme                       # 经在线网关调用方言的 models_endpoint，标出已有 Target 和能力库匹配
 zrctl provider models acme --add acme-large      # 或 --add-new：为列表里所有还没有 Target 的模型各建一个
 # 2) 一致性探测：由在线网关执行（只有网关能解开密钥），结果存档
-zrctl provider test acme            # auth / chat / stream / json / image / native / invalid / latency，--items 可加 tools
-# 3) 晋级：探测未通过的能力（json / tools / stream / 图片输入 / 单个原生参数）会自动去掉；auth / chat / invalid 未通过时拒绝晋级
+zrctl provider test acme            # auth / chat / stream / json / image / audio / video / native / invalid / latency，--items 可加 tools
+# 3) 晋级：探测未通过的能力（json / tools / stream / 图片、音频、视频输入 / 单个原生参数）会自动去掉；auth / chat / invalid 未通过时拒绝晋级
 zrctl provider promote acme --to canary
 zrctl provider promote acme --to enabled
 zrctl provider disable acme         # 下架；remove 在仍被场景显式引用时拒绝，并列出引用位置
@@ -724,7 +724,7 @@ zrctl secrets delete relay-key                          # 当前活动 Release �
 
 | 已完成 | 下一步 |
 |---|---|
-| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言 | 音频 / 视频探测样本 |
+| OpenAI / Anthropic / Gemini 三种上游协议与跨协议兜底；方言引擎（内置方言目录、映射操作、CEL 错误规则、鉴权方式、模型改名）；Provider / Target / Scene / Stage 模型与严格校验；场景规则；候选级与状态码级兜底条件；同目标重试；资格过滤与原生参数；兼容分桶与车道；Key 池与 Key 级冷却；统一 Budget / Outcome / Breaker；故障域；配额（进程内或 Redis 共享，按渠道或渠道×场景）与实例并发；共享熔断（Redis）；自适应份额恢复与 spillover；时段权重；灰度 / A/B variants；流式首事件确认；etcd + LKG + bootstrap 加载；准入与 draining；Prometheus 指标与 attempt trace；`zrctl validate/plan/publish`；docker compose（以上为 M1）。**M2**：托管密钥库（HPKE）；运维开关；发布管理（diff / 回滚 / 收敛 / 审计）；零代码渠道上架（选择器、模型能力库、一致性探测、`zrctl provider`）；最小 Console（渠道 / 开关 / 发布，三级角色）。**M3**：提示词变体与 `set_headers`；WASM 方言插件；`media` 预处理（本地 + 远端 + 溢出、S3 兼容 ObjectStore）；上下文缓存；影子流量（inline + durable）；`IngressCodec` / `ConfigImporter` 扩展点；`zrctl import` 对齐报告与决策回放；plan-only / mirror 模式。**M4**：Dashboard（总览、场景与兜底漏斗、Target、请求瀑布图、影子对比、计划模拟、审计；Console 前端迁到 React/Vite）；Stage 去向指标；Target 定价与成本估算；`zrload` 演示流量。**M5**：对冲请求（`pick: hedged`）；Embedding 场景（`/v1/embeddings`，OpenAI 与 Gemini 上游）；OpenTelemetry trace 导出；Helm chart；厂商内置方言（deepseek / dashscope / moonshot / zhipu / mistral）；`generic_json` 协议族；文本预处理（脱敏、裁剪、`pipelines` 串联）。**M6**：Anthropic 兼容入口（`/v1/messages`）与 Responses 入口（`/v1/responses`）；上架时拉取上游模型列表（`zrctl provider models`、Console）；`image` / `native` 探测项。**M7**：`serve --with-console` 单进程模式；方言里的服务账号与 OAuth client credentials 鉴权（token 缓存与提前刷新）；内置 `vertex-gemini` 方言。**M8**：大媒体流式上传（磁盘暂存区、请求体流式 base64、对象存储流式上传）。**M9**：SigV4 签名鉴权（含会话令牌、暂存媒体的流式哈希）；AWS 二进制事件流；内置 `bedrock-anthropic` 方言。**M10**：`audio` / `video` 探测项（内置 WAV 与 MP4 样本） | 方言 `stream` 的 `ndjson` 格式与流字段位置声明 |
 
 ## 许可
 

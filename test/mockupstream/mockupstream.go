@@ -47,6 +47,9 @@ type Behavior struct {
 	RejectFields []string `json:"reject_fields,omitempty"`
 	// NoImages answers 400 to requests carrying images.
 	NoImages bool `json:"no_images,omitempty"`
+	// NoAudio and NoVideo answer 400 to requests carrying audio or video.
+	NoAudio bool `json:"no_audio,omitempty"`
+	NoVideo bool `json:"no_video,omitempty"`
 }
 
 // Server is the mock upstream.
@@ -349,7 +352,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 	} else if proto == openai && body.Temperature != nil && (*body.Temperature < 0 || *body.Temperature > 2) {
 		status, errBody = http.StatusBadRequest, `{"error":{"message":"temperature must be between 0 and 2","type":"invalid_request_error","param":"temperature"}}`
 	}
-	if errBody == "" && (len(b.RejectFields) > 0 || b.NoImages) {
+	if errBody == "" && (len(b.RejectFields) > 0 || b.NoImages || b.NoAudio || b.NoVideo) {
 		var top map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &top)
 		for _, f := range b.RejectFields {
@@ -359,6 +362,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, proto protocol, p
 		}
 		if b.NoImages && (bytes.Contains(raw, []byte(`"image_url"`)) || bytes.Contains(raw, []byte(`"inlineData"`)) || bytes.Contains(raw, []byte(`"type":"image"`))) {
 			status, errBody = http.StatusBadRequest, `{"error":{"message":"this model does not accept images","type":"invalid_request_error"}}`
+		}
+		if b.NoAudio && (bytes.Contains(raw, []byte(`"input_audio"`)) || bytes.Contains(raw, []byte(`"mimeType":"audio/`))) {
+			status, errBody = http.StatusBadRequest, `{"error":{"message":"this model does not accept audio","type":"invalid_request_error"}}`
+		}
+		if b.NoVideo && (bytes.Contains(raw, []byte(`"video_url"`)) || bytes.Contains(raw, []byte(`"mimeType":"video/`))) {
+			status, errBody = http.StatusBadRequest, `{"error":{"message":"this model does not accept video","type":"invalid_request_error"}}`
 		}
 	}
 	if status != 0 && status != http.StatusOK && b.WrapErrors {

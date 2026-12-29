@@ -4,13 +4,8 @@
 package probe
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -39,14 +34,23 @@ const (
 	Latency Item = "latency" // small-sample P50 / P95
 	Embed   Item = "embed"   // embedding models: one vector per input
 	Image   Item = "image"   // a small inline image is accepted (targets declaring image)
+	Audio   Item = "audio"   // a short inline WAV clip is accepted (targets declaring audio)
+	Video   Item = "video"   // a one-second inline MP4 is accepted (targets declaring video)
 	Native  Item = "native"  // each whitelisted native parameter is accepted
 )
 
 // DefaultItems run when none are chosen. Tools is opt-in.
-var DefaultItems = []Item{Auth, Chat, Stream, JSON, Image, Native, Invalid, Latency}
+var DefaultItems = []Item{Auth, Chat, Stream, JSON, Image, Audio, Video, Native, Invalid, Latency}
 
 // AllItems lists every item.
-var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Image, Native, Invalid, Latency, Embed}
+var AllItems = []Item{Auth, Chat, Stream, JSON, Tools, Image, Audio, Video, Native, Invalid, Latency, Embed}
+
+// mediaItems maps the multimodal items to the modality each checks.
+var mediaItems = map[Item]string{Image: "image", Audio: "audio", Video: "video"}
+
+// Modality returns the input modality a multimodal item checks ("" for
+// other items).
+func Modality(it Item) string { return mediaItems[it] }
 
 // Result is one item's outcome.
 type Result struct {
@@ -170,8 +174,8 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 			add(r)
 			continue
 		}
-		if it == Image && (embedding || generic || !t.Modalities["image"]) {
-			r.Skipped, r.Detail = true, "target does not declare image input"
+		if m := mediaItems[it]; m != "" && (embedding || generic || !t.Modalities[m]) {
+			r.Skipped, r.Detail = true, "target does not declare "+m+" input"
 			add(r)
 			continue
 		}
@@ -238,10 +242,14 @@ func (p *Prober) Run(ctx context.Context, t *config.CTarget, items []Item, relea
 					r.Detail = "no tool_calls in the response"
 				}
 			}
-		case Image:
-			res, _, _ := p.call(ctx, t, key, imageRequest, false)
+		case Image, Audio, Video:
+			res, _, _ := p.call(ctx, t, key, mediaRequests[it], false)
 			r.Pass = res.Class == outcome.OK
-			if !r.Pass {
+			switch {
+			case res.Class == outcome.Skipped && strings.HasPrefix(res.Detail, "translate:"):
+				// The protocol family cannot carry this modality at all.
+				r.Detail = "the dialect cannot send " + mediaItems[it] + " input (" + res.Detail + ")"
+			case !r.Pass:
 				r.Detail = describe(res)
 			}
 		case Native:
@@ -346,24 +354,6 @@ func (p *Prober) native(ctx context.Context, t *config.CTarget, key credential.K
 		r.Detail = strings.Join(keys, ", ") + " accepted"
 	}
 }
-
-// imageRequest asks about a small inline PNG.
-var imageRequest = func() string {
-	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
-	for y := 0; y < 32; y++ {
-		for x := 0; x < 32; x++ {
-			c := color.RGBA{R: 220, G: 40, B: 40, A: 255}
-			if x >= 16 {
-				c = color.RGBA{R: 40, G: 80, B: 220, A: 255}
-			}
-			img.Set(x, y, c)
-		}
-	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
-	return `{"messages":[{"role":"user","content":[{"type":"text","text":"Name the two colors in this image."},{"type":"image_url","image_url":{"url":"` + url + `"}}]}],"max_tokens":16}`
-}()
 
 func hasToolCall(body string) bool {
 	var c struct {

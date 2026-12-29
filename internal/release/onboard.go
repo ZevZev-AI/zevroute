@@ -202,9 +202,10 @@ func ApplyProbe(doc *config.Document, provider string, reports map[string]probe.
 			case it == probe.Stream && !t.Capabilities.NoStream:
 				t.Capabilities.NoStream = true
 				notes = append(notes, name+": streaming disabled (probe failed)")
-			case it == probe.Image && slices.Contains(t.Capabilities.Modalities, "image"):
-				t.Capabilities.Modalities = slices.DeleteFunc(slices.Clone(t.Capabilities.Modalities), func(m string) bool { return m == "image" })
-				notes = append(notes, name+": image input removed (probe failed)")
+			case probe.Modality(it) != "" && slices.Contains(t.Capabilities.Modalities, probe.Modality(it)):
+				m := probe.Modality(it)
+				t.Capabilities.Modalities = slices.DeleteFunc(slices.Clone(t.Capabilities.Modalities), func(x string) bool { return x == m })
+				notes = append(notes, name+": "+m+" input removed (probe failed)")
 			}
 		}
 		for _, x := range r.Results {
