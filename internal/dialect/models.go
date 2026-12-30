@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ZevZev-AI/zevroute/internal/config"
+	"github.com/ZevZev-AI/zevroute/internal/credential"
 	"github.com/ZevZev-AI/zevroute/internal/mapping"
 )
 
@@ -22,7 +23,8 @@ const maxModelsBody = 4 << 20
 
 // ListModels asks the provider's upstream for its model ids through the
 // dialect's models_endpoint, authenticating with key like real traffic.
-func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, key string) ([]string, error) {
+func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, k credential.Key) ([]string, error) {
+	key := k.Value
 	d := prov.Dialect
 	if d == nil || d.Models == nil || d.ModelsList == nil {
 		return nil, ErrNoModelsEndpoint
@@ -39,7 +41,7 @@ func (c *Client) ListModels(ctx context.Context, prov *config.CProvider, key str
 	if err != nil {
 		return nil, err
 	}
-	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
+	u := baseURL(Call{Target: &config.CTarget{Provider: prov}, Key: k}) + path
 	h, u, tok, err := authorize(fam, d, prov, key, u, fh)
 	if err != nil {
 		return nil, err

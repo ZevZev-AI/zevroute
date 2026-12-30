@@ -43,6 +43,10 @@ type Attempt struct {
 	// Error summarizes an upstream error response, redacted (status,
 	// code, type and a short message; never the request).
 	Error *ErrorSummary `json:"error,omitempty"`
+	// Tier is the priority tier value sent upstream; TrafficType the
+	// traffic type the upstream reported.
+	Tier        string `json:"tier,omitempty"`
+	TrafficType string `json:"traffic_type,omitempty"`
 }
 
 // Tokens are one attempt's token counts; In includes CachedIn and
@@ -77,6 +81,8 @@ type Trace struct {
 	Stream     bool      `json:"stream"`
 	// Operation is set for non-chat requests (embeddings).
 	Operation string `json:"operation,omitempty"`
+	// Priority is the effective priority level (after X-ZR-Priority).
+	Priority string `json:"priority,omitempty"`
 	// Mode is set when the gateway runs in plan-only or mirror mode.
 	Mode          string    `json:"mode,omitempty"`
 	DeadlineMS    int64     `json:"deadline_ms"`

@@ -76,7 +76,22 @@ type CDialect struct {
 	// it first (nil: sent as given).
 	SchemaField string
 	Lowering    *schema.Lowering
+	// Priority is how the priority level reaches the upstream and how its
+	// traffic type comes back (nil: neither).
+	Priority *CPriority
 }
+
+// CPriority is a compiled dialect priority block.
+type CPriority struct {
+	Header        string
+	Field         mapping.Path
+	Values        map[string]string
+	TrafficHeader string
+	TrafficField  mapping.Path
+}
+
+// Sends reports whether a tier value has somewhere to go.
+func (p *CPriority) Sends() bool { return p != nil && (p.Header != "" || p.Field != nil) }
 
 // Streams reports whether the dialect can carry streamed requests.
 func (d *CDialect) Streams() bool {
@@ -273,6 +288,9 @@ func mergeDialect(p, c Dialect) Dialect {
 	}
 	if c.SchemaLowering != nil {
 		out.SchemaLowering = c.SchemaLowering
+	}
+	if c.Priority != nil {
+		out.Priority = c.Priority
 	}
 	return out
 }
@@ -475,6 +493,9 @@ func compileDialect(e *errs, where, name string, s Dialect) *CDialect {
 			e.add("%s: generic_json streams only with stream.text; remove endpoint.stream_path", where)
 		}
 	}
+	if pr := s.Priority; pr != nil {
+		d.Priority = compilePriority(e, where+": priority", pr)
+	}
 	if r := s.Response; r != nil {
 		d.RequestID = r.RequestIDHeader
 		if r.Text != "" {
@@ -576,4 +597,49 @@ func checkDialectVars(e *errs, where string, d *CDialect, vars map[string]string
 		sort.Strings(missing)
 		e.add("%s: dialect %s uses undefined variables %v (set them in dialect vars or provider dialect_vars)", where, d.Name, missing)
 	}
+}
+
+var headerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
+
+func compilePriority(e *errs, where string, p *DialectPriority) *CPriority {
+	c := &CPriority{Header: p.Header, TrafficHeader: p.TrafficHeader}
+	for _, h := range []string{p.Header, p.TrafficHeader} {
+		if h != "" && (!headerName.MatchString(h) || isSensitiveHeader(h)) {
+			e.add("%s: %q is not a usable header name", where, h)
+		}
+	}
+	var err error
+	if p.Field != "" {
+		if c.Field, err = mapping.ParsePath(p.Field, false); err != nil || len(c.Field) == 0 {
+			e.add("%s: field: %v", where, err)
+		}
+	}
+	if p.Header != "" && p.Field != "" {
+		e.add("%s: set header or field, not both", where)
+	}
+	if p.TrafficField != "" {
+		if c.TrafficField, err = mapping.ParsePath(p.TrafficField, false); err != nil {
+			e.add("%s: traffic_field: %v", where, err)
+		}
+	}
+	c.Values = checkPriorityValues(e, where+" values", p.Values)
+	if len(c.Values) > 0 && !c.Sends() {
+		e.add("%s: values need header or field", where)
+	}
+	return c
+}
+
+var tierValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$`)
+
+// checkPriorityValues validates a level -> tier map.
+func checkPriorityValues(e *errs, where string, m map[string]string) map[string]string {
+	for k, v := range m {
+		if !validPriority(k) {
+			e.add("%s: unknown priority level %q (critical, standard or batch)", where, k)
+		}
+		if !tierValue.MatchString(v) {
+			e.add("%s: value %q for %s must be letters, digits or _.:/- (at most 64)", where, v, k)
+		}
+	}
+	return m
 }

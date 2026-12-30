@@ -23,6 +23,8 @@ type Rendered struct {
 	Body   []byte
 	Family string
 	Model  string
+	// Tier is the priority tier value sent ("" none).
+	Tier string
 
 	fam     family
 	dialect *config.CDialect
@@ -163,6 +165,27 @@ func Render(call Call) (Rendered, error) {
 			return Rendered{}, err
 		}
 	}
+	tier := ""
+	if d != nil && d.Priority.Sends() && call.Priority != "" {
+		tier = call.Target.TierValue(call.Priority)
+	}
+	if tier != "" && d.Priority.Field != nil && !embed {
+		obj, err := mapping.DecodeObject(body)
+		if err != nil {
+			return Rendered{}, err
+		}
+		if err := d.Priority.Field.Set(obj, tier); err != nil {
+			return Rendered{}, fmt.Errorf("dialect %s: priority.field: %w", d.Name, err)
+		}
+		if body, err = json.Marshal(obj); err != nil {
+			return Rendered{}, err
+		}
+	}
+	if famName == "gemini" && !embed {
+		if body, err = dropEmptyGeminiParts(body); err != nil {
+			return Rendered{}, err
+		}
+	}
 	if d != nil {
 		tmpl := d.Path
 		if stream && d.StreamPath != "" {
@@ -177,7 +200,7 @@ func Render(call Call) (Rendered, error) {
 			}
 		}
 	}
-	u := strings.TrimRight(prov.Spec.BaseURL, "/") + path
+	u := baseURL(call) + path
 
 	h, u, tok, err := authorize(fam, d, prov, call.Key.Value, u, fh)
 	if err != nil {
@@ -200,10 +223,22 @@ func Render(call Call) (Rendered, error) {
 	for k, v := range call.Target.Spec.Headers {
 		h.Set(k, v)
 	}
+	if tier != "" && d.Priority.Header != "" {
+		h.Set(d.Priority.Header, tier)
+	}
 	for k, vs := range call.Headers {
 		h[k] = vs
 	}
-	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, fam: fam, dialect: d, token: tok}, nil
+	return Rendered{URL: u, Header: h, Body: body, Family: famName, Model: model, Tier: tier, fam: fam, dialect: d, token: tok}, nil
+}
+
+// baseURL is where call goes: the key's own address when it carries one,
+// else the provider's base_url.
+func baseURL(call Call) string {
+	if call.Key.BaseURL != "" {
+		return strings.TrimRight(call.Key.BaseURL, "/")
+	}
+	return strings.TrimRight(call.Target.Provider.Spec.BaseURL, "/")
 }
 
 // authorize builds the upstream headers for u: family headers fh, the

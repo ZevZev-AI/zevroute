@@ -17,7 +17,7 @@ export interface Switch {
 export interface Attempt {
   stage: string; target: string; key?: string; outcome: string; reason?: string; status?: number;
   start_ms: number; ms?: number; ttft_ms?: number; probe?: boolean; upstream_id?: string; abandoned_after_submit?: boolean;
-  hedge?: boolean; integrity?: string;
+  hedge?: boolean; integrity?: string; tier?: string; traffic_type?: string;
   tokens?: { in?: number; out?: number; cached_in?: number; cache_write?: number };
   error?: { code?: string; type?: string; message?: string };
 }

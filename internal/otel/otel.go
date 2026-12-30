@@ -117,6 +117,7 @@ func (e *Exporter) Export(parent context.Context, t telemetry.Trace) {
 	for k, v := range map[string]string{
 		"zevroute.caller": t.Caller, "zevroute.rule": t.Rule, "zevroute.variant": t.Variant,
 		"zevroute.model": t.Model, "zevroute.operation": t.Operation, "zevroute.mode": t.Mode,
+		"zevroute.priority": t.Priority,
 	} {
 		if v != "" {
 			attrs = append(attrs, attribute.String(k, v))
@@ -171,6 +172,12 @@ func (e *Exporter) Export(parent context.Context, t telemetry.Trace) {
 		}
 		if a.Integrity != "" {
 			aattrs = append(aattrs, attribute.String("zevroute.integrity", a.Integrity))
+		}
+		if a.Tier != "" {
+			aattrs = append(aattrs, attribute.String("zevroute.tier", a.Tier))
+		}
+		if a.TrafficType != "" {
+			aattrs = append(aattrs, attribute.String("zevroute.traffic_type", a.TrafficType))
 		}
 		if er := a.Error; er != nil {
 			for k, v := range map[string]string{"error.type": er.Type, "zevroute.error.code": er.Code, "zevroute.error.message": er.Message} {

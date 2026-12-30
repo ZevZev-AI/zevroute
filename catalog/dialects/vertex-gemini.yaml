@@ -11,3 +11,6 @@ auth: {type: service_account, scope: "https://www.googleapis.com/auth/cloud-plat
 vars: {location: us-central1}
 # The publisher model list is not the generateContent naming.
 models_endpoint: {disabled: true}
+# Provisioned throughput: priority_values such as {critical: dedicated,
+# batch: shared} on the provider or target.
+priority: {header: X-Vertex-AI-LLM-Request-Type, traffic_field: "$.usageMetadata.trafficType"}

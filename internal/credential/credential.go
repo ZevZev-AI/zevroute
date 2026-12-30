@@ -3,8 +3,11 @@
 package credential
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -18,6 +21,9 @@ import (
 type Key struct {
 	Alias string
 	Value string
+	// BaseURL replaces the provider's base_url for requests made with this
+	// key ("" keeps it); see config.Provider.KeyBaseURLHosts.
+	BaseURL string
 }
 
 // SecretSource resolves secret://<id> references (the managed secret store).
@@ -105,7 +111,10 @@ func (p *Pools) Pick(prov *config.CProvider, exclude map[string]bool, now time.T
 			}
 			v, err := p.resolve(creds[o.i].Ref, now)
 			if err == nil {
-				return Key{Alias: alias(prov, o.i), Value: v}, nil
+				var base string
+				if v, base, err = splitKey(prov, v); err == nil {
+					return Key{Alias: alias(prov, o.i), Value: v, BaseURL: base}, nil
+				}
 			}
 			total -= o.w
 			opts = append(opts[:j], opts[j+1:]...)
@@ -206,6 +215,61 @@ func (p *Pools) resolve(ref string, now time.Time) (string, error) {
 		return v, nil
 	}
 	return "", ErrNoCredential
+}
+
+// ErrKeyBaseURL means a credential names an address its provider does not
+// allow.
+var ErrKeyBaseURL = errors.New("credential base_url not allowed")
+
+// splitKey reads a {"key", "base_url"} credential for providers that allow
+// one (key_base_url_hosts); any other value is the key itself.
+func splitKey(prov *config.CProvider, v string) (key, base string, err error) {
+	if len(prov.Spec.KeyBaseURLHosts) == 0 || !strings.HasPrefix(strings.TrimSpace(v), "{") {
+		return v, "", nil
+	}
+	var kv struct {
+		Key     *string `json:"key"`
+		BaseURL string  `json:"base_url"`
+	}
+	if json.Unmarshal([]byte(v), &kv) != nil || kv.Key == nil {
+		// Some other JSON credential (a service-account file, say).
+		return v, "", nil
+	}
+	if *kv.Key == "" {
+		return "", "", ErrNoCredential
+	}
+	if kv.BaseURL == "" {
+		return *kv.Key, "", nil
+	}
+	if !AllowedBaseURL(prov, kv.BaseURL) {
+		return "", "", ErrKeyBaseURL
+	}
+	return *kv.Key, strings.TrimRight(kv.BaseURL, "/"), nil
+}
+
+// AllowedBaseURL reports whether a credential may send prov's requests to
+// raw: http(s) without userinfo, query or fragment, with the host of the
+// provider's base_url or one listed in key_base_url_hosts.
+func AllowedBaseURL(prov *config.CProvider, raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if own, err := url.Parse(prov.Spec.BaseURL); err == nil {
+		if u.Scheme == "http" && own.Scheme != "http" {
+			return false // no downgrade from an https provider
+		}
+		if strings.EqualFold(own.Host, u.Host) {
+			return true
+		}
+	}
+	host := strings.ToLower(u.Host)
+	for _, h := range prov.Spec.KeyBaseURLHosts {
+		if h == host || (!strings.Contains(h, ":") && u.Port() == "" && h == strings.ToLower(u.Hostname())) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve resolves one reference (env://, file://, secret://) outside a
