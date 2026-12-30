@@ -36,7 +36,7 @@
    - CHANGELOG 新增 `## [X.Y.Z]` 小节，写明变更和升级说明；
    - `deploy/helm/zevroute/Chart.yaml` 的 `appVersion` 改为 `X.Y.Z`；
    - 如果 chart 本身有变化，同时提升 chart 的 `version`；
-   - README 的状态行同步更新。
+   - README「状态」一节和「安装」表格里的版本号同步更新。
 2. 合并后，在本地运行一次 `./scripts/dist.sh vX.Y.Z`，确认可以构建。如果 `appVersion` 与版本号不一致，脚本会直接失败。
 3. 给合并提交打 tag 并推送：`git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`。
 4. [release 工作流](../.github/workflows/release.yml)会依次执行：
