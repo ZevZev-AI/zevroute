@@ -1,15 +1,19 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.24-bookworm AS build
+# The build stage runs on the build host and cross-compiles, so a multi-arch
+# build (docker buildx --platform linux/amd64,linux/arm64) needs no emulation.
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/ZevZev-AI/zevroute/app/gateway.Version=${VERSION}" -o /out/zevroute ./cmd/zevroute \
- && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/zrctl ./cmd/zrctl \
- && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/mockupstream ./cmd/mockupstream \
- && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/zrload ./cmd/zrload \
- && mkdir -p /state
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN set -e; export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH; \
+    for c in zevroute zrctl mockupstream zrload; do \
+      go build -trimpath -ldflags "-s -w -X github.com/ZevZev-AI/zevroute/internal/version.Version=${VERSION}" -o /out/$c ./cmd/$c; \
+    done; \
+    mkdir -p /state
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/ /usr/local/bin/

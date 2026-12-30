@@ -6,9 +6,9 @@
 - 统一的预算模型、Outcome 分类、熔断器和重放规则
 - 调用方统一使用 OpenAI Chat Completions 接口；上游可以是 OpenAI 兼容、Anthropic Messages 或 Gemini generateContent，同一条兜底链可以跨协议切换
 
-完整设计见 [docs/design.md](docs/design.md)，后续里程碑见 [docs/roadmap.md](docs/roadmap.md)。
+完整设计见 [docs/design.md](docs/design.md)，后续里程碑见 [docs/roadmap.md](docs/roadmap.md)，版本与发布流程见 [docs/releasing.md](docs/releasing.md)。
 
-> 状态：**M21**，尚未发布正式版本，配置格式可能变化。
+> 状态：**v0.1.0**，首个版本，包含路线图 M1–M21。`1.0` 之前次版本之间仍可能有不兼容变更，见[兼容性约定](docs/releasing.md#兼容性约定)与 [CHANGELOG](CHANGELOG.md)。
 
 ## 快速体验
 
@@ -65,6 +65,17 @@ curl -s -X PUT localhost:8000/_mock/behaviors/flash-relay -d '{"delay_ms":1200}'
 
 换成 `{"content":"not json"}`（输出不合规）或 `{"status":503}` 可以看到熔断器自动接管：漏斗转向下一 Stage，Target 页熔断状态变为“熔断”。
 
+## 安装
+
+每个版本在 [GitHub Releases](https://github.com/ZevZev-AI/zevroute/releases) 提供 linux / darwin（amd64、arm64）的归档，内含 `zevroute`、`zrctl`、`mockupstream`、`zrload` 和示例配置，校验和见 `SHA256SUMS`。镜像：
+
+```sh
+docker pull ghcr.io/zevzev-ai/zevroute:0.1.0
+docker run --rm ghcr.io/zevzev-ai/zevroute:0.1.0 version
+```
+
+从源码安装：`go install github.com/ZevZev-AI/zevroute/cmd/...@v0.1.0`。
+
 ## 部署到 Kubernetes
 
 [deploy/helm/zevroute](deploy/helm/zevroute) 是 Helm chart：网关（Deployment + Service + PDB，可选 HPA），可选 Console（含 Ingress）和 durable 影子 worker，可选 ServiceMonitor 与 NetworkPolicy。有 `etcd.endpoints` 时是集群模式（Release 由 `zrctl publish` 发布），否则用 `bootstrapConfig` 文件模式。所有令牌都从已有 Secret 引用，chart 不接收明文令牌。Pod 以非 root、只读根文件系统运行。
@@ -93,6 +104,7 @@ helm install zr deploy/helm/zevroute -f my-values.yaml
 | `zrctl import` / `zrctl replay` | 配置转译与决策回放，见下文 |
 | `zrctl plugin push/inspect/run` | WebAssembly 方言插件，见下文 |
 | `zrctl secrets init/put/list/delete/rotate/activate/reseal` | 托管密钥库，见下文；`init --if-missing` 可重复执行，用于自动化引导 |
+| `zevroute version` / `zrctl version` | 版本号；`zrctl version` 还输出它能处理的 `schema_version` |
 
 ## 开发
 
@@ -100,6 +112,8 @@ helm install zr deploy/helm/zevroute -f my-values.yaml
 go test -race ./...
 go run ./cmd/zrctl validate --config examples/config.yaml
 ```
+
+性能基线与基准测试见 [docs/benchmark.md](docs/benchmark.md)。
 
 端到端测试（`internal/server/e2e*_test.go`）用可编程的模拟上游（`test/mockupstream`，支持三种协议）覆盖每一层兜底：发送前剔除（资格、熔断）、Key 轮换、同层切换、跨层降级、故障域跳过、预算预留、重放保护、候选级兜底条件、场景规则、兼容分桶、流式首字节边界、终局兜底、跨协议兜底、多实例共享配额、variants 与 spillover。共享状态测试使用内嵌的 miniredis，不需要外部 Redis。
 

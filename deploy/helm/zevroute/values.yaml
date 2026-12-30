@@ -1,8 +1,9 @@
 # Default values for zevroute.
 
 image:
-  # Build it with `docker build -t <registry>/zevroute:<tag> .` from the repository root.
-  repository: zevroute
+  # Release images are published here for each vX.Y.Z tag (linux/amd64 and
+  # linux/arm64). To use your own build: `docker build -t <registry>/zevroute:<tag> .`
+  repository: ghcr.io/zevzev-ai/zevroute
   # Defaults to the chart appVersion.
   tag: ""
   pullPolicy: IfNotPresent

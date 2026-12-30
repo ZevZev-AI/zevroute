@@ -226,7 +226,7 @@ scenes:
 `
 
 type harness struct {
-	t    *testing.T
+	t    testing.TB
 	mock *mockupstream.Server
 	ms   *httptest.Server
 	url  string
@@ -252,7 +252,7 @@ func newHarnessWith(t *testing.T, mock *mockupstream.Server, ms *httptest.Server
 
 // buildHarness builds a gateway from a configuration template; repl are
 // extra placeholder/value pairs besides {{MOCK}} and {{DEAD}}.
-func buildHarness(t *testing.T, mock *mockupstream.Server, ms *httptest.Server, st state.Store, tmpl string, repl ...string) *harness {
+func buildHarness(t testing.TB, mock *mockupstream.Server, ms *httptest.Server, st state.Store, tmpl string, repl ...string) *harness {
 	t.Helper()
 	t.Setenv("ZR_T_A1", "secret-key-one")
 	t.Setenv("ZR_T_A2", "secret-key-two")
