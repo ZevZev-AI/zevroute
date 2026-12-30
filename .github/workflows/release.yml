@@ -1,0 +1,58 @@
+name: release
+# Push a vX.Y.Z tag on main to publish:
+#   - a GitHub release with the archives and SHA256SUMS from scripts/dist.sh,
+#     and the notes for that version from CHANGELOG.md;
+#   - the image ghcr.io/zevzev-ai/zevroute:X.Y.Z (linux/amd64, linux/arm64).
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod}
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: go run ./cmd/zrctl validate --config examples/config.yaml
+  github-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod}
+      - name: build archives
+        run: ./scripts/dist.sh "$GITHUB_REF_NAME"
+      - name: release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v h="## [$v]" '$0 == h {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $v" >&2; exit 1; }
+      - name: create release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag $pre
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: {contents: read, packages: write}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}"}
+      - name: build and push
+        run: |
+          docker buildx build --push --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION="$GITHUB_REF_NAME" \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.version="${GITHUB_REF_NAME#v}" \
+            -t "ghcr.io/zevzev-ai/zevroute:${GITHUB_REF_NAME#v}" .

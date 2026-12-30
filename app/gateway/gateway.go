@@ -56,10 +56,9 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/store"
 	"github.com/ZevZev-AI/zevroute/internal/telemetry"
 	zusage "github.com/ZevZev-AI/zevroute/internal/usage"
+	"github.com/ZevZev-AI/zevroute/internal/version"
 	"github.com/ZevZev-AI/zevroute/pkg/ingress"
 )
-
-var Version = "dev"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -77,7 +76,7 @@ func Main() {
 			os.Exit(1)
 		}
 	case "version":
-		fmt.Println(Version)
+		fmt.Println(version.String())
 	default:
 		usage()
 	}
@@ -306,7 +305,7 @@ func serve(role string, args []string) error {
 		registrar = &instance.Registrar{
 			Store: kv.Etcd{Client: cli}, Prefix: *etcdPrefix, Log: log, Kick: kick,
 			Info: func() instance.Info {
-				info := instance.Info{ID: id, Version: Version, Role: role, Admin: adminAddr, Started: started,
+				info := instance.Info{ID: id, Version: version.String(), Role: role, Admin: adminAddr, Started: started,
 					SchemaVersions: []int{config.SchemaVersion}, Rejected: lastReject.Load()}
 				if s := loader.Current(); s != nil {
 					info.Release, info.Source = s.Release, s.Source
@@ -433,7 +432,7 @@ func serve(role string, args []string) error {
 			return fmt.Errorf("--otel-headers: %w", err)
 		}
 		host, _ := os.Hostname()
-		exp, err := zotel.New(context.Background(), zotel.Options{Endpoint: *otelEndpoint, Headers: headers, SampleRatio: *otelSample, Version: Version, Instance: host})
+		exp, err := zotel.New(context.Background(), zotel.Options{Endpoint: *otelEndpoint, Headers: headers, SampleRatio: *otelSample, Version: version.String(), Instance: host})
 		if err != nil {
 			return fmt.Errorf("--otel-endpoint: %w", err)
 		}
@@ -495,12 +494,12 @@ func serve(role string, args []string) error {
 		go func() {
 			errs <- stream.Consume(ctx, *shadowGroup, consumer, *shadowWorkers, func(ctx context.Context, job shadow.Job) { runner.Run(ctx, job) })
 		}()
-		log.Info("zevroute shadow-worker started", "version", Version, "admin", *adminListen, "stream", *shadowStream, "group", *shadowGroup, "workers", *shadowWorkers)
+		log.Info("zevroute shadow-worker started", "version", version.String(), "admin", *adminListen, "stream", *shadowStream, "group", *shadowGroup, "workers", *shadowWorkers)
 	} else {
 		srv.Shadow.Inline = shadow.StartInline(ctx, runner, *shadowQueue, *shadowWorkers)
 		api = &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 		go func() { errs <- api.ListenAndServe() }()
-		log.Info("zevroute started", "version", Version, "listen", *listen, "admin", *adminListen, "mode", *modeFlag, "ingress_codecs", ingress.Names())
+		log.Info("zevroute started", "version", version.String(), "listen", *listen, "admin", *adminListen, "mode", *modeFlag, "ingress_codecs", ingress.Names())
 	}
 
 	select {

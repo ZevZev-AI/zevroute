@@ -2,6 +2,14 @@
 
 Deploys the ZevRoute gateway, and optionally the Console and the durable shadow worker.
 
+By default the chart runs the release image `ghcr.io/zevzev-ai/zevroute:<appVersion>`, published for every `vX.Y.Z` tag:
+
+```bash
+helm install zr deploy/helm/zevroute -f my-values.yaml
+```
+
+To run your own build instead:
+
 ```bash
 docker build -t registry.example.com/zevroute:0.1.0 .        # from the repository root
 helm install zr deploy/helm/zevroute -f my-values.yaml \

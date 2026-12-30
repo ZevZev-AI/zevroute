@@ -18,6 +18,7 @@ import (
 
 	"github.com/ZevZev-AI/zevroute/internal/console"
 	"github.com/ZevZev-AI/zevroute/internal/kv"
+	"github.com/ZevZev-AI/zevroute/internal/version"
 )
 
 // consoleFlags are the Console's own flags; serve --with-console takes them
@@ -66,7 +67,7 @@ func startConsole(o consoleFlags, cli *clientv3.Client, prefix string, log *slog
 			errs <- hs.ListenAndServe()
 		}
 	}()
-	log.Info("zevroute console started", "version", Version, "listen", *o.listen, "users", len(users), "prometheus", *o.prom != "")
+	log.Info("zevroute console started", "version", version.String(), "listen", *o.listen, "users", len(users), "prometheus", *o.prom != "")
 	return hs, nil
 }
 

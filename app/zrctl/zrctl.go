@@ -23,6 +23,7 @@ import (
 	"github.com/ZevZev-AI/zevroute/internal/ops"
 	"github.com/ZevZev-AI/zevroute/internal/planner"
 	"github.com/ZevZev-AI/zevroute/internal/request"
+	"github.com/ZevZev-AI/zevroute/internal/version"
 )
 
 func Main() {
@@ -61,6 +62,8 @@ func Main() {
 		err = replayCmd(os.Args[2:])
 	case "plugin":
 		err = pluginCmd(os.Args[2:])
+	case "version":
+		fmt.Printf("zrctl %s (schema_version %d)\n", version.String(), config.SchemaVersion)
 	default:
 		usage()
 	}
@@ -106,6 +109,7 @@ func usage() {
   zrctl secrets rotate --etcd ENDPOINTS --out NEWKEYFILE   (registers a standby key)
   zrctl secrets activate KID --etcd ENDPOINTS
   zrctl secrets reseal --etcd ENDPOINTS --key OLDKEYFILE[,...]
+  zrctl version                                     print the CLI version and the schema_version it understands
   Commands that talk to etcd take --etcd ENDPOINTS (default $ZEVROUTE_ETCD) and --prefix (default /zevroute/v1).`)
 	os.Exit(2)
 }
