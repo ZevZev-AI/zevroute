@@ -1,6 +1,6 @@
 # ZevRoute 后续方案与里程碑（M16 起）
 
-> 状态：M16–M21 已完成，随 v0.1.0 发布（版本与发布流程见 [releasing.md](releasing.md)）。M1–M21 的完成情况见 [README](../README.md#实现状态)，设计依据见 [design.md](design.md)。
+> 状态：M16–M21 已完成，随 v0.1.0 发布（版本与发布流程见 [releasing.md](releasing.md)）。M1–M21 的完成情况见 [CHANGELOG](../CHANGELOG.md)，用法见 [docs/guide](guide/)，设计依据见 [design.md](design.md)。
 > 本文按优先级排列。每个里程碑都写明配置面、行为、可观测性和验收方式，实现时以 design.md 中对应章节的"实现说明"为准。
 
 ## 0. 背景
@@ -30,7 +30,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 **目标**：输出不符合调用方给的 JSON Schema 时，记为一次可兜底的失败，并计入健康度。
 
-落地内容（细节见 README「输出 Schema 校验」、design.md §2.3 `output`、§2.8 `schema_lowering`、§4.4）：
+落地内容（细节见 [输出契约与计量](guide/output.md#输出-schema-校验)、design.md §2.3 `output`、§2.8 `schema_lowering`、§4.4）：
 
 - 场景 `output: {schema: off | observe | enforce, max_errors}`；新 outcome `schema_mismatch`（确定失败、计入熔断、可兜底、502），已加入默认 `enter_on`。
 - Schema 来源：各入口先归一成 chat 请求，统一读 `response_format.json_schema.schema`；Responses 入口的 `text.format` 在归一时已转成这个字段。Anthropic 兼容入口没有标准 schema 字段，不校验；网关没有 Gemini 形状的入口，不需要另读 `responseSchema`。
@@ -46,7 +46,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 **目标**：一是让"快速失败"和"慢失败"走不同的兜底路径；二是实现 design.md §5 已定义的熔断作用域。
 
-落地内容（细节见 README「兜底时机与熔断作用域」、design.md §2.4、§5）：
+落地内容（细节见 [路由与兜底](guide/routing.md#兜底时机与熔断作用域)、design.md §2.4、§5）：
 
 - 候选 `fallback.max_elapsed_ms`：失败耗时超过它时跳过本 Stage 余下候选（`skipped:elapsed_exceeded`），由下一 Stage 的 `enter_on` 决定去向。规划里写成"才进入该候选"，实现时明确为"该候选失败后能否换同级"。
 - Stage `enter_on` 支持 `"elapsed<N"` 和 `"elapsed>=N"`。只有耗时条件不满足时跳过该 Stage 继续往后判断（outcome 不满足仍结束请求，行为不变）；`>=` 是为"慢失败专用 Stage"补的，规划里没有。
@@ -60,7 +60,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 **目标**：主车道让出的份额可以沿链路继续溢出，健康度逐跳衰减。
 
-落地内容（细节见 README「多跳溢出」、design.md §5）：
+落地内容（细节见 [路由与兜底](guide/routing.md)「多跳溢出」、design.md §5）：
 
 - Stage `spillover_max_depth`（默认 1，即原有一跳行为，上限 4）。规划里写成独立的 `spillover: {max_depth, decay}` 块，但候选的 `spillover` 已是目标名字段，所以改为 Stage 字段；衰减方式只有"乘以下游自适应因子"一种，没有设 `decay` 选项。
 - 链沿本 Stage 的候选声明走：收到份额的目标是带 `spillover` 的 adaptive 候选时继续往下，否则就是链尾。
@@ -74,7 +74,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 **目标**：在下载或发送之前拦下过大的媒体，并把转存与回退的边界收紧。
 
-落地内容（细节见 README「前置检查与输出模式」、design.md §8.3）：
+落地内容（细节见 [请求处理](guide/requests.md#前置检查与输出模式)、design.md §8.3）：
 
 - 大小探测放在管线的 `limits.probe_size: range`。超限记 `media_too_large`：413、`RequestInvalid` 类、不计入熔断，并且终止整个请求（不只是不兜底），因为换目标媒体也一样大。只有开了探测的管线才这样处理；没开时下载中超限仍是 `preprocess_failed`，保持原有兜底行为。开了探测但拿不到长度时，下载中超限同样记 `media_too_large`。
 - `public_https` 的基地址配在对象存储上（`public_base_url`），对象键拼接与 `prefix` 规则一致。
@@ -90,7 +90,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 **目标**：计量完整，能用 usage 发现"上游返回成功但实际没读输入"这类静默失败。
 
-落地内容（细节见 README「用量、完整性与错误摘要」、design.md §9）：
+落地内容（细节见 [输出契约与计量](guide/output.md#用量完整性与错误摘要)、design.md §9）：
 
 - **缓存 token**：用量结构增加 `cached_input`，另加 Anthropic 专有的 `cache_write`。
   - 口径统一为 OpenAI 的"输入含缓存"：Anthropic 的三个输入计数相加作为输入总数。
@@ -120,7 +120,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 ## M21：兼容性小项（已完成）
 
-落地内容（细节见 README「响应模型名与优先级档位」「托管密钥」、design.md §2.6 / §2.8 / §2.3）：
+落地内容（细节见 [路由与兜底](guide/routing.md#响应模型名与优先级档位)、[运维](guide/operations.md#托管密钥secret)、design.md §2.6 / §2.8 / §2.3）：
 
 | 项 | 落地 |
 |---|---|
@@ -161,7 +161,7 @@ M1–M15 已覆盖路由、兜底、预算、熔断、方言、媒体准备、�
 
 每个里程碑统一要求：
 
-- 文档：design.md 对应章节补"实现说明"，README 实现状态同步更新；
+- 文档：design.md 对应章节补"实现说明"，CHANGELOG 与 docs/guide 同步更新；
 - 配置：`zrctl validate` 覆盖新字段，`zrctl plan` 能展示新行为；
 - 测试：mockupstream 故障场景、e2e、`go test -race ./...`；
 - 迁移：`zrctl import` 的对齐报告把新映射到的字段从 `unsupported` 改为 `mapped`。
