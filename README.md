@@ -100,9 +100,9 @@ curl -s -X PUT localhost:8000/_mock/behaviors/flash-relay -d '{"status":503}'
 | 方式 | |
 |---|---|
 | 二进制 | [GitHub Releases](https://github.com/ZevZev-AI/zevroute/releases) 提供 linux / darwin（amd64、arm64）归档，含 `zevroute`、`zrctl` 与示例配置 |
-| 镜像 | `docker pull ghcr.io/zevzev-ai/zevroute:0.1.0`（linux/amd64、linux/arm64） |
+| 镜像 | `docker pull ghcr.io/zevzev-ai/zevroute:0.2.0`（linux/amd64、linux/arm64） |
 | Kubernetes | `helm install zr deploy/helm/zevroute -f my-values.yaml`，取值说明见 [chart README](deploy/helm/zevroute/README.md) |
-| 源码 | `go install github.com/ZevZev-AI/zevroute/cmd/...@v0.1.0` |
+| 源码 | `go install github.com/ZevZev-AI/zevroute/cmd/...@v0.2.0` |
 
 Helm chart 包含网关（Deployment、Service、PDB，可选 HPA），以及可选的 Console、durable 影子 worker、ServiceMonitor 和 NetworkPolicy。配了 `etcd.endpoints` 时是集群模式，否则用 `bootstrapConfig` 文件模式。令牌一律从已有 Secret 引用，Pod 以非 root、只读根文件系统运行。
 
@@ -131,7 +131,7 @@ go run ./cmd/zrctl validate --config examples/config.yaml
 
 ## 状态
 
-当前版本 **v0.1.0**。`1.0` 之前，次版本之间仍可能有不兼容变更，每一项都会写进 [CHANGELOG](CHANGELOG.md) 的升级说明；同一个配置 `schema_version` 内只增加字段，详见[兼容性约定](docs/releasing.md#兼容性约定)。
+当前版本 **v0.2.0**。`1.0` 之前，次版本之间仍可能有不兼容变更，每一项都会写进 [CHANGELOG](CHANGELOG.md) 的升级说明；同一个配置 `schema_version` 内只增加字段，详见[兼容性约定](docs/releasing.md#兼容性约定)。
 
 ## 许可
 
