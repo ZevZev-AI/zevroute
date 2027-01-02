@@ -131,6 +131,23 @@ func TestSharedBreakerAcrossReplicas(t *testing.T) {
 	eventually(t, "ramp must complete", func() bool { return ga.Factor(step) == 1 && gb.Factor(step) == 1 })
 }
 
+// A replica that saw no failure itself knows that overload opened the breaker.
+func TestSharedBreakerTellsOverload(t *testing.T) {
+	for _, c := range []outcome.Class{outcome.Overloaded, outcome.Unavailable} {
+		_, open := newRedis(t)
+		store := open()
+		ga, gb := replica(t, store).Get("t", sharedCfg()), replica(t, store).Get("t", sharedCfg())
+		now := time.Now()
+		for range 4 {
+			record(t, ga, now, c)
+		}
+		eventually(t, "replica b must see the shared open state", func() bool { return !gb.Allowed(now) })
+		if wait, busy := gb.Busy(now); busy != (c == outcome.Overloaded) || busy && wait <= 0 {
+			t.Errorf("%s: busy = %v, %s", c, busy, wait)
+		}
+	}
+}
+
 func TestSharedBreakerFailsOpen(t *testing.T) {
 	mr, open := newRedis(t)
 	store := open()

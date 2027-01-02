@@ -40,6 +40,20 @@ type Data struct {
 	CooldownMS int64  `json:"cooldown_ms,omitempty"`
 	Step       int    `json:"step,omitempty"`
 	StepStart  int64  `json:"step_start_ms,omitempty"`
+	// Overload: the failure that opened it was outcome.Overloaded. The
+	// upstream is there, and only has too much to do.
+	Overload bool `json:"overload,omitempty"`
+}
+
+// opened notes the outcome that caused a transition.
+func (d *Data) opened(c outcome.Class) {
+	d.Overload = d.State == Open && c == outcome.Overloaded
+}
+
+// busy reports whether an overload is why the target is not allowed now,
+// and how long until it may be tried again.
+func (d Data) busy(now time.Time) (time.Duration, bool) {
+	return max(time.UnixMilli(d.OpenUntil).Sub(now), 0), d.State == Open && d.Overload
 }
 
 func initial(cfg config.BreakerConfig) Data {
@@ -278,6 +292,7 @@ func (p *localPermit) done(now time.Time, c outcome.Class) {
 		}
 		b.probeInFlight = false
 		if b.d.probeDone(b.cfg, now, c) {
+			b.d.opened(c)
 			b.reset()
 		}
 		return
@@ -310,12 +325,14 @@ func (p *localPermit) done(now time.Time, c outcome.Class) {
 		b.fast = append(kept, now)
 		if len(b.fast) >= b.cfg.FastTripCount {
 			b.d.open(b.cfg, now, b.d.State == Ramping)
+			b.d.opened(c)
 			b.reset()
 			return
 		}
 	}
 	ok, fail := b.totals(now)
 	if b.d.evaluate(b.cfg, now, counts{winOK: ok, winFail: fail, genOK: b.genOK, genFail: b.genFail}) {
+		b.d.opened(c)
 		b.reset()
 	}
 }

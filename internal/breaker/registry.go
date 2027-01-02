@@ -41,6 +41,29 @@ func (g *Guard) Allowed(now time.Time) bool {
 	return g.shared == nil || g.local.cfg.Disabled || g.shared.Allowed(now)
 }
 
+// Busy reports whether the target is kept from being used by overload alone,
+// and how long until it may be tried again. It is meant for a target that
+// Allowed or Acquire just refused.
+func (g *Guard) Busy(now time.Time) (time.Duration, bool) {
+	g.local.mu.Lock()
+	d := g.local.d
+	g.local.mu.Unlock()
+	wait, busy := d.busy(now)
+	if g.shared == nil {
+		return wait, busy
+	}
+	sd := g.shared.data()
+	sw, sb := sd.busy(now)
+	// A breaker that is not open is no reason either way.
+	if d.State != Open {
+		return sw, sb
+	}
+	if sd.State != Open {
+		return wait, busy
+	}
+	return max(wait, sw), busy && sb
+}
+
 // Factor is the adaptive share factor in [0, 1].
 func (g *Guard) Factor(now time.Time) float64 {
 	f := g.local.Factor(now)

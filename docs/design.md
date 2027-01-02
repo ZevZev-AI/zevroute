@@ -467,7 +467,10 @@ X-ZR-Route-Key: user-123                # 可选；scene.routing_key=header 时�
            "request_id": "…", "attempts": [{"target":"a","stage":"pool","outcome":"timeout","ms":8000}]}}
 ```
 
-`retryable=true` **只**在"请求从未提交到任何上游"时出现（准入拒绝、所有候选在发送前被过滤）。调用方据此决定能否换实例重试，避免把"上游可能已生成"的请求再次提交。
+`retryable=true` **只**在确定没有任何上游生成过内容时出现，调用方据此决定能否重试，避免把"上游可能已生成"的请求再次提交。分两种：
+
+- **请求从未提交到上游**（准入拒绝、所有候选在发送前被过滤）：可以换实例重试。
+- **只是暂时没有容量**：返回 429 并带 `Retry-After`，等过这段时间再重试，换实例没有用。条件是至少一个目标因过载不可用，且没有任何上游可能处理过这个请求。过载包括：上游答复 `overloaded`；Key 因过载在冷却；熔断器因过载打开；Provider 并发占满。`Retry-After` 取最早恢复的那个目标，向上取整到秒。错误码仍区分来源：`upstream_overloaded`（试过上游）、`routes_exhausted`（全部在发送前跳过）、`admission_rejected`（本实例准入拒绝）。
 
 **其他入口协议（M6）**：入口只做格式转换（`internal/compat`），路由、兜底、影子、指标与 trace 都复用聊天请求的同一条路径。
 
@@ -569,7 +572,7 @@ hash:
 
 | 层 | 名称 | 发生时机 | 动作 | 典型触发 | 计入熔断 |
 |---|---|---|---|---|---|
-| **L0** | 调用方契约 | 网关返回后 | 仅当 `retryable=true` 时调用方可重试（换实例） | 准入拒绝、实例 draining | — |
+| **L0** | 调用方契约 | 网关返回后 | 仅当 `retryable=true` 时调用方可重试（换实例；带 `Retry-After` 则先等） | 准入拒绝、实例 draining、所有目标过载 | — |
 | **L1** | 准入与削峰 | 选路前 | 拒绝 / 短排队 / 按优先级削峰 | 实例并发满、场景并发满、draining | 否 |
 | **L2** | 发送前剔除 | 计划与发送前 | 从候选中移除，份额让给同层其他候选 | 开关禁用、资格不符、熔断 OPEN、配额满、凭据缺失、故障域已坏 | 否（跳过不是失败） |
 | **L3** | 渠道内恢复 | 单个 target 内 | 换同 Provider 的另一把 Key；连接级失败在预算内重试一次 | Key 级 429/401、连接被拒、DNS 失败 | Key 级冷却；连接失败计入 |
@@ -580,7 +583,7 @@ hash:
 
 说明：
 
-- **L1** 区分错误码：`admission_rejected`（429, `retryable=true`, 带 `Retry-After`）与上游限流导致的失败（`upstream_overloaded`, 503/429, `retryable=false`）。不再让一个 429 同时表达三种含义。
+- **L1** 区分错误码：`admission_rejected`（429, `retryable=true`, 带 `Retry-After`）与上游限流导致的失败（`upstream_overloaded`：429, `retryable=true`, 带 `Retry-After`；若另有目标可能处理过请求，则为 503, `retryable=false`）。两者都是 429，靠错误码区分。
 - **L2** 中的"故障域已坏"：同一请求内，某故障域出现 `overloaded` / `unavailable` 后，后续同域候选直接跳过（同一家上游的多个转售渠道往往一起挂）。
 - **L3** 的连接重试只针对**可证明未提交**的失败（连接被拒、DNS 解析失败、TLS 握手前超时）。通用 `ETIMEDOUT`、连接重置、写入后断开**不算**未提交。
 - **L6 static** 典型用法：审核类场景在预算耗尽时返回 `{"decision":"needs_human_review"}`，而不是让上游业务报错；该响应带 `X-ZR-Fallback: exhausted-static`，并单独计数。
@@ -617,7 +620,7 @@ type Budget struct {
 | `ok` | 2xx + 解析成功 (+ schema 校验通过) | — | — | — | 成功样本 | 200 |
 | `skipped` | L2 剔除（开关/资格/熔断/配额/凭据缺失） | 未提交 | 是 | 是 | 否 | — |
 | `connect_failed` | 连接拒绝、DNS 失败、握手前超时 | **可证明未提交** | 是 | 是 | 是 | 502 |
-| `overloaded` | 429、503 + Retry-After、明确的过载错误码 | 已拒绝（未生成） | 是（并冷却该 target/Key） | 是 | 是 | 503 |
+| `overloaded` | 429、503 + Retry-After、明确的过载错误码 | 已拒绝（未生成） | 是（并冷却该 target/Key） | 是 | 是 | 429，或 503（见 §4.2 L1） |
 | `unavailable` | 收到 5xx 响应 | 已提交，**确定失败** | 按重放策略 | 按重放策略 | 是 | 502 |
 | `timeout` | 我方计时器触发（TTFT 或总时长） | 已提交，**结果不明** | 按重放策略 | 按重放策略 | 是 | 504 |
 | `broken` | 写入请求后连接中断、响应体截断 | 已提交，**结果不明** | 按重放策略 | 按重放策略 | 是 | 502 |

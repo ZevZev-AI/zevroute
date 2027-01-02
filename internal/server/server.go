@@ -262,6 +262,8 @@ type apiError struct {
 	Retryable bool                `json:"retryable"`
 	RequestID string              `json:"request_id,omitempty"`
 	Attempts  []telemetry.Attempt `json:"attempts,omitempty"`
+	// RetryAfter is sent as a header with a retryable 429 (at least 1 s).
+	RetryAfter time.Duration `json:"-"`
 }
 
 func writeError(w http.ResponseWriter, status int, e apiError) {
@@ -270,7 +272,8 @@ func writeError(w http.ResponseWriter, status int, e apiError) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if e.Retryable && status == http.StatusTooManyRequests {
-		w.Header().Set("Retry-After", "1")
+		secs := int64((e.RetryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(max(secs, 1), 10))
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]apiError{"error": e})
@@ -507,7 +510,7 @@ func (s *Server) handleChat(parent context.Context, w http.ResponseWriter, in ch
 	default:
 		result = res.Code
 		if res.Class != outcome.Cancelled && sink == nil {
-			writeError(w, res.Status, apiError{Code: res.Code, Retryable: res.Retryable, RequestID: reqID, Attempts: res.Attempts})
+			writeError(w, res.Status, apiError{Code: res.Code, Retryable: res.Retryable, RequestID: reqID, Attempts: res.Attempts, RetryAfter: res.RetryAfter})
 		}
 	}
 
