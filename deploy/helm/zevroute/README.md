@@ -11,9 +11,9 @@ helm install zr deploy/helm/zevroute -f my-values.yaml
 To run your own build instead:
 
 ```bash
-docker build -t registry.example.com/zevroute:0.1.0 .        # from the repository root
+docker build -t registry.example.com/zevroute:0.2.0 .        # from the repository root
 helm install zr deploy/helm/zevroute -f my-values.yaml \
-  --set image.repository=registry.example.com/zevroute --set image.tag=0.1.0
+  --set image.repository=registry.example.com/zevroute --set image.tag=0.2.0
 ```
 
 ## Modes

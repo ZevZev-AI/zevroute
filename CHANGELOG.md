@@ -4,11 +4,18 @@
 
 每个版本的小节会被发布工作流原样用作 GitHub Release 的说明，小节标题必须是 `## [X.Y.Z]`。
 
-## [未发布]
+## [0.2.0]
+
+配置 `schema_version` 仍是 1，配置文件不用改。
 
 ### 变更
 
-- 所有目标只是过载时，返回 429、`retryable: true` 和 `Retry-After`，以前是 503 且没有等待时间。过载包括上游限流、Key 因过载冷却、熔断器因过载打开、Provider 并发占满。只要有一个上游可能处理过请求，仍是 503 / 502 和 `retryable: false`。按 503 识别上游过载的调用方，请改为看 429 或错误码 `upstream_overloaded`。
+- 所有目标只是过载时，返回 429、`retryable: true` 和 `Retry-After`，以前是 503 且没有等待时间。过载包括上游限流、Key 因过载冷却、熔断器因过载打开、Provider 并发占满。只要有一个上游可能处理过请求，仍是 503 / 502 和 `retryable: false`。
+
+### 升级说明
+
+- 按 503 识别上游过载的调用方，请改为看 429 或错误码 `upstream_overloaded`。
+- 已知上游并发上限时，建议给 Provider 配 `limits.max_concurrency`，减少因上游限流触发熔断。
 
 ## [0.1.0]
 
