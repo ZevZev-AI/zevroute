@@ -73,9 +73,12 @@ type Output struct {
 	Status    int
 	Code      string
 	Retryable bool
-	Static    *config.Exhausted
-	Layer     int
-	Attempts  []telemetry.Attempt
+	// RetryAfter, when set, is when a target that was only overloaded may
+	// have room again.
+	RetryAfter time.Duration
+	Static     *config.Exhausted
+	Layer      int
+	Attempts   []telemetry.Attempt
 }
 
 // LayerName renders the highest fallback layer used.
@@ -97,6 +100,11 @@ type run struct {
 	out       Output
 	scene     string
 	submitted bool
+	// unsure is set once an upstream may have worked on the request.
+	unsure bool
+	// busy is the shortest time until a target that was only overloaded may
+	// be tried again, 0 when there is none.
+	busy time.Duration
 	// cacheResends counts attempt records that were context cache misses
 	// resent to the same target (not fallbacks).
 	cacheResends int
@@ -113,6 +121,22 @@ type run struct {
 	outputSkip *schema.Report
 	// halted is set when an attempt ended the request before sending.
 	halted bool
+}
+
+// noteBusy records that a target could not be used because it is overloaded.
+func (r *run) noteBusy(wait time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if wait = max(wait, time.Second); r.busy == 0 || wait < r.busy {
+		r.busy = wait
+	}
+}
+
+// noteOpen does so when an overload opened the breaker of t.
+func (r *run) noteOpen(t *config.CTarget, now time.Time) {
+	if wait, ok := r.e.Breakers.Get(t.BreakerKey(r.scene), t.Provider.Breaker).Busy(now); ok {
+		r.noteBusy(wait)
+	}
 }
 
 // enterStage records that the request left its current stage for name.
@@ -246,6 +270,9 @@ func (r *run) execute(ctx context.Context) {
 		}
 		for _, s := range ps.Skipped {
 			r.skip(st.Spec.Name, s.Target, s.Reason)
+			if s.Reason == "breaker_open" {
+				r.noteOpen(r.in.Snapshot.Targets[s.Target], r.e.Now())
+			}
 		}
 		if ps.SkipAll {
 			continue
@@ -428,8 +455,12 @@ func attemptLimit(b budget.Budget, a planner.Attempt, stageDeadline, now time.Ti
 // can fall back.
 func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, escalated bool) bool {
 	plan, t := r.in.Plan, a.Target
-	if outcome.SubmissionOf(res.Class) != outcome.NotSubmitted {
+	switch outcome.SubmissionOf(res.Class) {
+	case outcome.NotSubmitted:
+	case outcome.Rejected:
 		r.submitted = true
+	default:
+		r.submitted, r.unsure = true, true
 	}
 	switch {
 	case res.Class == outcome.OK:
@@ -465,7 +496,12 @@ func (r *run) settle(a planner.Attempt, key credential.Key, res dialect.Result, 
 			}
 		}
 	}
-	r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
+	if res.Class == outcome.Overloaded {
+		r.noteBusy(cool)
+		r.e.Keys.CoolOverloaded(t.Provider, key.Alias, cool, r.e.Now())
+	} else {
+		r.e.Keys.Cool(t.Provider, key.Alias, cool, r.e.Now())
+	}
 	r.e.KeyGuard.Observe(t.Provider, key.Alias, res.Class, cool)
 
 	eff := outcome.Effective(plan.Replay, t.Provider.Semantics)
@@ -534,6 +570,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 	permit, ok := r.e.Breakers.Get(t.BreakerKey(r.scene), t.Provider.Breaker).Acquire(now)
 	if !ok {
 		r.skip(stage, t.Name, "breaker_open")
+		r.noteOpen(t, now)
 		return dialect.Result{}, credential.Key{}, false
 	}
 	releaseSlot := func() {}
@@ -542,6 +579,7 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		if !ok {
 			permit.Done(now, outcome.Skipped)
 			r.skip(stage, t.Name, "concurrency_full")
+			r.noteBusy(time.Second)
 			return dialect.Result{}, credential.Key{}, false
 		}
 		releaseSlot = rel
@@ -597,6 +635,9 @@ func (r *run) attempt(ctx context.Context, st *config.CStage, a planner.Attempt,
 		releaseQuota()
 		permit.Done(now, outcome.Skipped)
 		r.skip(stage, t.Name, "no_credential")
+		if wait, ok := r.e.Keys.Busy(t.Provider, now); ok {
+			r.noteBusy(wait)
+		}
 		return dialect.Result{}, credential.Key{}, false
 	}
 
@@ -742,6 +783,11 @@ func (r *run) finish(c outcome.Class, code string) {
 	}
 	r.out.Code = code
 	r.out.Retryable = !r.submitted && c != outcome.Cancelled && code != "media_too_large"
+	// Nothing was generated and a target will have room again: the caller
+	// may send the request again, but not at once.
+	if r.busy > 0 && !r.unsure && (c == outcome.Overloaded || code == "routes_exhausted") {
+		r.out.Status, r.out.Retryable, r.out.RetryAfter = http.StatusTooManyRequests, true, r.busy
+	}
 }
 
 func fallbackAllows(f *config.CandidateFallback, res dialect.Result) bool {

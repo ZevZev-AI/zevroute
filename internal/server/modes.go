@@ -134,6 +134,9 @@ func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 		res.Status = http.StatusBadGateway
 	}
 	w.Header().Set("X-ZR-Request-Id", reqID)
+	if after := cw.h.Get("Retry-After"); after != "" {
+		w.Header().Set("Retry-After", after)
+	}
 	if res.Status >= 200 && res.Status < 300 {
 		res.Body = cw.buf.Bytes()
 	} else {

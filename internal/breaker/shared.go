@@ -255,6 +255,7 @@ func (s *Shared) record(p *sharedPermit, now time.Time, c outcome.Class) {
 	if !changed {
 		return
 	}
+	next.opened(c)
 	won, err := s.store.CASBreaker(ctx, s.name, stored.Gen, next)
 	if err != nil {
 		s.fail("cas", err)

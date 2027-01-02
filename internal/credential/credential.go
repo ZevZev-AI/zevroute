@@ -40,7 +40,7 @@ type Pools struct {
 	Disabled func(provider, key string) bool
 
 	mu       sync.Mutex
-	cooldown map[string]time.Time
+	cooldown map[string]cooling
 	cache    map[string]cached
 	rand     func(n int) int
 }
@@ -55,7 +55,7 @@ func (p *Pools) SetRand(f func(n int) int) { p.rand = f }
 
 // NewPools creates a pool manager.
 func NewPools() *Pools {
-	return &Pools{cooldown: map[string]time.Time{}, cache: map[string]cached{}, rand: rand.IntN}
+	return &Pools{cooldown: map[string]cooling{}, cache: map[string]cached{}, rand: rand.IntN}
 }
 
 func alias(p *config.CProvider, i int) string {
@@ -89,7 +89,7 @@ func (p *Pools) Pick(prov *config.CProvider, exclude map[string]bool, now time.T
 		if exclude[a] || p.off(prov, a) {
 			continue
 		}
-		if until, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(until) {
+		if c, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(c.until) {
 			continue
 		}
 		w := c.Weight
@@ -133,7 +133,7 @@ func (p *Pools) Available(prov *config.CProvider, exclude map[string]bool, now t
 		if exclude[a] || p.off(prov, a) {
 			continue
 		}
-		if until, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(until) {
+		if c, ok := p.cooldown[prov.Name+"|"+a]; ok && now.Before(c.until) {
 			continue
 		}
 		return true
@@ -157,24 +157,55 @@ func (p *Pools) Cooldowns(now time.Time) []Cooling {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []Cooling
-	for k, until := range p.cooldown {
-		if until.After(now) {
+	for k, c := range p.cooldown {
+		if c.until.After(now) {
 			prov, key, _ := strings.Cut(k, "|")
-			out = append(out, Cooling{Provider: prov, Key: key, Until: until})
+			out = append(out, Cooling{Provider: prov, Key: key, Until: c.until})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Provider+out[i].Key < out[j].Provider+out[j].Key })
 	return out
 }
 
+// cooling is a cooldown. overload: the upstream had too much to do, rather
+// than something against the key.
+type cooling struct {
+	until    time.Time
+	overload bool
+}
+
 // Cool puts one key on cooldown.
 func (p *Pools) Cool(prov *config.CProvider, keyAlias string, d time.Duration, now time.Time) {
-	if keyAlias == "" || d <= 0 {
+	p.cool(prov, keyAlias, cooling{until: now.Add(d)}, now)
+}
+
+// CoolOverloaded is Cool after the upstream answered that it is overloaded.
+func (p *Pools) CoolOverloaded(prov *config.CProvider, keyAlias string, d time.Duration, now time.Time) {
+	p.cool(prov, keyAlias, cooling{until: now.Add(d), overload: true}, now)
+}
+
+func (p *Pools) cool(prov *config.CProvider, keyAlias string, c cooling, now time.Time) {
+	if keyAlias == "" || !c.until.After(now) {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.cooldown[prov.Name+"|"+keyAlias] = now.Add(d)
+	p.cooldown[prov.Name+"|"+keyAlias] = c
+}
+
+// Busy reports whether prov has a key that only cools down from an overload,
+// and how long until the first of them is back.
+func (p *Pools) Busy(prov *config.CProvider, now time.Time) (wait time.Duration, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range prov.Spec.Credentials {
+		a := alias(prov, i)
+		c := p.cooldown[prov.Name+"|"+a]
+		if d := c.until.Sub(now); c.overload && d > 0 && !p.off(prov, a) && (!ok || d < wait) {
+			wait, ok = d, true
+		}
+	}
+	return wait, ok
 }
 
 func (p *Pools) resolve(ref string, now time.Time) (string, error) {
